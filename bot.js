@@ -53,6 +53,7 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || "")
   .map((s) => Number(s.trim()))
   .filter(Boolean);
 const MAX_BOTS = Number(process.env.MAX_BOTS_PER_USER || 3);
+const BILLING_CHECK_INTERVAL_MS = 60_000;
 
 for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN,
@@ -2505,6 +2506,19 @@ async function main() {
   });
 
   await billingService.processDueBots();
+  let billingCheckRunning = false;
+  const billingInterval = setInterval(async () => {
+    if (billingCheckRunning) return;
+    billingCheckRunning = true;
+    try {
+      await billingService.processDueBots();
+    } catch (error) {
+      console.error("Davriy bot billingini bajarib bo'lmadi:", error.message);
+    } finally {
+      billingCheckRunning = false;
+    }
+  }, BILLING_CHECK_INTERVAL_MS);
+  billingInterval.unref();
 
   await mother.deleteWebhook();
   const motherPolling = mother.launch();
