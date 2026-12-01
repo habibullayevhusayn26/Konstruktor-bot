@@ -17,6 +17,7 @@ const {
 const { BotConstructor } = require("./bot-constructor");
 const {
   BillingService,
+  getBotMonthPaymentQuote,
   getBillingSettings,
   parseSampleBotUsername,
 } = require("./billing");
@@ -724,6 +725,9 @@ const botPanel = (b) => [
             ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
   kb([
+    ...(b.pricing && !b.banned
+      ? [[{ text: "💳 Botga to'lov qilish", callback_data: `botpay:${b._id}` }]]
+      : []),
     [{ text: "🗑 O'chirish", callback_data: `del:${b._id}` }],
     back("my"),
   ]),
@@ -1527,6 +1531,31 @@ async function main() {
     await sendStarsInvoice(ctx, stars);
   });
 
+  const showBotPaymentQuote = async (ctx, bot, months) => {
+    const quote = getBotMonthPaymentQuote(bot, months);
+    const requestId = crypto.randomUUID();
+    const initialLine = quote.initialFee
+      ? `Boshlang'ich to'lov: ${money(quote.initialFee)}\n`
+      : "";
+    await show(
+      ctx,
+      `💳 @${bot.username} uchun ${months} oylik to'lov\n\n` +
+        initialLine +
+        `Oylik to'lovlar: ${money(quote.monthly)} × ${months} = ${money(quote.monthlyTotal)}\n` +
+        `Jami yechiladi: ${money(quote.amount)}\n` +
+        `To'lov muddati ${quote.startsAt.toLocaleDateString("uz-UZ")} dan ` +
+        `${quote.nextBillingAt.toLocaleDateString("uz-UZ")} gacha uzayadi.\n\n` +
+        "Tasdiqlasangiz, summa balansingizdan yechiladi.",
+      kb([
+        [{
+          text: `✅ To'lash — ${money(quote.amount)}`,
+          callback_data: `botpayok:${bot._id}:${months}:${requestId}`,
+        }],
+        back(`bot:${bot._id}`, "⬅️ Bekor qilish"),
+      ]),
+    );
+  };
+
   cb(/^my$/, async (ctx) => {
     states.delete(ctx.from.id);
     const list = await Bots.find({ ownerId: ctx.from.id }).toArray();
@@ -1551,6 +1580,108 @@ async function main() {
     if (!b) return;
     states.delete(ctx.from.id);
     await show(ctx, ...botPanel(b));
+  });
+
+  cb(/^botpay:(\d+)$/, async (ctx, match) => {
+    const bot = await getOwned(ctx, match[1]);
+    if (!bot || bot.banned) return;
+    states.delete(ctx.from.id);
+    await show(
+      ctx,
+      `@${bot.username} uchun necha oylik to'lov qilmoqchisiz? ` +
+        `Tayyor muddatni tanlang yoki 1–12 oy orasida raqam kiriting.`,
+      kb([
+        [
+          { text: "1 oy", callback_data: `botpaymonths:${bot._id}:1` },
+          { text: "3 oy", callback_data: `botpaymonths:${bot._id}:3` },
+        ],
+        [
+          { text: "6 oy", callback_data: `botpaymonths:${bot._id}:6` },
+          { text: "12 oy", callback_data: `botpaymonths:${bot._id}:12` },
+        ],
+        [{ text: "✏️ Oy sonini kiritish", callback_data: `botpaycustom:${bot._id}` }],
+        back(`bot:${bot._id}`),
+      ]),
+    );
+  });
+
+  cb(/^botpaymonths:(\d+):(\d+)$/, async (ctx, match) => {
+    const bot = await getOwned(ctx, match[1]);
+    if (!bot || bot.banned) return;
+    states.delete(ctx.from.id);
+    await showBotPaymentQuote(ctx, bot, Number(match[2]));
+  });
+
+  cb(/^botpaycustom:(\d+)$/, async (ctx, match) => {
+    const bot = await getOwned(ctx, match[1]);
+    if (!bot || bot.banned) return;
+    states.set(ctx.from.id, { type: "bot_payment_months", botId: bot._id });
+    await show(
+      ctx,
+      `@${bot.username} uchun oy sonini raqam bilan yuboring (1–12).`,
+      kb([back(`bot:${bot._id}`, "⬅️ Bekor qilish")]),
+    );
+  });
+
+  cb(/^botpayok:(\d+):(\d+):([0-9a-f-]{36})$/i, async (ctx, match) => {
+    const bot = await getOwned(ctx, match[1]);
+    if (!bot || bot.banned) return;
+    const months = Number(match[2]);
+    const result = await billingService.purchaseBotMonths(
+      bot._id,
+      ctx.from.id,
+      months,
+      new Date(),
+      match[3],
+    );
+    if (result.status === "already_charged") {
+      const updatedBot = await Bots.findOne({ _id: bot._id });
+      const [panelText, panelMarkup] = botPanel(updatedBot);
+      await show(ctx, `ℹ️ Bu to'lov avval bajarilgan.\n\n${panelText}`, panelMarkup);
+      return;
+    }
+    if (result.status === "unavailable") {
+      await show(ctx, "Bot topilmadi yoki hozir to'lov qilib bo'lmaydi.", kb([back("my")]));
+      return;
+    }
+    if (result.status === "insufficient") {
+      await show(
+        ctx,
+        `❌ Balans yetarli emas.\nKerak: ${money(result.quote.amount)}\n` +
+          `Balans: ${money(result.balance)}\n\nBalansni to'ldirib, qayta urinib ko'ring.`,
+        kb([
+          [{ text: "💰 Balansni to'ldirish", callback_data: "balance" }],
+          back(`bot:${bot._id}`),
+        ]),
+      );
+      return;
+    }
+
+    states.delete(ctx.from.id);
+    if (result.wasSuspended) {
+      try {
+        await startChild(result.bot);
+      } catch (error) {
+        console.error(`@${result.bot.username} to'lovdan keyin qayta ishga tushmadi:`, error.message);
+        const [panelText, panelMarkup] = botPanel(result.bot);
+        await show(
+          ctx,
+          `✅ ${money(result.quote.amount)} yechildi, ammo botni qayta ishga tushirishda xato yuz berdi. ` +
+            "Tizim qayta urinadi.\n\n" + panelText,
+          panelMarkup,
+        );
+        return;
+      }
+    }
+
+    const updatedBot = await Bots.findOne({ _id: bot._id });
+    const [panelText, panelMarkup] = botPanel(updatedBot);
+    await show(
+      ctx,
+      `✅ ${months} oylik to'lov qilindi. ${money(result.quote.amount)} balansdan yechildi.\n\n` +
+        panelText,
+      panelMarkup,
+    );
   });
 
   cb(/^del:(\d+)$/, async (ctx, m) => {
@@ -2238,6 +2369,31 @@ async function main() {
           }
           states.delete(uid);
           await sendStarsInvoice(ctx, stars);
+          break;
+        }
+        case "bot_payment_months": {
+          const value = ctx.text.trim();
+          if (!/^\d+$/.test(value)) {
+            await ctx.reply("Oy sonini faqat butun raqam bilan kiriting (1–12).");
+            break;
+          }
+          const months = Number(value);
+          if (!Number.isSafeInteger(months) || months < 1 || months > 12) {
+            await ctx.reply("To'lov muddati 1–12 oy oralig'ida bo'lishi kerak.");
+            break;
+          }
+          const bot = await Bots.findOne({
+            _id: st.botId,
+            ownerId: uid,
+            banned: { $ne: true },
+          });
+          if (!bot) {
+            states.delete(uid);
+            await ctx.reply("Bot topilmadi yoki hozir to'lov qilib bo'lmaydi.");
+            break;
+          }
+          states.delete(uid);
+          await showBotPaymentQuote(ctx, bot, months);
           break;
         }
         case "adm_user_search": {

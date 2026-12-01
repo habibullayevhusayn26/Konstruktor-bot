@@ -10,6 +10,7 @@ const { BotConstructor } = require("../bot-constructor");
 const {
   addCalendarMonth,
   BillingService,
+  getBotMonthPaymentQuote,
   getBillingSettings,
   parseSampleBotUsername,
 } = require("../billing");
@@ -978,6 +979,118 @@ test("billing defaults and calendar monthly due dates are correct", () => {
     addCalendarMonth(new Date("2026-01-31T00:00:00.000Z")).toISOString(),
     "2026-02-28T00:00:00.000Z",
   );
+});
+
+test("bot prepayment quote includes an unpaid initial fee and extends paid time", () => {
+  const quote = getBotMonthPaymentQuote(
+    {
+      initialFeePaid: false,
+      trialEndsAt: new Date("2026-03-10T00:00:00.000Z"),
+      pricing: { initial: 10000, monthly: 2000 },
+    },
+    3,
+    new Date("2026-03-01T00:00:00.000Z"),
+  );
+  assert.equal(quote.amount, 16000);
+  assert.equal(quote.initialFee, 10000);
+  assert.equal(quote.nextBillingAt.toISOString(), "2026-06-10T00:00:00.000Z");
+
+  const paidQuote = getBotMonthPaymentQuote(
+    {
+      initialFeePaid: true,
+      nextBillingAt: new Date("2026-05-15T00:00:00.000Z"),
+      pricing: { initial: 10000, monthly: 2000 },
+    },
+    3,
+    new Date("2026-04-01T00:00:00.000Z"),
+  );
+  assert.equal(paidQuote.amount, 6000);
+  assert.equal(paidQuote.nextBillingAt.toISOString(), "2026-08-15T00:00:00.000Z");
+  assert.throws(
+    () => getBotMonthPaymentQuote({ pricing: { initial: 10000, monthly: 2000 } }, 13),
+    /1–12/,
+  );
+});
+
+test("bot prepayment debits atomically and leaves bot unchanged when balance is short", async () => {
+  const bot = {
+    _id: 57,
+    ownerId: 8,
+    username: "prepaid_bot",
+    initialFeePaid: true,
+    billingStatus: "suspended",
+    nextBillingAt: new Date("2026-03-01T00:00:00.000Z"),
+    pricing: { initial: 10000, monthly: 2000 },
+  };
+  const transactions = [];
+  let balance = 10000;
+  const service = new BillingService({
+    client: {
+      startSession: () => ({
+        withTransaction: async (operation) => operation(),
+        endSession: async () => {},
+      }),
+    },
+    Bots: {
+      findOne: async () => ({ ...bot }),
+      updateOne: async (_filter, update) => {
+        Object.assign(bot, update.$set);
+        for (const key of Object.keys(update.$unset || {})) delete bot[key];
+        return { matchedCount: 1 };
+      },
+    },
+    Users: {
+      findOne: async () => ({ balance }),
+      updateOne: async (_filter, update) => {
+        if (balance < -update.$inc.balance) return { matchedCount: 0 };
+        balance += update.$inc.balance;
+        return { matchedCount: 1 };
+      },
+    },
+    BalanceTransactions: {
+      findOne: async ({ reference }) =>
+        transactions.find((entry) => entry.reference === reference) || null,
+      insertOne: async (entry) => transactions.push(entry),
+    },
+  });
+  const now = new Date("2026-04-01T00:00:00.000Z");
+  const requestId = "123e4567-e89b-42d3-a456-426614174000";
+
+  const result = await service.purchaseBotMonths(
+    bot._id,
+    bot.ownerId,
+    3,
+    now,
+    requestId,
+  );
+  assert.equal(result.status, "charged");
+  assert.equal(result.wasSuspended, true);
+  assert.equal(result.quote.amount, 6000);
+  assert.equal(balance, 4000);
+  assert.equal(bot.billingStatus, "active");
+  assert.equal(bot.nextBillingAt.toISOString(), "2026-07-01T00:00:00.000Z");
+  assert.equal(transactions[0].amount, -6000);
+  assert.equal(transactions[0].months, 3);
+
+  const duplicate = await service.purchaseBotMonths(
+    bot._id,
+    bot.ownerId,
+    3,
+    now,
+    requestId,
+  );
+  assert.equal(duplicate.status, "already_charged");
+  assert.equal(balance, 4000);
+  assert.equal(transactions.length, 1);
+
+  balance = 1000;
+  const before = bot.nextBillingAt;
+  const insufficient = await service.purchaseBotMonths(bot._id, bot.ownerId, 2, now);
+  assert.equal(insufficient.status, "insufficient");
+  assert.equal(insufficient.balance, 1000);
+  assert.equal(balance, 1000);
+  assert.equal(bot.nextBillingAt, before);
+  assert.equal(transactions.length, 1);
 });
 
 test("due bot billing debits the balance once or suspends on insufficient funds", async () => {

@@ -78,6 +78,43 @@ function addCalendarMonth(date) {
   return next;
 }
 
+function getBotMonthPaymentQuote(bot, months, now = new Date()) {
+  if (!Number.isSafeInteger(months) || months < 1 || months > 12) {
+    throw new Error("To'lov muddati 1–12 oy oralig'ida bo'lishi kerak.");
+  }
+
+  const initialFee = bot.initialFeePaid === true
+    ? 0
+    : Number(bot.pricing?.initial);
+  const monthly = Number(bot.pricing?.monthly);
+  if (
+    !Number.isSafeInteger(initialFee) ||
+    initialFee < 0 ||
+    !Number.isSafeInteger(monthly) ||
+    monthly < 0
+  ) {
+    throw new Error("Bot tarifi noto'g'ri sozlangan.");
+  }
+
+  const monthlyTotal = monthly * months;
+  const amount = initialFee + monthlyTotal;
+  if (!Number.isSafeInteger(amount)) {
+    throw new Error("To'lov summasi xavfsiz hisoblash chegarasidan oshdi.");
+  }
+
+  const existingDate = bot.initialFeePaid === true
+    ? bot.nextBillingAt
+    : bot.trialEndsAt;
+  const startsAt =
+    existingDate instanceof Date && existingDate > now ? existingDate : now;
+  let nextBillingAt = startsAt;
+  for (let month = 0; month < months; month++) {
+    nextBillingAt = addCalendarMonth(nextBillingAt);
+  }
+
+  return { months, initialFee, monthly, monthlyTotal, amount, startsAt, nextBillingAt };
+}
+
 class BillingService {
   constructor({
     client,
@@ -254,6 +291,88 @@ class BillingService {
     return credited;
   }
 
+  async purchaseBotMonths(
+    botId,
+    ownerId,
+    months,
+    now = new Date(),
+    requestId = crypto.randomUUID(),
+  ) {
+    if (
+      typeof requestId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        requestId,
+      )
+    ) {
+      throw new Error("To'lov so'rovi identifikatori noto'g'ri.");
+    }
+    const reference = `bot-prepayment:${botId}:${requestId}`;
+    return this.withTransaction(async (session) => {
+      const bot = await this.Bots.findOne(
+        { _id: botId, ownerId },
+        { session },
+      );
+      if (!bot || bot.banned) return { status: "unavailable" };
+      const prior = await this.BalanceTransactions.findOne(
+        { reference },
+        { session },
+      );
+      if (prior) return { status: "already_charged", bot };
+
+      const quote = getBotMonthPaymentQuote(bot, months, now);
+      const user = await this.Users.findOne({ _id: ownerId }, { session });
+      const balance = Number(user?.balance) || 0;
+      const debit =
+        quote.amount === 0
+          ? { matchedCount: 1 }
+          : await this.Users.updateOne(
+              { _id: ownerId, balance: { $gte: quote.amount } },
+              { $inc: { balance: -quote.amount } },
+              { session },
+            );
+      if (!debit.matchedCount) {
+        return { status: "insufficient", quote, balance };
+      }
+
+      const update = {
+        initialFeePaid: true,
+        billingStatus: "active",
+        nextBillingAt: quote.nextBillingAt,
+        paidThrough: quote.nextBillingAt,
+      };
+      const changed = await this.Bots.updateOne(
+        { _id: bot._id, ownerId },
+        { $set: update, $unset: { suspendedAt: "" } },
+        { session },
+      );
+      if (!changed.matchedCount) {
+        throw new Error("Bot billing yozuvini yangilab bo'lmadi.");
+      }
+
+      await this.BalanceTransactions.insertOne(
+        {
+          ownerId,
+          botId: bot._id,
+          amount: -quote.amount,
+          type: "bot_prepayment",
+          reference,
+          months,
+          initialFee: quote.initialFee,
+          createdAt: now,
+          paidThrough: quote.nextBillingAt,
+        },
+        { session },
+      );
+      return {
+        status: "charged",
+        quote,
+        balanceAfter: balance - quote.amount,
+        wasSuspended: bot.billingStatus === "suspended",
+        bot: { ...bot, ...update },
+      };
+    });
+  }
+
   async processDueBots(ownerId, now = new Date()) {
     const filter = {
       $or: [
@@ -380,5 +499,6 @@ module.exports = {
   DEFAULT_BILLING_SETTINGS,
   addCalendarMonth,
   getBillingSettings,
+  getBotMonthPaymentQuote,
   parseSampleBotUsername,
 };
