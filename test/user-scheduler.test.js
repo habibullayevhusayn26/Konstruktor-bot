@@ -1246,6 +1246,99 @@ test("personal messages can target selected or all private chats one message at 
   }
 });
 
+test("personal-send failures report the private chat and Telegram error", async () => {
+  const bot = new BotConstructor("test-token");
+  const replies = [];
+  const friend = { className: "User", id: 501, firstName: "Friend" };
+  let getDialogsCalls = 0;
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner", premium: true }),
+    getDialogs: async () => {
+      getDialogsCalls++;
+      return [{ isUser: true, title: "Friend", entity: friend }];
+    },
+    getPeerId: async (entity) => String(entity.id),
+    sendMessage: async () => {
+      const error = new Error("USER_PRIVACY_RESTRICTED");
+      error.errorMessage = "USER_PRIVACY_RESTRICTED";
+      throw error;
+    },
+    disconnect: async () => {},
+  };
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "owner" },
+    },
+    replies,
+    encryptSecret: (value) => value,
+    decryptSecret: (value) => value,
+    createTelegramClient: () => client,
+  });
+
+  try {
+    await runtime.start();
+    await bot.processUpdate({
+      message: { chat: { id: 77, type: "private" }, from: { id: 77 }, text: "/start" },
+    });
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-private",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "userbot:personal",
+      },
+    });
+    await bot.processUpdate({
+      callback_query: {
+        id: "select-all-private",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 2 },
+        data: "userbot:personal-all",
+      },
+    });
+    const callsBeforeText = getDialogsCalls;
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "Sinov xabari",
+      },
+    });
+    assert.equal(getDialogsCalls, callsBeforeText);
+    await bot.processUpdate({
+      callback_query: {
+        id: "confirm-private-send",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 3 },
+        data: "userbot:personal-send",
+      },
+    });
+    await waitForCondition(() =>
+      replies.some((reply) => reply.text.includes("USER_PRIVACY_RESTRICTED")),
+    );
+    const failureReply = replies.find((reply) =>
+      reply.text.includes("USER_PRIVACY_RESTRICTED"),
+    );
+    assert.match(failureReply.text, /Friend: USER_PRIVACY_RESTRICTED/);
+  } finally {
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
+});
+
 test("legacy bot-owner account is migrated without sharing it with other users", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];
@@ -1519,6 +1612,7 @@ test("selected chat can be removed and chat share buttons remain active", async 
     userAccount: { id: "77", username: "owner" },
   };
   const channel = { className: "Channel", title: "Test channel", broadcast: true };
+  let joinCalls = 0;
   const client = {
     connect: async () => {},
     checkAuthorization: async () => true,
@@ -1526,7 +1620,10 @@ test("selected chat can be removed and chat share buttons remain active", async 
     getDialogs: async () => [{ isChannel: true, title: "Test channel", entity: channel }],
     getEntity: async () => channel,
     getPeerId: async () => "-100777",
-    joinChannel: async () => [],
+    joinChannel: async () => {
+      joinCalls++;
+      return [];
+    },
     disconnect: async () => {},
   };
   bot.sendMessage = async (chatId, text, options) => replies.push({ chatId, text, options });
@@ -1573,6 +1670,7 @@ test("selected chat can be removed and chat share buttons remain active", async 
       userRecords.get("123456:77").userSchedule.chatIds,
       ["-100777"],
     );
+    assert.equal(joinCalls, 0);
     assert.equal(
       userRecords.get("123456:77").userSchedule.chatTitles["-100777"],
       "Test channel",
@@ -1691,6 +1789,77 @@ test("text schedules send directly even if source MTProto copy validation fails"
   }
 });
 
+test("scheduled-send failures identify the selected chat and Telegram error", async () => {
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const replies = [];
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner" }),
+    getDialogs: async () => [{
+      isGroup: true,
+      title: "Test group",
+      entity: { className: "Chat", title: "Test group" },
+    }],
+    getPeerId: async () => "peer-1",
+    sendMessage: async () => {
+      const error = new Error("CHAT_WRITE_FORBIDDEN");
+      error.errorMessage = "CHAT_WRITE_FORBIDDEN";
+      throw error;
+    },
+    disconnect: async () => {},
+  };
+  const { runtime } = registerTestScheduler(new BotConstructor("test-token"), {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77" },
+      userSchedule: {
+        message: "Sinov xabari",
+        intervalSeconds: 600,
+        chatIds: ["peer-1"],
+        chatTitles: { "peer-1": "Test group" },
+        enabled: true,
+        nextRunAt: new Date(Date.now() - 1_000),
+      },
+    },
+    replies,
+    encryptSecret: (value) => value,
+    decryptSecret: (value) => value,
+    createTelegramClient: () => client,
+    createSessionBot: (token, botOptions) => {
+      const sessionBot = new BotConstructor(token, botOptions);
+      sessionBot.api = async (method) =>
+        method === "getMe" ? { username: "test_user_bot" } : true;
+      sessionBot.sendMessage = async (chatId, text, options) => {
+        replies.push({ chatId, text, options });
+      };
+      sessionBot.answerCallbackQuery = async () => true;
+      return sessionBot;
+    },
+  });
+
+  try {
+    await runtime.start();
+    await waitForCondition(() =>
+      replies.some((reply) => reply.text.includes("CHAT_WRITE_FORBIDDEN")),
+    );
+    const failureReply = replies.find((reply) => reply.text.includes("CHAT_WRITE_FORBIDDEN"));
+    assert.match(failureReply.text, /Test group: CHAT_WRITE_FORBIDDEN/);
+  } finally {
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
+});
+
 test("scheduled messages copy owner forwards and preserve third-party forwards", async (t) => {
   const oldApiId = process.env.TELEGRAM_API_ID;
   const oldApiHash = process.env.TELEGRAM_API_HASH;
@@ -1723,6 +1892,7 @@ test("scheduled messages copy owner forwards and preserve third-party forwards",
           sendTimer = setTimeout(() => reject(new Error("Scheduled send timed out")), 2_000);
         });
         const calls = [];
+        const fallbackFiles = [];
         const groupEntity = { className: "Chat", title: "Group" };
         const client = {
           connect: async () => {},
@@ -1731,6 +1901,11 @@ test("scheduled messages copy owner forwards and preserve third-party forwards",
           getDialogs: async () => [{ isGroup: true, title: "Group", entity: groupEntity }],
           getEntity: async () => ({ className: "User", username: "test_user_bot" }),
           getPeerId: async () => "peer-1",
+          getMessages: async () => [{ id: 42, media: { id: "source-media" } }],
+          editMessage: async () => {
+            throw new Error("ENTITY_BOUNDS_INVALID");
+          },
+          sendFile: async (target, params) => fallbackFiles.push({ target, params }),
           copyMessages: async (...args) => {
             calls.push({ method: "copy", args });
             clearTimeout(sendTimer);
@@ -1765,6 +1940,9 @@ test("scheduled messages copy owner forwards and preserve third-party forwards",
           await sendCalled;
           assert.equal(calls.length, 1);
           assert.equal(calls[0].method, forwarded ? "forward" : "copy");
+          await waitForCondition(() => fallbackFiles.length === 1);
+          assert.equal(fallbackFiles.length, 1);
+          assert.deepEqual(fallbackFiles[0].params.file, { id: "source-media" });
           assert.deepEqual(calls[0].args[1], {
             messages: [42],
             fromPeer: { className: "User", username: "test_user_bot" },

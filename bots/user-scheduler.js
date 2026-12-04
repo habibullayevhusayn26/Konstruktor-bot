@@ -202,6 +202,16 @@ function escapeHtml(value) {
   })[character]);
 }
 
+function formatTargetFailure(target, error) {
+  const title = String(target.title || target.peerId || "Noma'lum chat")
+    .replace(/\s+/g, " ")
+    .slice(0, 80);
+  const detail = String(
+    error?.errorMessage || error?.description || error?.message || error?.name || "Noma'lum xato",
+  ).replace(/\s+/g, " ").slice(0, 200);
+  return `• ${title}: ${detail}`;
+}
+
 function makeAutoFooter(username) {
   const normalizedUsername = String(username || "").replace(/^@/, "");
   return normalizedUsername
@@ -719,6 +729,7 @@ function registerUserSchedulerSession(bot, options) {
     void (async () => {
       let sent = 0;
       let failed = 0;
+      const failures = [];
       let notAttempted = 0;
       try {
         const targets = await availablePrivateTargets({ refresh: true });
@@ -745,10 +756,11 @@ function registerUserSchedulerSession(bot, options) {
             sent++;
           } catch (error) {
             failed++;
-            const detail = error?.errorMessage || error?.message || error?.name || "Noma'lum xato";
+            const detail = formatTargetFailure(target, error);
+            if (failures.length < 3) failures.push(detail);
             console.error(
               `User scheduler ${doc._id} shaxsiy chat ${target.peerId} ga xabar yubora olmadi:`,
-              detail,
+              error?.errorMessage || error?.message || error?.name || "Noma'lum xato",
             );
             if (/FLOOD_WAIT|SLOWMODE_WAIT|TOO_MANY_REQUESTS/i.test(detail)) {
               notAttempted += recipients.length - index - 1;
@@ -757,7 +769,8 @@ function registerUserSchedulerSession(bot, options) {
           }
         }
         await notifyOwner(
-          `Shaxsiy xabar yuborish yakunlandi.\n✅ Yuborildi: ${sent}\n❌ Xato: ${failed}\n⏭ O'tkazib yuborildi: ${notAttempted}`,
+          `Shaxsiy xabar yuborish yakunlandi.\n✅ Yuborildi: ${sent}\n❌ Xato: ${failed}\n⏭ O'tkazib yuborildi: ${notAttempted}` +
+            (failures.length ? `\n\nXato tafsilotlari:\n${failures.join("\n")}` : ""),
           { reply_markup: panelKeyboard() },
         );
       } catch (error) {
@@ -784,6 +797,7 @@ function registerUserSchedulerSession(bot, options) {
         peerId: String(peerId),
         title: dialog.title || dialog.entity.title || "Nomsiz chat",
         kind: dialogKind,
+        joined: true,
         dialog,
       });
     }
@@ -804,6 +818,7 @@ function registerUserSchedulerSession(bot, options) {
       peerId: resolvedPeerId,
       title: entity.title || "Nomsiz chat",
       kind,
+      joined: false,
       dialog: {
         entity,
         title: entity.title,
@@ -815,6 +830,7 @@ function registerUserSchedulerSession(bot, options) {
 
   async function ensureTargetMembership(target) {
     if (!userClient || !target) return true;
+    if (target.joined) return true;
     const entity = target.dialog?.entity || target.dialog;
     const canJoinDirectly =
       typeof userClient.joinChannel === "function" &&
@@ -833,7 +849,7 @@ function registerUserSchedulerSession(bot, options) {
       console.error(
         `User scheduler ${doc._id} ${target.peerId} chatiga avtomatik qo'shila olmadi: ${code}`,
       );
-      return false;
+      return code || false;
     }
   }
 
@@ -1205,8 +1221,8 @@ function registerUserSchedulerSession(bot, options) {
     const messageIds = mtprotoIds
       ? mtprotoIds
       : schedule.messageRef.messageIds;
+    let sourceMessages;
     if (typeof userClient.getMessages === "function") {
-      let sourceMessages;
       try {
         sourceMessages = await userClient.getMessages(sourcePeer, {
           ids: messageIds,
@@ -1372,9 +1388,11 @@ function registerUserSchedulerSession(bot, options) {
       return;
     }
 
-    if (!await ensureTargetMembership(target)) {
+    const membershipResult = await ensureTargetMembership(target);
+    if (membershipResult !== true) {
       await ctx.reply(
         "Chatga User akkaunti bilan avtomatik qo‘shilib bo‘lmadi.\n" +
+          `Telegram xatosi: ${membershipResult || "noma'lum"}\n` +
           "Public guruh/kanal bo‘lsa, botga yana taqdim eting; private chat uchun invite-link orqali qo‘shiling.",
         { reply_markup: chatPickerKeyboard() },
       );
@@ -1566,6 +1584,7 @@ function registerUserSchedulerSession(bot, options) {
 
       let sent = 0;
       let failed = 0;
+      const failures = [];
       for (let index = 0; index < targets.length; index++) {
         if (!getSchedule().enabled) break;
         if (index > 0) {
@@ -1574,14 +1593,18 @@ function registerUserSchedulerSession(bot, options) {
         }
         const target = targets[index];
         try {
-          if (!await ensureTargetMembership(target)) {
-            throw new Error("Telegram User akkaunti chatga avtomatik a'zo bo'lmadi.");
+          const membershipResult = await ensureTargetMembership(target);
+          if (membershipResult !== true) {
+            throw new Error(
+              `Telegram User akkaunti chatga avtomatik a'zo bo'lmadi: ${membershipResult || "noma'lum"}`,
+            );
           }
           await sendScheduledMessage(target.dialog, schedule);
           sent++;
         } catch (error) {
           failed++;
           const detail = error?.errorMessage || error?.description || error?.message || error?.name || "Noma'lum xato";
+          if (failures.length < 3) failures.push(formatTargetFailure(target, error));
           console.error(
             `User scheduler ${doc._id} ${target.peerId} chatiga yubora olmadi: ${detail}`,
           );
@@ -1594,8 +1617,9 @@ function registerUserSchedulerSession(bot, options) {
       if (failed > 0) {
         await notifyOwner(
           `${failed} ta chatga rejalashtirilgan xabar yuborilmadi. ` +
-            "Chatga yozish huquqini, Telegram sessiyasini va manzilni tekshiring; " +
-            "muammo davom etsa xabarni qayta yuboring.",
+            "Xato tafsilotlari:\n" +
+            `${failures.join("\n")}\n\n` +
+            "Chatga yozish huquqini, Telegram sessiyasini va manzilni tekshiring.",
         );
       }
     } catch (error) {
@@ -2511,49 +2535,29 @@ function registerUserSchedulerSession(bot, options) {
         await ctx.reply("Telegram akkaunt ulanmagan. Akkaunt bo'limidan qayta ulang.");
         return;
       }
-      try {
-        const currentTargets = await availablePrivateTargets({ refresh: true });
-        const currentIds = new Set(currentTargets.map((target) => target.peerId));
-        const peerIds = mode.peerIds.filter((peerId) => currentIds.has(peerId));
-        if (!peerIds.length) {
-          inputModes.delete(ownerId);
-          selectedPersonalPeerIds.clear();
-          await ctx.reply("Tanlangan shaxsiy chatlar endi mavjud emas. Qaytadan tanlang.");
-          return;
-        }
-        const missing = mode.peerIds.length - peerIds.length;
-        inputModes.delete(ownerId);
-        pendingPersonalSend = {
-          peerIds,
-          text: personalText,
-          missing,
-          entities: convertFormattingEntities(message.entities),
-        };
-        const preview = personalText.length > 300
-          ? `${personalText.slice(0, 300)}…`
-          : personalText;
-        await ctx.reply(
-          `📨 XABAR KO'RINISHI\n\nQabul qiluvchilar: ${peerIds.length} ta shaxsiy chat` +
-            `${missing ? `\nEndi mavjud bo'lmagan chatlar: ${missing} ta` : ""}` +
-            `\n\n${preview}\n\nBitta xabar har bir tanlangan chatga ketma-ket yuboriladi.`,
-          {
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: "✅ Tasdiqlash va yuborish", callback_data: "userbot:personal-send", style: "success" }],
-                [{ text: "❌ Bekor qilish", callback_data: "userbot:personal-send-cancel", style: "danger" }],
-              ],
-            },
+      const peerIds = mode.peerIds;
+      inputModes.delete(ownerId);
+      pendingPersonalSend = {
+        peerIds,
+        text: personalText,
+        missing: 0,
+        entities: convertFormattingEntities(message.entities),
+      };
+      const preview = personalText.length > 300
+        ? `${personalText.slice(0, 300)}…`
+        : personalText;
+      await ctx.reply(
+        `📨 XABAR KO'RINISHI\n\nQabul qiluvchilar: ${peerIds.length} ta shaxsiy chat` +
+          `\n\n${preview}\n\nBitta xabar har bir tanlangan chatga ketma-ket yuboriladi.`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "✅ Tasdiqlash va yuborish", callback_data: "userbot:personal-send", style: "success" }],
+              [{ text: "❌ Bekor qilish", callback_data: "userbot:personal-send-cancel", style: "danger" }],
+            ],
           },
-        );
-      } catch (error) {
-        console.error(
-          `User scheduler ${doc._id} shaxsiy xabar tayyorlay olmadi:`,
-          error?.errorMessage || error?.message || error?.name,
-        );
-        await ctx.reply(
-          `Xabarni tayyorlab bo'lmadi: ${error?.errorMessage || error?.message || "Telegram xatosi"}. Qayta urinib ko'ring yoki /cancel yuboring.`,
-        );
-      }
+        },
+      );
       return;
     }
     if (mode?.type !== "message") return;
