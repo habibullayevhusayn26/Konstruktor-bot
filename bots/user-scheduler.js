@@ -571,23 +571,13 @@ function registerUserSchedulerSession(bot, options) {
       });
       return;
     }
-    const targets = await availablePrivateTargets();
-    if (!targets.length) {
-      await ctx.reply("Akkauntingizda tanlash uchun mavjud shaxsiy chat topilmadi.", {
-        reply_markup: {
-          inline_keyboard: [[{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }]],
-        },
-      });
-      return;
-    }
     await ctx.reply(
       `👤 SHAXSIY XABAR\n\n` +
-        `Mavjud shaxsiy chatlar: ${targets.length} ta.\n` +
         `Bir xabarni tanlangan chatlarga yoki barcha shaxsiy chatlarga yuborishingiz mumkin. Yuborishdan oldin xabar va qabul qiluvchilar soni tasdiqlanadi.`,
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: `📨 Barcha shaxsiy chatlarga (${targets.length})`, callback_data: "userbot:personal-all", style: "primary" }],
+            [{ text: "📨 Barcha shaxsiy chatlarga", callback_data: "userbot:personal-all", style: "primary" }],
             [{ text: "👥 Chatlarni tanlash", callback_data: "userbot:personal-select", style: "primary" }],
             [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
           ],
@@ -686,7 +676,7 @@ function registerUserSchedulerSession(bot, options) {
     await showPrivateTargets(ctx, page);
   }
 
-  async function promptPersonalMessage(ctx, requestedPeerIds) {
+  async function promptPersonalMessage(ctx, requestedPeerIds, availableTargets = null) {
     if (!userClient) {
       await ctx.reply("Avval Akkaunt bo'limida shaxsiy Telegram akkauntingizni ulang.");
       return;
@@ -695,7 +685,7 @@ function registerUserSchedulerSession(bot, options) {
       await ctx.reply("Avval yuboriladigan shaxsiy chatlarni tanlang.");
       return;
     }
-    const targets = await availablePrivateTargets({ refresh: true });
+    const targets = availableTargets || await availablePrivateTargets({ refresh: true });
     const targetsById = new Map(targets.map((target) => [target.peerId, target]));
     const peerIds = [...new Set(requestedPeerIds)].filter((peerId) => targetsById.has(peerId));
     if (!peerIds.length || peerIds.length !== new Set(requestedPeerIds).size) {
@@ -1392,22 +1382,11 @@ function registerUserSchedulerSession(bot, options) {
 
     let target;
     try {
-      const targets = await availableTargets(request.kind);
-      target = targets.find((item) => item.peerId === String(shared.chat_id));
+      target = await resolveTarget(shared.chat_id);
+      if (target?.kind !== request.kind) target = null;
+      if (target) target.joined = true;
     } catch (error) {
-      console.error(`User scheduler ${doc._id} chatlar ro'yxatini ololmadi:`, error.message);
-      await ctx.reply("Chatlar ro'yxatini olish muvaffaqiyatsiz tugadi. Qayta urinib ko'ring.", {
-        reply_markup: chatPickerKeyboard(),
-      });
-      return;
-    }
-    if (!target) {
-      try {
-        target = await resolveTarget(shared.chat_id);
-        if (target?.kind !== request.kind) target = null;
-      } catch (error) {
-        console.error(`User scheduler ${doc._id} tanlangan chatni aniqlay olmadi:`, error.message);
-      }
+      console.error(`User scheduler ${doc._id} tanlangan chatni aniqlay olmadi:`, error.message);
     }
     if (!target) {
       await ctx.reply("Tanlangan chat akkauntingiz ro'yxatidan topilmadi.", {
@@ -1501,29 +1480,12 @@ function registerUserSchedulerSession(bot, options) {
       );
       return;
     }
-    let targets = [];
-    try {
-      targets = await resolveSelectedTargets(selectedIds);
-    } catch (error) {
-      console.error(`User scheduler ${doc._id} ulangan chatlarni ololmadi:`, error.message);
-    }
-    if (targets.length !== selectedIds.length) {
-      const resolvedById = new Map(targets.map((target) => [target.peerId, target]));
-      targets = selectedIds.map((peerId) => resolvedById.get(peerId) || {
-        peerId,
-        title: chatTitles[peerId] || "Chat nomi mavjud emas",
-      });
-    }
     const rows = [];
-    for (let index = 0; index < targets.length; index++) {
-      const target = targets[index];
-      const title =
-        chatTitles[target.peerId] ||
-        target.title ||
-        "Chat nomi mavjud emas";
+    for (const peerId of selectedIds) {
+      const title = chatTitles[peerId] || peerId || "Chat nomi mavjud emas";
       rows.push([{
         text: `❌ Uzish: ${title.slice(0, 35)}`,
-        callback_data: `userbot:chat-remove:${target.peerId}`,
+        callback_data: `userbot:chat-remove:${peerId}`,
         style: "danger",
       }]);
     }
@@ -2258,12 +2220,27 @@ function registerUserSchedulerSession(bot, options) {
       } else if (action === "personal-toggle") {
         await togglePrivateTarget(ctx, args[0], args[1]);
       } else if (action === "personal-all") {
-        const targets = await availablePrivateTargets({ refresh: true });
-        if (!targets.length) {
-          await ctx.reply("Akkauntingizda mavjud shaxsiy chat topilmadi.");
-          return;
-        }
-        await promptPersonalMessage(ctx, targets.map((target) => target.peerId));
+        await ctx.reply("Shaxsiy chatlar ro'yxati yuklanmoqda. Biroz kuting…");
+        void (async () => {
+          try {
+            const targets = await availablePrivateTargets({ refresh: true });
+            if (!targets.length) {
+              await notifyOwner("Akkauntingizda mavjud shaxsiy chat topilmadi.");
+              return;
+            }
+            await promptPersonalMessage(
+              ctx,
+              targets.map((target) => target.peerId),
+              targets,
+            );
+          } catch (error) {
+            console.error(
+              `User scheduler ${doc._id} barcha shaxsiy chatlarni yuklay olmadi:`,
+              error?.message || error?.name,
+            );
+            await notifyOwner("Shaxsiy chatlarni yuklab bo'lmadi. Birozdan keyin qayta urinib ko'ring.");
+          }
+        })();
       } else if (action === "personal-compose") {
         await promptPersonalMessage(ctx, [...selectedPersonalPeerIds]);
       } else if (action === "personal-send") {

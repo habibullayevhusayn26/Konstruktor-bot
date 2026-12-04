@@ -1021,27 +1021,45 @@ test("personal messages can target selected or all private chats one message at 
   const sentMessages = [];
   let releaseFirstSend;
   let signalFirstSend;
+  let releaseDialogFetch;
+  let signalDialogFetch;
   let blockNextSend = true;
+  let blockNextDialogFetch = false;
   const firstSendGate = new Promise((resolve) => {
     releaseFirstSend = resolve;
   });
   const firstSendStarted = new Promise((resolve) => {
     signalFirstSend = resolve;
   });
+  const dialogFetchGate = new Promise((resolve) => {
+    releaseDialogFetch = resolve;
+  });
+  const dialogFetchStarted = new Promise((resolve) => {
+    signalDialogFetch = resolve;
+  });
   const friend = { className: "User", id: 501, firstName: "Friend" };
   const secondFriend = { className: "User", id: 503, firstName: "Second" };
   const group = { className: "Chat", id: 700, title: "Group" };
+  let dialogFetches = 0;
   const client = {
     connect: async () => {},
     checkAuthorization: async () => true,
     getMe: async () => ({ id: 77, username: "owner" }),
-    getDialogs: async () => [
-      { isUser: true, title: "Friend", entity: friend },
-      { isUser: true, title: "Second", entity: secondFriend },
-      { isUser: true, title: "Bot account", entity: { className: "User", id: 502, bot: true } },
-      { isGroup: true, title: "Group", entity: group },
-      { isUser: true, title: "My account", entity: { className: "User", id: 77 } },
-    ],
+    getDialogs: async () => {
+      dialogFetches++;
+      if (blockNextDialogFetch) {
+        blockNextDialogFetch = false;
+        signalDialogFetch();
+        await dialogFetchGate;
+      }
+      return [
+        { isUser: true, title: "Friend", entity: friend },
+        { isUser: true, title: "Second", entity: secondFriend },
+        { isUser: true, title: "Bot account", entity: { className: "User", id: 502, bot: true } },
+        { isGroup: true, title: "Group", entity: group },
+        { isUser: true, title: "My account", entity: { className: "User", id: 77 } },
+      ];
+    },
     getPeerId: async (entity) => String(entity.id),
     sendMessage: async (target, message) => {
       sentMessages.push({
@@ -1123,6 +1141,7 @@ test("personal messages can target selected or all private chats one message at 
       replies.at(-1).options.reply_markup.inline_keyboard.flat()
         .some((button) => button.text === "💳 Balansni to'ldirish"),
     );
+    const dialogFetchesBeforeMenu = dialogFetches;
     await bot.processUpdate({
       callback_query: {
         id: "open-private-picker",
@@ -1131,6 +1150,7 @@ test("personal messages can target selected or all private chats one message at 
         data: "userbot:personal",
       },
     });
+    assert.equal(dialogFetches, dialogFetchesBeforeMenu);
     assert.ok(replies.at(-1).options.reply_markup.inline_keyboard.flat()
       .some((button) => button.callback_data === "userbot:personal-all"));
     await bot.processUpdate({
@@ -1229,7 +1249,11 @@ test("personal messages can target selected or all private chats one message at 
         data: "userbot:personal",
       },
     });
-    await bot.processUpdate({
+    const promptsBeforeAll = replies.filter((reply) =>
+      reply.text.includes("Qabul qiluvchilar: 2 ta"),
+    ).length;
+    blockNextDialogFetch = true;
+    const selectAllRequest = bot.processUpdate({
       callback_query: {
         id: "choose-all-private",
         from: { id: 77 },
@@ -1237,6 +1261,25 @@ test("personal messages can target selected or all private chats one message at 
         data: "userbot:personal-all",
       },
     });
+    await dialogFetchStarted;
+    const selectAllReturned = await Promise.race([
+      selectAllRequest.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 100)),
+    ]);
+    assert.equal(selectAllReturned, true);
+    await bot.processUpdate({
+      callback_query: {
+        id: "home-during-dialog-load",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 12 },
+        data: "userbot:home",
+      },
+    });
+    releaseDialogFetch();
+    await waitForCondition(() =>
+      replies.filter((reply) => reply.text.includes("Qabul qiluvchilar: 2 ta"))
+        .length > promptsBeforeAll,
+    );
     await bot.processUpdate({
       message: {
         message_id: 10,
@@ -1265,6 +1308,7 @@ test("personal messages can target selected or all private chats one message at 
     assert.match(replies.at(-1).text, /Yuborildi: 2/);
   } finally {
     releaseFirstSend();
+    releaseDialogFetch();
     await runtime.stop();
     if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
     else process.env.TELEGRAM_API_ID = oldApiId;
@@ -1333,6 +1377,9 @@ test("personal-send failures report the private chat and Telegram error", async 
         data: "userbot:personal-all",
       },
     });
+    await waitForCondition(() =>
+      replies.some((reply) => reply.text.includes("Qabul qiluvchilar: 1 ta")),
+    );
     const callsBeforeText = getDialogsCalls;
     await bot.processUpdate({
       message: {
@@ -1640,11 +1687,15 @@ test("selected chat can be removed and chat share buttons remain active", async 
   };
   const channel = { className: "Channel", title: "Test channel", broadcast: true };
   let joinCalls = 0;
+  let dialogFetchCalls = 0;
   const client = {
     connect: async () => {},
     checkAuthorization: async () => true,
     getMe: async () => ({ id: 77, username: "owner" }),
-    getDialogs: async () => [{ isChannel: true, title: "Test channel", entity: channel }],
+    getDialogs: async () => {
+      dialogFetchCalls++;
+      return [{ isChannel: true, title: "Test channel", entity: channel }];
+    },
     getEntity: async () => channel,
     getPeerId: async () => "-100777",
     joinChannel: async () => {
@@ -1676,6 +1727,7 @@ test("selected chat can be removed and chat share buttons remain active", async 
         data: "userbot:chats",
       },
     });
+    assert.equal(dialogFetchCalls, 0);
     const pickerReply = replies.find((reply) => reply.options?.reply_markup?.keyboard);
     assert.ok(pickerReply);
     assert.ok(pickerReply.options.reply_markup.keyboard[0][0].request_chat);
