@@ -510,6 +510,61 @@ async function startHealthServer(mother) {
       return;
     }
 
+    if (routePath === "/user-scheduler/chat-picker.js") {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      try {
+        const script = await fs.readFile(
+          path.join(__dirname, "bots", "user-scheduler", "chat-picker.js"),
+        );
+        response.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'",
+        });
+        response.end(script);
+      } catch (error) {
+        console.error("User Bot chat picker skriptini o'qib bo'lmadi:", error.message);
+        response.writeHead(500);
+        response.end("Chat tanlash skripti mavjud emas.");
+      }
+      return;
+    }
+
+    const personalChatPickerMatch = routePath.match(
+      /^\/user-scheduler\/chats\/(\d+)$/,
+    );
+    if (personalChatPickerMatch) {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      try {
+        const page = await fs.readFile(
+          path.join(__dirname, "bots", "user-scheduler", "chat-picker.html"),
+        );
+        response.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'",
+        });
+        response.end(page);
+      } catch (error) {
+        console.error("User Bot chat picker sahifasini o'qib bo'lmadi:", error.message);
+        response.writeHead(500);
+        response.end("Chat tanlash oynasi mavjud emas.");
+      }
+      return;
+    }
+
     const miniAppMatch = routePath.match(/^\/user-scheduler\/app\/(\d+)$/);
     if (miniAppMatch) {
       if (request.method !== "GET") {
@@ -538,7 +593,7 @@ async function startHealthServer(mother) {
     }
 
     const userLoginMatch = routePath.match(
-      /^\/user-scheduler\/api\/(\d+)\/(status|start|code|password|email|email-code|cancel)$/,
+      /^\/user-scheduler\/api\/(\d+)\/(status|start|code|password|email|email-code|cancel|private-chats|select-private-chats)$/,
     );
     if (userLoginMatch) {
       if (request.method !== "POST") {

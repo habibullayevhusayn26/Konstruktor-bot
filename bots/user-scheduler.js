@@ -261,6 +261,11 @@ function buildMiniAppUrl(publicApiBaseUrl, botId) {
   return url.toString();
 }
 
+function buildPersonalChatPickerUrl(publicApiBaseUrl, botId) {
+  const url = buildMiniAppUrl(publicApiBaseUrl, botId);
+  return url?.replace("/user-scheduler/app/", "/user-scheduler/chats/") || null;
+}
+
 function validateWebAppInitData(initData, botToken, now = Date.now()) {
   if (typeof initData !== "string" || initData.length > 16_384 || !botToken) {
     throw httpError("Telegram Mini App tasdiqlash ma'lumoti yo'q yoki noto'g'ri.", 401);
@@ -321,6 +326,7 @@ function registerUserSchedulerSession(bot, options) {
   const apiId = Number(process.env.TELEGRAM_API_ID);
   const apiHash = process.env.TELEGRAM_API_HASH || "";
   const miniAppUrl = buildMiniAppUrl(publicApiBaseUrl, doc._id);
+  const personalChatPickerUrl = buildPersonalChatPickerUrl(publicApiBaseUrl, doc._id);
   const inputModes = new Map();
   const selectedPersonalPeerIds = new Set();
   const chatShareRequests = new Map();
@@ -584,6 +590,28 @@ function registerUserSchedulerSession(bot, options) {
             [{ text: `📨 Barcha shaxsiy chatlarga (${targets.length})`, callback_data: "userbot:personal-all", style: "primary" }],
             [{ text: "👥 Chatlarni tanlash", callback_data: "userbot:personal-select", style: "primary" }],
             [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
+          ],
+        },
+      },
+    );
+  }
+
+  async function showPersonalChatPicker(ctx) {
+    if (!personalChatPickerUrl) {
+      await ctx.reply("Chat tanlash oynasini ochib bo'lmadi: Mini App uchun HTTPS manzil sozlanmagan.");
+      return;
+    }
+    await ctx.reply(
+      "Shaxsiy chatlarni alohida oynada tanlash uchun tugmani bosing.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{
+              text: "👥 Chatlar ro'yxatini ochish",
+              web_app: { url: personalChatPickerUrl },
+              style: "primary",
+            }],
+            [{ text: "⬅️ Orqaga", callback_data: "userbot:personal" }],
           ],
         },
       },
@@ -1964,6 +1992,56 @@ function registerUserSchedulerSession(bot, options) {
       throw httpError("Mini App faqat bot egasi uchun.", 403);
     }
 
+    if (action === "private-chats" || action === "select-private-chats") {
+      if (!userClient) {
+        throw httpError("Avval Akkaunt bo'limida Telegram akkauntni ulang.", 409);
+      }
+      const targets = await availablePrivateTargets({ refresh: true });
+      if (action === "private-chats") {
+        return {
+          targets: targets.map(({ peerId, title }) => ({ peerId, title })),
+          selectedPeerIds: [...selectedPersonalPeerIds],
+        };
+      }
+
+      if (
+        !Array.isArray(body.peerIds) ||
+        body.peerIds.length === 0 ||
+        body.peerIds.length > DIALOG_LIMIT ||
+        body.peerIds.some((peerId) => typeof peerId !== "string" || peerId.length > 128)
+      ) {
+        throw httpError("Kamida bitta shaxsiy chatni tanlang.", 400);
+      }
+      const peerIds = [...new Set(body.peerIds)];
+      const targetsById = new Map(targets.map((target) => [target.peerId, target]));
+      if (peerIds.length !== body.peerIds.length || peerIds.some((peerId) => !targetsById.has(peerId))) {
+        throw httpError("Tanlangan chatlardan ayrimlari akkauntingizda topilmadi. Ro'yxatni yangilang.", 400);
+      }
+
+      selectedPersonalPeerIds.clear();
+      peerIds.forEach((peerId) => selectedPersonalPeerIds.add(peerId));
+      pendingPersonalSend = null;
+      inputModes.set(ownerId, {
+        type: "personal-message",
+        peerIds,
+        titles: peerIds.map((peerId) => targetsById.get(peerId).title),
+      });
+      await bot.sendMessage(
+        ownerId,
+        `👥 ${peerIds.length} ta shaxsiy chat tanlandi.\n\nEndi yuboriladigan bitta matnli xabarni yozing. Xabarni yuborishdan oldin ko'rib chiqib, alohida tasdiqlaysiz.`,
+        {
+          reply_markup: {
+            inline_keyboard: [[{
+              text: "Bekor qilish",
+              callback_data: "userbot:cancel-input",
+              style: "danger",
+            }]],
+          },
+        },
+      );
+      return { selectedCount: peerIds.length };
+    }
+
     if (action === "status") return getLoginStatus();
     if (action === "cancel") {
       await cancelMiniAppLogin();
@@ -2174,7 +2252,7 @@ function registerUserSchedulerSession(bot, options) {
         await showPersonalMenu(ctx);
       } else if (action === "personal-select") {
         selectedPersonalPeerIds.clear();
-        await showPrivateTargets(ctx);
+        await showPersonalChatPicker(ctx);
       } else if (action === "personal-page") {
         await showPrivateTargets(ctx, args[0]);
       } else if (action === "personal-toggle") {
@@ -3257,6 +3335,7 @@ module.exports = Object.assign(registerUserScheduler, {
   MAX_INTERVAL_SECONDS,
   MIN_INTERVAL_SECONDS,
   buildMiniAppUrl,
+  buildPersonalChatPickerUrl,
   formatInterval,
   makeAutoFooter,
   getDialogKind,

@@ -7,6 +7,7 @@ const { BotConstructor } = require("../bot-constructor");
 const { BOT_TYPES } = require("../bots/generated-file");
 const {
   buildMiniAppUrl,
+  buildPersonalChatPickerUrl,
   formatInterval,
   getDialogKind,
   makeAutoFooter,
@@ -670,6 +671,10 @@ test("Mini App URL requires HTTPS and preserves the configured path prefix", () 
   );
   assert.equal(buildMiniAppUrl("http://maker.example", 123456), null);
   assert.equal(buildMiniAppUrl("https://maker.example?key=value", 123456), null);
+  assert.equal(
+    buildPersonalChatPickerUrl("https://maker.example/base/", 123456),
+    "https://maker.example/base/user-scheduler/chats/123456",
+  );
 });
 
 test("Mini App login UI keeps the original layout", () => {
@@ -692,6 +697,26 @@ test("Mini App login UI keeps the original layout", () => {
   assert.match(html, /placeholder="\+998 90 123 45 67"/);
   assert.match(script, /otpCells/);
   assert.match(script, /phoneNumber/);
+});
+
+test("personal chat picker Mini App has a searchable list and selection controls", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler", "chat-picker.html"),
+    "utf8",
+  );
+  const script = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler", "chat-picker.js"),
+    "utf8",
+  );
+  assert.match(html, /Shaxsiy chatlarni tanlang/);
+  assert.match(html, /id="search"/);
+  assert.match(html, /id="selectVisible"/);
+  assert.match(html, /id="saveBtn"/);
+  assert.match(script, /private-chats/);
+  assert.match(script, /select-private-chats/);
+  assert.match(script, /textContent = target\.title/);
 });
 
 test("phone numbers with spaces are normalized before login", () => {
@@ -1046,6 +1071,7 @@ test("personal messages can target selected or all private chats one message at 
     encryptSecret: (value) => value,
     decryptSecret: (value) => value,
     createTelegramClient: () => client,
+    publicApiBaseUrl: "https://maker.example/base",
   });
 
   try {
@@ -1116,29 +1142,29 @@ test("personal messages can target selected or all private chats one message at 
       },
     });
     const pickerButtons = replies.at(-1).options.reply_markup.inline_keyboard.flat();
-    assert.deepEqual(
-      pickerButtons.filter((button) => button.callback_data?.startsWith("userbot:personal-toggle:"))
-        .map((button) => button.callback_data),
-      ["userbot:personal-toggle:501:0", "userbot:personal-toggle:503:0"],
+    const openPicker = pickerButtons.find((button) => button.web_app);
+    assert.equal(
+      openPicker.web_app.url,
+      "https://maker.example/base/user-scheduler/chats/123456",
     );
-    for (const [index, peerId] of ["501", "503"].entries()) {
-      await bot.processUpdate({
-        callback_query: {
-          id: `toggle-${peerId}`,
-          from: { id: 77 },
-          message: { chat: { id: 77, type: "private" }, message_id: 3 + index },
-          data: `userbot:personal-toggle:${peerId}:0`,
-        },
-      });
-    }
-    await bot.processUpdate({
-      callback_query: {
-        id: "compose-selected",
-        from: { id: 77 },
-        message: { chat: { id: 77, type: "private" }, message_id: 5 },
-        data: "userbot:personal-compose",
-      },
+    const initData = signedInitData(bot.token, 77);
+    const chatList = await runtime.handleApiRequest("private-chats", { initData });
+    assert.deepEqual(
+      chatList.targets.map((target) => target.peerId),
+      ["501", "503"],
+    );
+    await assert.rejects(
+      runtime.handleApiRequest("select-private-chats", {
+        initData,
+        peerIds: ["700"],
+      }),
+      { statusCode: 400 },
+    );
+    const selection = await runtime.handleApiRequest("select-private-chats", {
+      initData,
+      peerIds: ["501", "503"],
     });
+    assert.equal(selection.selectedCount, 2);
     await bot.processUpdate({
       message: {
         message_id: 6,
@@ -1154,6 +1180,7 @@ test("personal messages can target selected or all private chats one message at 
       },
     });
     assert.equal(sentMessages.length, 0);
+    assert.ok(replies.some((reply) => /2 ta shaxsiy chat tanlandi/.test(reply.text)));
     assert.match(replies.at(-1).text, /Qabul qiluvchilar: 2 ta/);
     const confirmation = bot.processUpdate({
       callback_query: {

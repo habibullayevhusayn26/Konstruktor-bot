@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <title>Shaxsiy chatlarni tanlash</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1621;
+      --card: #17212b;
+      --field: #1d2a38;
+      --line: #2b3a4a;
+      --text: #f5f7fa;
+      --muted: #91a0af;
+      --accent: #4ea4f6;
+      --ok: #4cd37b;
+      --danger: #ff7777;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { padding: max(18px, env(safe-area-inset-top)) 14px max(112px, calc(env(safe-area-inset-bottom) + 96px)); }
+    main { width: 100%; max-width: 520px; margin: 0 auto; }
+    h1 { margin: 4px 0 5px; font-size: 22px; }
+    .hint { margin: 0 0 18px; color: var(--muted); }
+    .search { display: flex; align-items: center; gap: 10px; height: 48px; margin-bottom: 12px; padding: 0 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--field); }
+    .search span { color: var(--muted); font-size: 18px; }
+    .search input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+    .search input::placeholder { color: var(--muted); }
+    .toolbar { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .small-btn { border: 0; padding: 8px 10px; border-radius: 10px; background: transparent; color: var(--accent); font: inherit; font-size: 13px; font-weight: 600; }
+    #chatList { display: grid; gap: 8px; }
+    .chat { display: flex; align-items: center; gap: 12px; min-height: 62px; padding: 10px 13px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); cursor: pointer; }
+    .chat input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); flex: none; }
+    .chat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .chat-id { margin-top: 2px; color: var(--muted); font-size: 12px; }
+    .empty { padding: 24px 12px; text-align: center; color: var(--muted); }
+    #status { min-height: 22px; margin: 12px 0; text-align: center; color: var(--muted); }
+    #status.error { color: var(--danger); }
+    #status.success { color: var(--ok); }
+    .bottom { position: fixed; z-index: 2; right: 0; bottom: 0; left: 0; padding: 12px 14px max(14px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: rgba(14,22,33,.96); backdrop-filter: blur(14px); }
+    .bottom-inner { width: 100%; max-width: 520px; margin: 0 auto; }
+    #saveBtn { width: 100%; min-height: 50px; border: 0; border-radius: 14px; background: linear-gradient(180deg,#58aef8,#3d95ec); color: #fff; font: inherit; font-size: 16px; font-weight: 700; }
+    #saveBtn:disabled { opacity: .48; }
+    @media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto!important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Shaxsiy chatlarni tanlang</h1>
+    <p class="hint" id="summary">Chatlar yuklanmoqda…</p>
+    <label class="search">
+      <span aria-hidden="true">⌕</span>
+      <input id="search" type="search" autocomplete="off" placeholder="Chatdan qidirish" aria-label="Shaxsiy chatlardan qidirish">
+    </label>
+    <div class="toolbar">
+      <button class="small-btn" id="selectVisible" type="button">Ko‘rinayotganlarni tanlash</button>
+      <button class="small-btn" id="clearSelection" type="button">Tozalash</button>
+    </div>
+    <div id="chatList" aria-live="polite"></div>
+    <div id="status" role="status" aria-live="polite"></div>
+  </main>
+  <div class="bottom">
+    <div class="bottom-inner">
+      <button id="saveBtn" type="button" disabled>Tanlovni saqlash</button>
+    </div>
+  </div>
+  <script src="../chat-picker.js"></script>
+</body>
+</html>

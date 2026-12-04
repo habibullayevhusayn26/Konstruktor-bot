@@ -8,8 +8,10 @@
   ko'rib chiqish va yuborishni boshlash yoki to'xtatish
 - **Shaxsiydan xabar** — akkauntdagi mavjud shaxsiy chatlardan bir nechtasini
   tanlash yoki barcha shaxsiy chatlarni tanlab, bittadan matnli xabar yuborish.
-  Yuborishdan oldin xabar va qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi;
-  guruhlar, kanallar va botlar chiqarib tashlanadi.
+  Chatlarni tanlash alohida Telegram Mini App oynasida ochiladi; ro'yxatni
+  qidirish va bir nechta chatni belgilash mumkin. Yuborishdan oldin xabar va
+  qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi; guruhlar, kanallar va
+  botlar chiqarib tashlanadi.
 - **Premium tarif** — bepul va Premium imkoniyatlarini ko'rish, Stars, **Avto to'lov**
   yoki balans orqali tarif xarid qilish
 - **Akkaunt** — Telegram sessiyasi holati, balans va balansni to'ldirish
