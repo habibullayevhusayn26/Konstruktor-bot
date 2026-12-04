@@ -113,6 +113,17 @@ test("user scheduler is registered as a generated bot type", () => {
   assert.equal(typeof require("../bots/user-scheduler"), "function");
 });
 
+test("User Bot disables the loading status without changing other bot defaults", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(path.join(__dirname, "..", "bot.js"), "utf8");
+  assert.match(source, /disableLoading: doc\.type === "user-scheduler"/);
+  assert.match(
+    fs.readFileSync(path.join(__dirname, "..", "bot-constructor.js"), "utf8"),
+    /if \(this\.options\.disableLoading\)/,
+  );
+});
+
 test("user scheduler interval supports ten seconds to thirty days", () => {
   assert.equal(parseInterval("00:00:10"), 10);
   assert.equal(parseInterval("00:01:30"), 90);

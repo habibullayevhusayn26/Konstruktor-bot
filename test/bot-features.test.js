@@ -1297,6 +1297,28 @@ test("slow private-chat handlers show animated loading and remove it when done",
   assert.ok(events.some((event) => event.type === "deleteMessage"));
 });
 
+test("loading feedback can be disabled for a specific bot instance", async () => {
+  const bot = new BotConstructor("test-token", {
+    disableLoading: true,
+    loadingDelay: 0,
+  });
+  const sentMessages = [];
+  bot.sendMessage = async (...args) => sentMessages.push(args);
+  bot.command("slow", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+
+  await bot.processUpdate({
+    message: {
+      chat: { id: 7, type: "private" },
+      from: { id: 7 },
+      text: "/slow",
+    },
+  });
+
+  assert.deepEqual(sentMessages, []);
+});
+
 test("slow channel-post handlers show loading privately to the bot owner", async () => {
   const bot = new BotConstructor("test-token", {
     loadingDelay: 0,

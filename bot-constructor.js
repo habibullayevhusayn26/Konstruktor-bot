@@ -12,6 +12,7 @@ class BotConstructor {
     this.options = {
       pollingTimeout: options.pollingTimeout ?? 30,
       retryDelay: options.retryDelay ?? 2000,
+      disableLoading: options.disableLoading ?? false,
       loadingDelay: options.loadingDelay ?? 700,
       loadingInterval: options.loadingInterval ?? 1100,
     };
@@ -332,6 +333,9 @@ class BotConstructor {
   }
 
   async _runWithLoading(handler, context, ...args) {
+    if (this.options.disableLoading) {
+      return handler(context, ...args);
+    }
     const isPrivateChat =
       context.chat?.type === "private" && Boolean(context.from);
     const isChannelPost = Boolean(context.update?.channel_post);

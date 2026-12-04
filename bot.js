@@ -169,7 +169,10 @@ async function buildChild(doc) {
 
   const child = new BotConstructor(
     decrypt(doc.token),
-    { disablePremiumEmoji: doc.type === "user-scheduler" },
+    {
+      disablePremiumEmoji: doc.type === "user-scheduler",
+      disableLoading: doc.type === "user-scheduler",
+    },
   );
   child.config = doc;
   const templateControls = generated.register(child, {
