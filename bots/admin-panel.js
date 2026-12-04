@@ -209,8 +209,55 @@ function registerAdminPanel(bot, {
 }) {
   let pendingAction = null;
   let broadcastDraft = null;
+  let broadcastInProgress = false;
   let selectedUserId = null;
   const isOwner = (ctx) => ctx.from?.id === doc.ownerId;
+  async function startBroadcast(ctx, draftOrText) {
+    if (broadcastInProgress) {
+      await ctx.reply("Avvalgi ommaviy yuborish tugashini kuting.");
+      return false;
+    }
+
+    broadcastInProgress = true;
+    try {
+      await ctx.reply("Xabar yuborish boshlandi.");
+    } catch (error) {
+      broadcastInProgress = false;
+      throw error;
+    }
+
+    const draft = typeof draftOrText === "string"
+      ? draftOrText
+      : {
+          mediaMessageId: draftOrText.mediaMessageId,
+          textMessageId: draftOrText.textMessageId,
+          buttons: (draftOrText.buttons || []).map((button) => ({ ...button })),
+          style: draftOrText.style,
+        };
+    void (async () => {
+      try {
+        const result = await broadcast(bot, Subs, doc._id, draft, doc.ownerId);
+        await bot.sendMessage(
+          doc.ownerId,
+          `Yuborildi: ${result.sent}\nXatolar: ${result.failed}`,
+        );
+      } catch (error) {
+        console.error(`@${doc.username} ommaviy xabar yuborilmadi:`, error.message);
+        try {
+          await bot.sendMessage(
+            doc.ownerId,
+            "Ommaviy xabar yuborishda xatolik yuz berdi. Keyinroq qayta urinib ko'ring.",
+          );
+        } catch (notifyError) {
+          console.error(`@${doc.username} ommaviy yuborish xatosini bildira olmadi:`, notifyError.message);
+        }
+      } finally {
+        broadcastInProgress = false;
+      }
+    })();
+    return true;
+  }
+
   const panelText = () => {
     const channels = getRequiredChannels(doc);
     const lines = channels.length
@@ -574,10 +621,8 @@ function registerAdminPanel(bot, {
           return;
         }
         pendingAction = null;
-        await ctx.reply("Xabar yuborish boshlandi.");
-        const result = await broadcast(bot, Subs, doc._id, text, doc.ownerId);
+        await startBroadcast(ctx, text);
         broadcastDraft = null;
-        await ctx.reply(`Yuborildi: ${result.sent}\nXatolar: ${result.failed}`);
         return;
       }
       await ctx.reply("GIF, video, rasm yoki fayl yuboring. Media yubormasangiz \"Mediasiz davom etish\" tugmasini bosing.");
@@ -705,9 +750,7 @@ function registerAdminPanel(bot, {
         return;
       }
       pendingAction = null;
-      await ctx.reply("Xabar yuborish boshlandi.");
-      const result = await broadcast(bot, Subs, doc._id, text, doc.ownerId);
-      await ctx.reply(`Yuborildi: ${result.sent}\nXatolar: ${result.failed}`);
+      await startBroadcast(ctx, text);
       return;
     }
 
@@ -1137,10 +1180,9 @@ function registerAdminPanel(bot, {
     if (ctx.text === "admin:broadcast:send") {
       if (pendingAction !== "broadcast-preview" || !broadcastDraft) return;
       pendingAction = null;
-      await ctx.reply("Xabar yuborish boshlandi.");
-      const result = await broadcast(bot, Subs, doc._id, broadcastDraft, doc.ownerId);
+      const started = await startBroadcast(ctx, broadcastDraft);
+      if (!started) return;
       broadcastDraft = null;
-      await ctx.reply(`Yuborildi: ${result.sent}\nXatolar: ${result.failed}`);
     }
   });
 

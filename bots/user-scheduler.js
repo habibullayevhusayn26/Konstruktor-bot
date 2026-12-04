@@ -668,12 +668,12 @@ function registerUserSchedulerSession(bot, options) {
   }
 
   async function confirmPersonalSend(ctx) {
-    if (!pendingPersonalSend) {
-      await ctx.reply("Tasdiqlash uchun kutilayotgan shaxsiy xabar topilmadi.");
-      return;
-    }
     if (sendingPersonalMessage) {
       await ctx.reply("Shaxsiy xabarlar hozir yuborilmoqda. Tugashini kuting.");
+      return;
+    }
+    if (!pendingPersonalSend) {
+      await ctx.reply("Tasdiqlash uchun kutilayotgan shaxsiy xabar topilmadi.");
       return;
     }
     if (!userClient) {
@@ -682,63 +682,76 @@ function registerUserSchedulerSession(bot, options) {
       return;
     }
 
-    const targets = await availablePrivateTargets({ refresh: true });
-    const targetsById = new Map(targets.map((target) => [target.peerId, target]));
-    const recipients = pendingPersonalSend.peerIds
-      .map((peerId) => targetsById.get(peerId))
-      .filter(Boolean);
     const message = pendingPersonalSend;
-    const missing = (Number(message.missing) || 0) + message.peerIds.length - recipients.length;
     pendingPersonalSend = null;
-    if (!recipients.length) {
-      await ctx.reply("Tanlangan shaxsiy chatlar endi mavjud emas. Yuborish bekor qilindi.");
-      return;
-    }
-
     sendingPersonalMessage = true;
     let completePersonalSend;
     personalSendCompletion = new Promise((resolve) => {
       completePersonalSend = resolve;
     });
-    let sent = 0;
-    let failed = 0;
-    let notAttempted = missing;
     try {
-      await ctx.reply(`Yuborish boshlandi: ${recipients.length} ta shaxsiy chat.`);
-      for (let index = 0; index < recipients.length; index++) {
-        if (index > 0) {
-          await new Promise((resolve) => setTimeout(resolve, TARGET_SEND_DELAY_MS));
+      await ctx.reply("Shaxsiy xabarlarni yuborish boshlandi.");
+    } catch (error) {
+      sendingPersonalMessage = false;
+      personalSendCompletion = null;
+      completePersonalSend();
+      throw error;
+    }
+
+    void (async () => {
+      let sent = 0;
+      let failed = 0;
+      let notAttempted = 0;
+      try {
+        const targets = await availablePrivateTargets({ refresh: true });
+        const targetsById = new Map(targets.map((target) => [target.peerId, target]));
+        const recipients = message.peerIds
+          .map((peerId) => targetsById.get(peerId))
+          .filter(Boolean);
+        notAttempted = (Number(message.missing) || 0) + message.peerIds.length - recipients.length;
+        if (!recipients.length) {
+          await notifyOwner("Tanlangan shaxsiy chatlar endi mavjud emas. Yuborish bekor qilindi.");
+          return;
         }
-        const target = recipients[index];
-        try {
-          await userClient.sendMessage(target.dialog, {
-            message: message.text,
-            formattingEntities: message.entities,
-          });
-          sent++;
-        } catch (error) {
-          failed++;
-          const detail = error?.errorMessage || error?.message || error?.name || "Noma'lum xato";
-          console.error(
-            `User scheduler ${doc._id} shaxsiy chat ${target.peerId} ga xabar yubora olmadi:`,
-            detail,
-          );
-          if (/FLOOD_WAIT|SLOWMODE_WAIT|TOO_MANY_REQUESTS/i.test(detail)) {
-            notAttempted += recipients.length - index - 1;
-            break;
+
+        for (let index = 0; index < recipients.length; index++) {
+          if (index > 0) {
+            await new Promise((resolve) => setTimeout(resolve, TARGET_SEND_DELAY_MS));
+          }
+          const target = recipients[index];
+          try {
+            await userClient.sendMessage(target.dialog, {
+              message: message.text,
+              formattingEntities: message.entities,
+            });
+            sent++;
+          } catch (error) {
+            failed++;
+            const detail = error?.errorMessage || error?.message || error?.name || "Noma'lum xato";
+            console.error(
+              `User scheduler ${doc._id} shaxsiy chat ${target.peerId} ga xabar yubora olmadi:`,
+              detail,
+            );
+            if (/FLOOD_WAIT|SLOWMODE_WAIT|TOO_MANY_REQUESTS/i.test(detail)) {
+              notAttempted += recipients.length - index - 1;
+              break;
+            }
           }
         }
+        await notifyOwner(
+          `Shaxsiy xabar yuborish yakunlandi.\n✅ Yuborildi: ${sent}\n❌ Xato: ${failed}\n⏭ O'tkazib yuborildi: ${notAttempted}`,
+          { reply_markup: panelKeyboard() },
+        );
+      } catch (error) {
+        console.error(`User scheduler ${doc._id} shaxsiy xabar yuborish jarayoni xatolandi:`, error.message);
+        await notifyOwner("Shaxsiy xabar yuborishda xatolik yuz berdi. Akkaunt holatini tekshiring.");
+      } finally {
+        sendingPersonalMessage = false;
+        selectedPersonalPeerIds.clear();
+        completePersonalSend();
+        personalSendCompletion = null;
       }
-    } finally {
-      sendingPersonalMessage = false;
-      selectedPersonalPeerIds.clear();
-      completePersonalSend();
-      personalSendCompletion = null;
-    }
-    await ctx.reply(
-      `Shaxsiy xabar yuborish yakunlandi.\n✅ Yuborildi: ${sent}\n❌ Xato: ${failed}\n⏭ O'tkazib yuborildi: ${notAttempted}`,
-      { reply_markup: panelKeyboard() },
-    );
+    })();
   }
 
   async function availableTargets(kind, client = userClient) {
@@ -972,8 +985,15 @@ function registerUserSchedulerSession(bot, options) {
             userId: entity.user?.id,
           });
           break;
-        case "custom_emoji":
-          continue;
+        case "custom_emoji": {
+          const documentId = String(entity.custom_emoji_id || "");
+          if (!/^[1-9]\d*$/.test(documentId)) continue;
+          convertedEntity = new Api.MessageEntityCustomEmoji({
+            ...params,
+            documentId: BigInt(documentId),
+          });
+          break;
+        }
         case "spoiler":
           convertedEntity = new Api.MessageEntitySpoiler(params);
           break;

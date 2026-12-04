@@ -107,6 +107,14 @@ function registerTestScheduler(bot, options) {
   return { runtime, userRecords: store.records, replies, callbackAnswers };
 }
 
+async function waitForCondition(condition, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test("user scheduler is registered as a generated bot type", () => {
   assert.equal(BOT_TYPES["user-scheduler"].module, "user-scheduler");
   assert.equal(BOT_TYPES["user-scheduler"].runtime, undefined);
@@ -856,6 +864,15 @@ test("personal messages can target selected or all private chats one message at 
   const bot = new BotConstructor("test-token");
   const replies = [];
   const sentMessages = [];
+  let releaseFirstSend;
+  let signalFirstSend;
+  let blockNextSend = true;
+  const firstSendGate = new Promise((resolve) => {
+    releaseFirstSend = resolve;
+  });
+  const firstSendStarted = new Promise((resolve) => {
+    signalFirstSend = resolve;
+  });
   const friend = { className: "User", id: 501, firstName: "Friend" };
   const secondFriend = { className: "User", id: 503, firstName: "Second" };
   const group = { className: "Chat", id: 700, title: "Group" };
@@ -871,10 +888,17 @@ test("personal messages can target selected or all private chats one message at 
       { isUser: true, title: "My account", entity: { className: "User", id: 77 } },
     ],
     getPeerId: async (entity) => String(entity.id),
-    sendMessage: async (target, message) => sentMessages.push({
-      targetId: String(target.entity.id),
-      message,
-    }),
+    sendMessage: async (target, message) => {
+      sentMessages.push({
+        targetId: String(target.entity.id),
+        message,
+      });
+      if (blockNextSend) {
+        blockNextSend = false;
+        signalFirstSend();
+        await firstSendGate;
+      }
+    },
     disconnect: async () => {},
   };
   const oldApiId = process.env.TELEGRAM_API_ID;
@@ -990,12 +1014,18 @@ test("personal messages can target selected or all private chats one message at 
         message_id: 6,
         chat: { id: 77, type: "private" },
         from: { id: 77 },
-        text: "Tanlangan chatlarga salom",
+        text: "🦖 Tanlangan chatlarga salom",
+        entities: [{
+          type: "custom_emoji",
+          offset: 0,
+          length: 2,
+          custom_emoji_id: "5260726538302660868",
+        }],
       },
     });
     assert.equal(sentMessages.length, 0);
     assert.match(replies.at(-1).text, /Qabul qiluvchilar: 2 ta/);
-    await bot.processUpdate({
+    const confirmation = bot.processUpdate({
       callback_query: {
         id: "confirm-selected",
         from: { id: 77 },
@@ -1003,11 +1033,36 @@ test("personal messages can target selected or all private chats one message at 
         data: "userbot:personal-send",
       },
     });
+    await firstSendStarted;
+    const confirmationReturned = await Promise.race([
+      confirmation.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 100)),
+    ]);
+    assert.equal(confirmationReturned, true);
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    assert.ok(replies.some((reply) =>
+      reply.options?.reply_markup?.inline_keyboard.flat()
+        .some((button) => button.text === "👤 Shaxsiydan xabar"),
+    ));
+    releaseFirstSend();
+    await waitForCondition(() => sentMessages.length >= 2);
+    await waitForCondition(() =>
+      replies.some((reply) => reply.text.includes("Shaxsiy xabar yuborish yakunlandi")),
+    );
     assert.deepEqual(
       sentMessages.map((sent) => sent.targetId),
       ["501", "503"],
     );
-    assert.ok(sentMessages.every((sent) => sent.message.message === "Tanlangan chatlarga salom"));
+    assert.ok(sentMessages.every((sent) => sent.message.message === "🦖 Tanlangan chatlarga salom"));
+    const sentCustomEmoji = sentMessages[0].message.formattingEntities[0];
+    assert.equal(sentCustomEmoji.className, "MessageEntityCustomEmoji");
+    assert.equal(sentCustomEmoji.documentId.toString(), "5260726538302660868");
 
     await bot.processUpdate({
       callback_query: {
@@ -1041,6 +1096,10 @@ test("personal messages can target selected or all private chats one message at 
         data: "userbot:personal-send",
       },
     });
+    await waitForCondition(() => sentMessages.length >= 4);
+    await waitForCondition(() =>
+      replies.filter((reply) => reply.text.includes("Shaxsiy xabar yuborish yakunlandi")).length >= 2,
+    );
     assert.deepEqual(
       sentMessages.map((sent) => sent.targetId),
       ["501", "503", "501", "503"],
@@ -1048,6 +1107,7 @@ test("personal messages can target selected or all private chats one message at 
     assert.ok(sentMessages.slice(2).every((sent) => sent.message.message === "Barchaga salom"));
     assert.match(replies.at(-1).text, /Yuborildi: 2/);
   } finally {
+    releaseFirstSend();
     await runtime.stop();
     if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
     else process.env.TELEGRAM_API_ID = oldApiId;
@@ -1430,15 +1490,15 @@ test("text schedules send directly even if source MTProto copy validation fails"
           mtprotoMessageIds: [999],
           forwarded: false,
           description: "matn",
-          text: "Oddiy matn xabari",
+          text: "🦖 Oddiy matn xabari",
           entities: [{
             type: "custom_emoji",
             offset: 0,
-            length: 1,
+            length: 2,
             custom_emoji_id: "5260726538302660868",
           }],
         },
-        intervalSeconds: 10,
+        intervalSeconds: 600,
         chatIds: ["peer-1"],
         enabled: true,
         nextRunAt: new Date(Date.now() - 1_000),
@@ -1470,6 +1530,14 @@ test("text schedules send directly even if source MTProto copy validation fails"
       encryptSecret: (value) => value,
       decryptSecret: (value) => value,
       createTelegramClient: () => client,
+      createSessionBot: (token, botOptions) => {
+        const sessionBot = new BotConstructor(token, botOptions);
+        sessionBot.api = async (method) =>
+          method === "getMe" ? { username: "test_user_bot" } : true;
+        sessionBot.sendMessage = async () => ({ message_id: 1 });
+        sessionBot.answerCallbackQuery = async () => true;
+        return sessionBot;
+      },
     });
 
     await runtime.start();
@@ -1477,11 +1545,13 @@ test("text schedules send directly even if source MTProto copy validation fails"
     assert.equal(sent.length, 1);
     assert.equal(
       sent[0].params.message,
-      "Oddiy matn xabari\n\nXabar @test_user_bot orqali yuborildi!",
+      "🦖 Oddiy matn xabari\n\nXabar @test_user_bot orqali yuborildi!",
     );
-    assert.ok(sent[0].params.formattingEntities.every(
-      (entity) => entity.className !== "MessageEntityCustomEmoji",
-    ));
+    const customEmoji = sent[0].params.formattingEntities.find(
+      (entity) => entity.className === "MessageEntityCustomEmoji",
+    );
+    assert.ok(customEmoji);
+    assert.equal(customEmoji.documentId.toString(), "5260726538302660868");
     await runtime.stop();
   } finally {
     if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
@@ -1510,7 +1580,7 @@ test("scheduled messages copy owner forwards and preserve third-party forwards",
           userSchedule: {
             message: "",
             messageRef: { messageIds: [42], forwarded, description: "video" },
-            intervalSeconds: 10,
+            intervalSeconds: 600,
             chatIds: ["peer-1"],
             enabled: true,
             nextRunAt: new Date(Date.now() - 1_000),
@@ -1550,6 +1620,14 @@ test("scheduled messages copy owner forwards and preserve third-party forwards",
           encryptSecret: (value) => value,
           decryptSecret: (value) => value,
           createTelegramClient: () => client,
+          createSessionBot: (token, botOptions) => {
+            const sessionBot = new BotConstructor(token, botOptions);
+            sessionBot.api = async (method) =>
+              method === "getMe" ? { username: "test_user_bot" } : true;
+            sessionBot.sendMessage = async () => ({ message_id: 1 });
+            sessionBot.answerCallbackQuery = async () => true;
+            return sessionBot;
+          },
         });
 
         try {

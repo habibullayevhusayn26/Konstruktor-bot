@@ -1319,6 +1319,91 @@ test("loading feedback can be disabled for a specific bot instance", async () =>
   assert.deepEqual(sentMessages, []);
 });
 
+test("admin broadcast does not block the bot from handling new messages", async () => {
+  const bot = new BotConstructor("test-token");
+  const doc = { _id: 456, ownerId: 77, username: "test_bot" };
+  const replies = [];
+  let releaseDelivery;
+  let signalDeliveryStarted;
+  let signalBroadcastFinished;
+  const deliveryGate = new Promise((resolve) => {
+    releaseDelivery = resolve;
+  });
+  const deliveryStarted = new Promise((resolve) => {
+    signalDeliveryStarted = resolve;
+  });
+  const broadcastFinished = new Promise((resolve) => {
+    signalBroadcastFinished = resolve;
+  });
+
+  bot.sendMessage = async (chatId, text) => {
+    replies.push({ chatId, text });
+    if (chatId === 88) {
+      signalDeliveryStarted();
+      await deliveryGate;
+    }
+    if (chatId === 77 && text.startsWith("Yuborildi:")) {
+      signalBroadcastFinished();
+    }
+  };
+  bot.editMessageText = async (_chatId, _messageId, text) => replies.push({ chatId: 77, text });
+  bot.answerCallbackQuery = async () => true;
+  registerAdminPanel(bot, {
+    doc,
+    Bots: {},
+    Subs: { find: () => [{ userId: 88 }] },
+  });
+
+  try {
+    await bot.processUpdate({
+      callback_query: {
+        id: "broadcast",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "admin:broadcast",
+      },
+    });
+    const broadcastUpdate = bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "Broadcast matni",
+      },
+    });
+    await Promise.race([
+      deliveryStarted,
+      new Promise((_resolve, reject) =>
+        setTimeout(() => reject(new Error("Broadcast delivery did not start.")), 1_000),
+      ),
+    ]);
+
+    const handlerReturned = await Promise.race([
+      broadcastUpdate.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 100)),
+    ]);
+    assert.equal(handlerReturned, true);
+
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/admin",
+      },
+    });
+    assert.ok(replies.some((reply) => reply.text.includes("admin paneli")));
+  } finally {
+    releaseDelivery();
+  }
+
+  await Promise.race([
+    broadcastFinished,
+    new Promise((_resolve, reject) =>
+      setTimeout(() => reject(new Error("Broadcast did not finish.")), 1_000),
+    ),
+  ]);
+  assert.ok(replies.some((reply) => reply.text.includes("Xabar yuborish boshlandi")));
+});
+
 test("slow channel-post handlers show loading privately to the bot owner", async () => {
   const bot = new BotConstructor("test-token", {
     loadingDelay: 0,
@@ -2074,6 +2159,10 @@ test("bot admin panel rejects non-owners and lets owner set channel", async () =
   const replies = [];
   const edits = [];
   const sentMessages = [];
+  let signalBroadcastFinished;
+  const broadcastFinished = new Promise((resolve) => {
+    signalBroadcastFinished = resolve;
+  });
   const Bots = {
     updateOne: async (_filter, update) => updates.push(update),
   };
@@ -2096,6 +2185,7 @@ test("bot admin panel rejects non-owners and lets owner set channel", async () =
   bot.sendMessage = async (chatId, text) => {
     replies.push(text);
     sentMessages.push({ chatId, text });
+    if (chatId === 55 && text.startsWith("Yuborildi:")) signalBroadcastFinished();
   };
   bot.editMessageText = async (_chatId, _messageId, text) => edits.push(text);
   registerAdminPanel(bot, { doc, Bots, Subs });
@@ -2157,6 +2247,12 @@ test("bot admin panel rejects non-owners and lets owner set channel", async () =
   await bot.processUpdate({
     message: { ...ownerMessage, text: "Sinov xabari" },
   });
+  await Promise.race([
+    broadcastFinished,
+    new Promise((_resolve, reject) =>
+      setTimeout(() => reject(new Error("Admin broadcast did not finish.")), 1_000),
+    ),
+  ]);
   assert.equal(sentMessages.filter((message) => message.chatId === 101 || message.chatId === 102).length, 2);
 
   await bot.processUpdate({
