@@ -841,16 +841,25 @@ test("each private user gets an isolated panel and schedule", async () => {
 
   assert.equal(replies.length, 5);
   assert.equal(callbackAnswers.length, 1);
-  assert.match(replies[0].text, /USER BOT — ASOSIY MENYU/);
+  assert.match(replies[0].text, /USER BOT.*Asosiy menyu/);
   assert.match(replies[0].text, /Akkaunt:/);
+  assert.equal(replies[0].options.parse_mode, "HTML");
   assert.deepEqual(
-    replies[0].options.reply_markup.inline_keyboard.map((row) => row[0].text),
-    ["🤖 Auto xabar", "👤 Shaxsiydan xabar", "⭐ Premium tarif", "⚙️ Akkaunt"],
+    replies[0].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
+    [
+      ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["⭐ Premium tarif"],
+      ["⚙️ Akkaunt"],
+    ],
   );
-  assert.match(replies[1].text, /USER BOT — ASOSIY MENYU/);
+  assert.match(replies[1].text, /USER BOT.*Asosiy menyu/);
   assert.deepEqual(
-    replies[1].options.reply_markup.inline_keyboard.map((row) => row[0].text),
-    ["🤖 Auto xabar", "👤 Shaxsiydan xabar", "⭐ Premium tarif", "⚙️ Akkaunt"],
+    replies[1].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
+    [
+      ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["⭐ Premium tarif"],
+      ["⚙️ Akkaunt"],
+    ],
   );
   assert.equal(replies[2].chatId, 88);
   assert.match(replies[2].text, /Qaysi xabar takror yuborilsin/);
@@ -858,6 +867,127 @@ test("each private user gets an isolated panel and schedule", async () => {
   assert.equal(userRecords.get("123456:88").userSchedule.messageRef.description, "matn");
   assert.equal(userRecords.get("123456:77").userSchedule.message, undefined);
   await runtime.stop();
+});
+
+test("User Bot main, auto-message, and Premium menus use the requested layouts", async () => {
+  const bot = new BotConstructor("test-token");
+  const replies = [];
+  bot.sendMessage = async (chatId, text, options) => {
+    replies.push({ chatId, text, options });
+  };
+  bot.answerCallbackQuery = async () => true;
+  const tolovPayments = {
+    isConfigured: () => true,
+    resume: async () => {},
+    stop: () => {},
+  };
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      premiumSettings: { stars: { 1: 100, 3: 250, 12: 800 } },
+    },
+    replies,
+    tolovPayments,
+  });
+
+  try {
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    const mainMenu = replies.at(-1);
+    assert.match(mainMenu.text, /🤖 <b>USER BOT<\/b>  • Asosiy menyu/);
+    assert.match(mainMenu.text, /<blockquote>/);
+    assert.equal(mainMenu.options.parse_mode, "HTML");
+    assert.deepEqual(
+      mainMenu.options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
+      [
+        ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+        ["⭐ Premium tarif"],
+        ["⚙️ Akkaunt"],
+      ],
+    );
+    assert.deepEqual(
+      mainMenu.options.reply_markup.inline_keyboard.map((row) =>
+        row.map((button) => button.style || "default"),
+      ),
+      [["primary", "primary"], ["success"], ["default"]],
+    );
+
+    await bot.processUpdate({
+      callback_query: {
+        id: "premium-layout",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "premium:show",
+      },
+    });
+    const premiumMenu = replies.at(-1);
+    assert.match(premiumMenu.text, /<b>PREMIUM TARIF<\/b>/);
+    assert.match(premiumMenu.text, /<blockquote><b>Bepul<\/b>/);
+    assert.match(premiumMenu.text, /<blockquote><b>Premium<\/b>/);
+    assert.equal(premiumMenu.options.parse_mode, "HTML");
+    assert.deepEqual(
+      premiumMenu.options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
+      [
+        ["⭐ 1 oy • 100", "⭐ 3 oy • 250", "⭐ 12 oy • 800"],
+        ["💳 Avto to'lov", "💰 Balansdan"],
+        ["📋 Tarifim", "🧾 To'lovlar"],
+        ["⬅️ Asosiy menyu"],
+      ],
+    );
+    assert.deepEqual(
+      premiumMenu.options.reply_markup.inline_keyboard.map((row) =>
+        row.map((button) => button.style || "default"),
+      ),
+      [
+        ["primary", "primary", "primary"],
+        ["success", "success"],
+        ["default", "default"],
+        ["default"],
+      ],
+    );
+
+    await bot.processUpdate({
+      callback_query: {
+        id: "auto-layout",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 2 },
+        data: "userbot:auto",
+      },
+    });
+    const autoMenu = replies.at(-1);
+    assert.match(autoMenu.text, /<b>AUTO XABAR<\/b>/);
+    assert.match(autoMenu.text, /<blockquote>/);
+    assert.equal(autoMenu.options.parse_mode, "HTML");
+    assert.deepEqual(
+      autoMenu.options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
+      [
+        ["✅ Chatlar", "📨 Xabar"],
+        ["⏱ Interval", "📅 Jadval"],
+        ["🚀 Ko'rib chiqish va boshlash"],
+        ["⏸ To'xtatish", "🔙 Asosiy menyu"],
+      ],
+    );
+    assert.deepEqual(
+      autoMenu.options.reply_markup.inline_keyboard.map((row) =>
+        row.map((button) => button.style || "default"),
+      ),
+      [
+        ["primary", "primary"],
+        ["primary", "primary"],
+        ["success"],
+        ["danger", "default"],
+      ],
+    );
+  } finally {
+    await runtime.stop();
+  }
 });
 
 test("personal messages can target selected or all private chats one message at a time", async () => {
@@ -936,11 +1066,11 @@ test("personal messages can target selected or all private chats one message at 
       },
     });
     const autoButtons = replies.at(-1).options.reply_markup.inline_keyboard.flat();
-    assert.ok(autoButtons.some((button) => button.text === "💬 Chatlarni tanlash"));
-    assert.ok(autoButtons.some((button) => button.text === "📨 Xabarni rejalashtirish"));
+    assert.ok(autoButtons.some((button) => button.text === "✅ Chatlar"));
+    assert.ok(autoButtons.some((button) => button.text === "📨 Xabar"));
     assert.ok(autoButtons.some((button) => button.text === "⏱ Interval"));
     assert.ok(autoButtons.some((button) => button.text === "📅 Jadval"));
-    assert.ok(autoButtons.some((button) => button.text === "👀 Ko'rib chiqish va boshlash"));
+    assert.ok(autoButtons.some((button) => button.text === "🚀 Ko'rib chiqish va boshlash"));
     await bot.processUpdate({
       callback_query: {
         id: "open-schedule",
@@ -1048,7 +1178,7 @@ test("personal messages can target selected or all private chats one message at 
     });
     assert.ok(replies.some((reply) =>
       reply.options?.reply_markup?.inline_keyboard.flat()
-        .some((button) => button.text === "👤 Shaxsiydan xabar"),
+        .some((button) => button.text === "✉️ Shaxsiydan xabar"),
     ));
     releaseFirstSend();
     await waitForCondition(() => sentMessages.length >= 2);
@@ -1162,8 +1292,8 @@ test("legacy bot-owner account is migrated without sharing it with other users",
 
     assert.equal(userRecords.get("123456:77").userSessionEncrypted, "owner-encrypted-session");
     assert.equal(userRecords.get("123456:88").userSessionEncrypted, undefined);
-    assert.match(replies[0].text, /Akkaunt: @owner/);
-    assert.match(replies[1].text, /Akkaunt: ulangan emas/);
+    assert.match(replies[0].text, /Akkaunt:<\/b> @owner/);
+    assert.match(replies[1].text, /Akkaunt:<\/b> ulangan emas/);
   } finally {
     await runtime.stop();
     if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;

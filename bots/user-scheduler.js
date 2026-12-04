@@ -193,6 +193,15 @@ function formatInterval(seconds) {
   ].join(":");
 }
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"]/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+  })[character]);
+}
+
 function makeAutoFooter(username) {
   const normalizedUsername = String(username || "").replace(/^@/, "");
   return normalizedUsername
@@ -374,10 +383,12 @@ function registerUserSchedulerSession(bot, options) {
   function panelKeyboard() {
     return {
       inline_keyboard: [
-        [{ text: "🤖 Auto xabar", callback_data: "userbot:auto", style: "primary" }],
-        [{ text: "👤 Shaxsiydan xabar", callback_data: "userbot:personal", style: "primary" }],
-        [{ text: "⭐ Premium tarif", callback_data: "premium:show", style: "primary" }],
-        [{ text: "⚙️ Akkaunt", callback_data: "userbot:account", style: "primary" }],
+        [
+          { text: "🤖 Auto xabar", callback_data: "userbot:auto", style: "primary" },
+          { text: "✉️ Shaxsiydan xabar", callback_data: "userbot:personal", style: "primary" },
+        ],
+        [{ text: "⭐ Premium tarif", callback_data: "premium:show", style: "success" }],
+        [{ text: "⚙️ Akkaunt", callback_data: "userbot:account" }],
       ],
     };
   }
@@ -386,16 +397,18 @@ function registerUserSchedulerSession(bot, options) {
     return {
       inline_keyboard: [
         [
-          { text: "💬 Chatlarni tanlash", callback_data: "userbot:chats", style: "primary" },
-          { text: "📨 Xabarni rejalashtirish", callback_data: "userbot:message", style: "primary" },
+          { text: "✅ Chatlar", callback_data: "userbot:chats", style: "primary" },
+          { text: "📨 Xabar", callback_data: "userbot:message", style: "primary" },
         ],
         [
           { text: "⏱ Interval", callback_data: "userbot:interval", style: "primary" },
           { text: "📅 Jadval", callback_data: "userbot:schedule", style: "primary" },
         ],
-        [{ text: "👀 Ko'rib chiqish va boshlash", callback_data: "userbot:preview", style: "success" }],
-        [{ text: "⏸ To'xtatish", callback_data: "userbot:stop", style: "danger" }],
-        [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
+        [{ text: "🚀 Ko'rib chiqish va boshlash", callback_data: "userbot:preview", style: "success" }],
+        [
+          { text: "⏸ To'xtatish", callback_data: "userbot:stop", style: "danger" },
+          { text: "🔙 Asosiy menyu", callback_data: "userbot:home" },
+        ],
       ],
     };
   }
@@ -426,34 +439,39 @@ function registerUserSchedulerSession(bot, options) {
         ? "Telegram akkaunt"
         : "ulangan emas";
     const text =
-      `${extraText ? `${extraText}\n\n` : ""}` +
-      `🖼 USER BOT — ASOSIY MENYU\n` +
-      `━━━━━━━━━━━━━━━━━━\n\n` +
-      `👤 Akkaunt: ${account}\n` +
-      `🆔 Telegram ID: ${ownerId}\n` +
-      `⭐ Tarif: ${doc.premium ? "Premium" : "Bepul"}\n` +
-      `💰 Balans: ${Number(doc.balance) || 0} so'm\n` +
-      `\nBo'limni tanlang:`;
+      `${extraText ? `${escapeHtml(extraText)}\n\n` : ""}` +
+      `🤖 <b>USER BOT</b>  • Asosiy menyu\n\n` +
+      `<blockquote>` +
+      `👤 <b>Akkaunt:</b> ${escapeHtml(account)}\n` +
+      `🆔 <b>ID:</b> ${ownerId}\n` +
+      `⭐ <b>Tarif:</b> ${doc.premium ? "Premium" : "Bepul"}\n` +
+      `💰 <b>Balans:</b> ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm` +
+      `</blockquote>\n\n` +
+      `👇 <i>Kerakli bo'limni tanlang:</i>`;
     const markup = panelKeyboard();
     if (edit && typeof ctx.edit === "function") {
-      await ctx.edit(text, { reply_markup: markup });
+      await ctx.edit(text, { parse_mode: "HTML", reply_markup: markup });
     } else {
-      await ctx.reply(text, { reply_markup: markup });
+      await ctx.reply(text, { parse_mode: "HTML", reply_markup: markup });
     }
   }
 
   async function showAutoPanel(ctx) {
     const schedule = getSchedule();
     const text =
-      `🤖 AUTO XABAR\n\n` +
-      `💬 Tanlangan chatlar: ${schedule.chatIds.length} ta\n` +
-      `📨 Xabar turi: ${hasScheduleMessage(schedule) ? "tanlangan" : "tanlanmagan"}\n` +
-      `⏱ Interval: ${formatInterval(Number(schedule.intervalSeconds) || MIN_INTERVAL_SECONDS)}\n` +
-      `📅 Jadval: ${schedule.enabled ? "🟢 Faol" : "🔴 To'xtatilgan"}\n` +
-      `⏭ Keyingi yuborish: ${schedule.nextRunAt
+      `🤖 <b>AUTO XABAR</b>\n\n` +
+      `<blockquote>` +
+      `✅ <b>Chatlar:</b> ${schedule.chatIds.length} ta tanlangan\n` +
+      `📨 <b>Xabar turi:</b> ${hasScheduleMessage(schedule) ? "Tanlangan" : "Tanlanmagan"}\n` +
+      `⏱ <b>Interval:</b> ${formatInterval(Number(schedule.intervalSeconds) || MIN_INTERVAL_SECONDS)}\n` +
+      `${schedule.enabled ? "🟢" : "🔴"} <b>Holat:</b> ${schedule.enabled ? "Ishlayapti" : "To'xtatilgan"}\n` +
+      `⏭ <b>Keyingi yuborish:</b> ${schedule.nextRunAt
         ? new Date(schedule.nextRunAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })
         : "Belgilanmagan"}`;
-    await ctx.reply(text, { reply_markup: autoPanelKeyboard() });
+    await ctx.reply(`${text}</blockquote>`, {
+      parse_mode: "HTML",
+      reply_markup: autoPanelKeyboard(),
+    });
   }
 
   async function showSchedule(ctx) {
@@ -2846,40 +2864,40 @@ function registerUserScheduler(bot, options) {
   async function showPremium(ctx) {
     const status = await getPremiumStatus(ctx.from.id);
     const premiumSettings = getPremiumSettings();
-    const statusText = status.active
-      ? `Faol — ${status.premiumUntil.toLocaleDateString("uz-UZ")} gacha`
-      : "Faol emas";
+    const activeStatus = status.active
+      ? `✅ Faol: ${status.premiumUntil.toLocaleDateString("uz-UZ")} gacha`
+      : "🔴 Faol emas";
     await ctx.reply(
-      `⭐ PREMIUM TARIF\n\n` +
-        `Bepul:\n` +
-        `• Chatlar: 20 ta\n` +
-        `• Minimal interval: 10 daqiqa\n` +
-        `• Akkauntlar: 1 ta\n` +
-        `• Xabar oxirida reklama bor\n\n` +
-        `Premium:\n` +
-        `• Chatlar: cheksiz\n` +
-        `• Minimal interval: 10 soniya\n` +
-        `• Akkauntlar: ko'p\n` +
-        `• Premium emoji, rasm, video va fayllar\n` +
-        `• Xabarda reklama yo'q\n\n` +
-        `Holatingiz: ${statusText}\n` +
-          `🆔 Telegram ID: ${ctx.from.id}\n` +
-        `Balans: ${status.balance.toLocaleString("uz-UZ")} so'm`,
+      `⭐ <b>PREMIUM TARIF</b>\n\n` +
+        `<blockquote><b>Bepul</b>\n` +
+        `20 ta chat • 1 ta akkaunt\n` +
+        `Interval: kamida 10 daqiqa\n` +
+        `Xabar oxirida reklama bor</blockquote>\n\n` +
+        `<blockquote><b>Premium</b>\n` +
+        `Cheksiz chat • 1 ta akkaunt\n` +
+        `Interval: kamida 10 soniya\n` +
+        `Rasm, video, fayl, emoji • reklamasiz</blockquote>\n\n` +
+        `${activeStatus}  |  Balans: ${status.balance.toLocaleString("uz-UZ")} so'm`,
       {
+        parse_mode: "HTML",
         reply_markup: {
           inline_keyboard: [
             [
-              { text: `1 oy — ⭐ ${premiumSettings.stars[1]}`, callback_data: "premium:buy:1", style: "primary" },
-              { text: `3 oy — ⭐ ${premiumSettings.stars[3]}`, callback_data: "premium:buy:3", style: "primary" },
-              { text: `12 oy — ⭐ ${premiumSettings.stars[12]}`, callback_data: "premium:buy:12", style: "primary" },
+              { text: `⭐ 1 oy • ${premiumSettings.stars[1]}`, callback_data: "premium:buy:1", style: "primary" },
+              { text: `⭐ 3 oy • ${premiumSettings.stars[3]}`, callback_data: "premium:buy:3", style: "primary" },
+              { text: `⭐ 12 oy • ${premiumSettings.stars[12]}`, callback_data: "premium:buy:12", style: "primary" },
             ],
             ...(tolovPayments.isConfigured()
-              ? [[{ text: "💳 TolovAPI orqali to'lash", callback_data: "premium:autopay", style: "success" }]]
-              : []),
-            [{ text: "💰 Balansdan Premium olish", callback_data: "premium:balance", style: "primary" }],
+              ? [
+                  [
+                    { text: "💳 Avto to'lov", callback_data: "premium:autopay", style: "success" },
+                    { text: "💰 Balansdan", callback_data: "premium:balance", style: "success" },
+                  ],
+                ]
+              : [[{ text: "💰 Balansdan", callback_data: "premium:balance", style: "success" }]]),
             [
-              { text: "📋 Mening tarifim", callback_data: "premium:mine", style: "primary" },
-              { text: "📨 To'lov tarixi", callback_data: "premium:history", style: "primary" },
+              { text: "📋 Tarifim", callback_data: "premium:mine" },
+              { text: "🧾 To'lovlar", callback_data: "premium:history" },
             ],
             [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
           ],

@@ -10,7 +10,8 @@
   tanlash yoki barcha shaxsiy chatlarni tanlab, bittadan matnli xabar yuborish.
   Yuborishdan oldin xabar va qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi;
   guruhlar, kanallar va botlar chiqarib tashlanadi.
-- **Premium tarif** — tarifni ko'rish va shu bot ichida Stars bilan sotib olish
+- **Premium tarif** — bepul va Premium imkoniyatlarini ko'rish, Stars, **Avto to'lov**
+  yoki balans orqali tarif xarid qilish
 - **Akkaunt** — Telegram sessiyasi holati, balans va balansni to'ldirish
 
 Auto xabar va shaxsiy xabar bo'limlari uchun avval **Akkaunt** ichidan sessiya
