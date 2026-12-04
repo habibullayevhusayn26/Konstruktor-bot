@@ -822,25 +822,227 @@ test("each private user gets an isolated panel and schedule", async () => {
 
   assert.equal(replies.length, 5);
   assert.equal(callbackAnswers.length, 1);
-  assert.match(replies[0].text, /USER BOT — BOSHQARUV PANELI/);
-  assert.match(replies[0].text, /Interval: 01:00:00/);
-  assert.match(replies[0].text, /Tanlangan chatlar:/);
-  assert.doesNotMatch(replies[0].text, /Eng qisqa interval/);
-  assert.doesNotMatch(replies[0].text, /Har bir foydalanuvchi/);
-  assert.doesNotMatch(replies[0].text, /Yangi yuborishlar/);
-  assert.match(replies[0].options.reply_markup.inline_keyboard[0][0].text, /Akkaunt/);
-  assert.equal(replies[0].options.reply_markup.inline_keyboard[1].length, 2);
-  assert.equal(replies[0].options.reply_markup.inline_keyboard[3][0].text, "⭐ Premium tarif");
-  assert.equal(replies[0].options.reply_markup.inline_keyboard[4][0].style, "success");
-  assert.equal(replies[0].options.reply_markup.inline_keyboard[5][0].text, "⏸ To'xtatish");
-  assert.match(replies[1].text, /USER BOT — BOSHQARUV PANELI/);
-  assert.equal(replies[1].options.reply_markup.inline_keyboard[0][0].style, "primary");
+  assert.match(replies[0].text, /USER BOT — ASOSIY MENYU/);
+  assert.match(replies[0].text, /Akkaunt:/);
+  assert.deepEqual(
+    replies[0].options.reply_markup.inline_keyboard.map((row) => row[0].text),
+    ["🤖 Auto xabar", "👤 Shaxsiydan xabar", "⭐ Premium tarif", "⚙️ Akkaunt"],
+  );
+  assert.match(replies[1].text, /USER BOT — ASOSIY MENYU/);
+  assert.deepEqual(
+    replies[1].options.reply_markup.inline_keyboard.map((row) => row[0].text),
+    ["🤖 Auto xabar", "👤 Shaxsiydan xabar", "⭐ Premium tarif", "⚙️ Akkaunt"],
+  );
   assert.equal(replies[2].chatId, 88);
   assert.match(replies[2].text, /Qaysi xabar takror yuborilsin/);
   assert.deepEqual(userRecords.get("123456:88").userSchedule.messageRef.messageIds, [2]);
   assert.equal(userRecords.get("123456:88").userSchedule.messageRef.description, "matn");
   assert.equal(userRecords.get("123456:77").userSchedule.message, undefined);
   await runtime.stop();
+});
+
+test("personal messages can target selected or all private chats one message at a time", async () => {
+  const bot = new BotConstructor("test-token");
+  const replies = [];
+  const sentMessages = [];
+  const friend = { className: "User", id: 501, firstName: "Friend" };
+  const secondFriend = { className: "User", id: 503, firstName: "Second" };
+  const group = { className: "Chat", id: 700, title: "Group" };
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner" }),
+    getDialogs: async () => [
+      { isUser: true, title: "Friend", entity: friend },
+      { isUser: true, title: "Second", entity: secondFriend },
+      { isUser: true, title: "Bot account", entity: { className: "User", id: 502, bot: true } },
+      { isGroup: true, title: "Group", entity: group },
+      { isUser: true, title: "My account", entity: { className: "User", id: 77 } },
+    ],
+    getPeerId: async (entity) => String(entity.id),
+    sendMessage: async (target, message) => sentMessages.push({
+      targetId: String(target.entity.id),
+      message,
+    }),
+    disconnect: async () => {},
+  };
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "owner" },
+    },
+    replies,
+    encryptSecret: (value) => value,
+    decryptSecret: (value) => value,
+    createTelegramClient: () => client,
+  });
+
+  try {
+    await runtime.start();
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-auto",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "userbot:auto",
+      },
+    });
+    const autoButtons = replies.at(-1).options.reply_markup.inline_keyboard.flat();
+    assert.ok(autoButtons.some((button) => button.text === "💬 Chatlarni tanlash"));
+    assert.ok(autoButtons.some((button) => button.text === "📨 Xabarni rejalashtirish"));
+    assert.ok(autoButtons.some((button) => button.text === "⏱ Interval"));
+    assert.ok(autoButtons.some((button) => button.text === "📅 Jadval"));
+    assert.ok(autoButtons.some((button) => button.text === "👀 Ko'rib chiqish va boshlash"));
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-schedule",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 2 },
+        data: "userbot:schedule",
+      },
+    });
+    assert.match(replies.at(-1).text, /📅 JADVAL/);
+    assert.ok(
+      replies.at(-1).options.reply_markup.inline_keyboard.flat()
+        .some((button) => button.text === "👀 Ko'rib chiqish va boshlash"),
+    );
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-account",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 3 },
+        data: "userbot:account",
+      },
+    });
+    assert.match(replies.at(-1).text, /Balans:/);
+    assert.ok(
+      replies.at(-1).options.reply_markup.inline_keyboard.flat()
+        .some((button) => button.text === "💳 Balansni to'ldirish"),
+    );
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-private-picker",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "userbot:personal",
+      },
+    });
+    assert.ok(replies.at(-1).options.reply_markup.inline_keyboard.flat()
+      .some((button) => button.callback_data === "userbot:personal-all"));
+    await bot.processUpdate({
+      callback_query: {
+        id: "select-private-chats",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 2 },
+        data: "userbot:personal-select",
+      },
+    });
+    const pickerButtons = replies.at(-1).options.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(
+      pickerButtons.filter((button) => button.callback_data?.startsWith("userbot:personal-toggle:"))
+        .map((button) => button.callback_data),
+      ["userbot:personal-toggle:501:0", "userbot:personal-toggle:503:0"],
+    );
+    for (const [index, peerId] of ["501", "503"].entries()) {
+      await bot.processUpdate({
+        callback_query: {
+          id: `toggle-${peerId}`,
+          from: { id: 77 },
+          message: { chat: { id: 77, type: "private" }, message_id: 3 + index },
+          data: `userbot:personal-toggle:${peerId}:0`,
+        },
+      });
+    }
+    await bot.processUpdate({
+      callback_query: {
+        id: "compose-selected",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 5 },
+        data: "userbot:personal-compose",
+      },
+    });
+    await bot.processUpdate({
+      message: {
+        message_id: 6,
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "Tanlangan chatlarga salom",
+      },
+    });
+    assert.equal(sentMessages.length, 0);
+    assert.match(replies.at(-1).text, /Qabul qiluvchilar: 2 ta/);
+    await bot.processUpdate({
+      callback_query: {
+        id: "confirm-selected",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 7 },
+        data: "userbot:personal-send",
+      },
+    });
+    assert.deepEqual(
+      sentMessages.map((sent) => sent.targetId),
+      ["501", "503"],
+    );
+    assert.ok(sentMessages.every((sent) => sent.message.message === "Tanlangan chatlarga salom"));
+
+    await bot.processUpdate({
+      callback_query: {
+        id: "open-all-private",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 8 },
+        data: "userbot:personal",
+      },
+    });
+    await bot.processUpdate({
+      callback_query: {
+        id: "choose-all-private",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 9 },
+        data: "userbot:personal-all",
+      },
+    });
+    await bot.processUpdate({
+      message: {
+        message_id: 10,
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "Barchaga salom",
+      },
+    });
+    await bot.processUpdate({
+      callback_query: {
+        id: "confirm-all-private",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 11 },
+        data: "userbot:personal-send",
+      },
+    });
+    assert.deepEqual(
+      sentMessages.map((sent) => sent.targetId),
+      ["501", "503", "501", "503"],
+    );
+    assert.ok(sentMessages.slice(2).every((sent) => sent.message.message === "Barchaga salom"));
+    assert.match(replies.at(-1).text, /Yuborildi: 2/);
+  } finally {
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
 });
 
 test("legacy bot-owner account is migrated without sharing it with other users", async () => {

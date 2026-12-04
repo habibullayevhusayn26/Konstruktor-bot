@@ -4,14 +4,18 @@
 
 `/start` bosilganda quyidagi qismlar ko'rinadi:
 
-- **Akkaunt** — Telegram akkaunt holati
-- **Chatlarni tanlash** — Telegram native guruh/kanal tanlash
-- **Xabarni tanlash** — matn, media, fayl yoki forward
-- **Interval** — yuborish oralig'i
-- **Jadval** — ko'rib chiqish va tasdiqlash
-- **Premium** — tarifni ko'rish va shu bot ichida Stars bilan sotib olish
-- **To'xtatish** — jadvalni pauza qilish
-- **Akkauntni uzish** — Telegram sessiyasini bekor qilish
+- **Auto xabar** — chatlarni tanlash, xabarni rejalashtirish, interval, jadval,
+  ko'rib chiqish va yuborishni boshlash yoki to'xtatish
+- **Shaxsiydan xabar** — akkauntdagi mavjud shaxsiy chatlardan bir nechtasini
+  tanlash yoki barcha shaxsiy chatlarni tanlab, bittadan matnli xabar yuborish.
+  Yuborishdan oldin xabar va qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi;
+  guruhlar, kanallar va botlar chiqarib tashlanadi.
+- **Premium tarif** — tarifni ko'rish va shu bot ichida Stars bilan sotib olish
+- **Akkaunt** — Telegram sessiyasi holati, balans va balansni to'ldirish
+
+Auto xabar va shaxsiy xabar bo'limlari uchun avval **Akkaunt** ichidan sessiya
+orqali o'zingizga tegishli Telegram akkauntni ulang. Balansni to'ldirish uchun
+bot egasi TolovAPI'ni sozlagan bo'lishi kerak.
 
 Marketdan **User Bot — rejalashtirilgan postlar** turini yarating va yangi
 botning shaxsiy chatida `/start` yuboring. Botdan istalgan foydalanuvchi
