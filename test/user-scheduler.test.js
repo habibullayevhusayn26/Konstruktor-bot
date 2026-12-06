@@ -756,6 +756,9 @@ test("Mini App login UI keeps the original layout", () => {
   assert.match(html, /<div class="steps"/);
   assert.doesNotMatch(html, /<span class="pre">\+998<\/span>/);
   assert.match(html, /placeholder="\+998 90 123 45 67"/);
+  assert.match(html, /Ushbu akkaunt meniki va/);
+  assert.match(html, /<a href="https:\/\/www\.habibullayev\.uz\/privacy\/bot-sessiyasi\/13dsjdo13" target="_blank" rel="noopener noreferrer">foydalanish shartlariga<\/a>/);
+  assert.match(html, /\.consent a \{ color: var\(--accent\);/);
   assert.match(script, /otpCells/);
   assert.match(script, /phoneNumber/);
 });
