@@ -627,7 +627,7 @@ test("connected account count drops when a user unlinks their Telegram account",
 
   try {
     await runtime.start();
-    assert.equal(runtime.getConnectedAccountCount(), 0);
+    assert.deepEqual(runtime.getConnectedAccounts(), []);
 
     await bot.processUpdate({
       message: {
@@ -636,7 +636,9 @@ test("connected account count drops when a user unlinks their Telegram account",
         text: "/start",
       },
     });
-    assert.equal(runtime.getConnectedAccountCount(), 1);
+    assert.deepEqual(runtime.getConnectedAccounts(), [
+      { userId: 77, accountId: "77", username: "owner" },
+    ]);
 
     await bot.processUpdate({
       callback_query: {
@@ -649,7 +651,7 @@ test("connected account count drops when a user unlinks their Telegram account",
         },
       },
     });
-    assert.equal(runtime.getConnectedAccountCount(), 0);
+    assert.deepEqual(runtime.getConnectedAccounts(), []);
   } finally {
     await runtime.stop();
     if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;

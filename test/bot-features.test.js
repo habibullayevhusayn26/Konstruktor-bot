@@ -2292,7 +2292,10 @@ test("User Bot stats include currently connected account count", async () => {
       countDocuments: async (filter) =>
         filter.createdAt ? 2 : 12,
     },
-    onGetConnectedAccountCount: async () => 7,
+    onGetConnectedAccounts: async () => [
+      { userId: 77, accountId: "12345", username: "test_user" },
+      { userId: 88, accountId: "54321", username: "<invalid>" },
+    ],
   });
 
   await bot.processUpdate({
@@ -2309,7 +2312,9 @@ test("User Bot stats include currently connected account count", async () => {
 
   assert.match(edits.at(-1), /Jami foydalanuvchi: 12/);
   assert.match(edits.at(-1), /Bugun qo'shilgan: 2/);
-  assert.match(edits.at(-1), /Hozir ulangan akkauntlar: 7/);
+  assert.match(edits.at(-1), /Hozir ulangan akkauntlar: 2/);
+  assert.match(edits.at(-1), /Foydalanuvchi ID 77 → @test_user \(akkaunt ID: 12345\)/);
+  assert.match(edits.at(-1), /Foydalanuvchi ID 88 → Telegram ID 54321 \(akkaunt ID: 54321\)/);
 });
 
 test("constructor main menu no longer includes a Premium section", () => {

@@ -206,7 +206,7 @@ function registerAdminPanel(bot, {
   onCancel,
   encryptSecret,
   onUserUpdated,
-  onGetConnectedAccountCount,
+  onGetConnectedAccounts,
 }) {
   let pendingAction = null;
   let broadcastDraft = null;
@@ -975,13 +975,24 @@ function registerAdminPanel(bot, {
             botId: doc._id,
             createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) },
           }),
-          doc.type === "user-scheduler" && typeof onGetConnectedAccountCount === "function"
-            ? onGetConnectedAccountCount()
-            : Promise.resolve(0),
+          doc.type === "user-scheduler" && typeof onGetConnectedAccounts === "function"
+            ? onGetConnectedAccounts()
+            : Promise.resolve([]),
         ]);
+        const connectedAccountsText = connectedAccounts
+          .map(({ userId, accountId, username }) => {
+            const safeUserId = /^\d+$/.test(String(userId)) ? userId : "noma'lum";
+            const normalizedUsername = typeof username === "string" ? username : "";
+            const safeUsername = /^[a-zA-Z0-9_]{5,32}$/.test(normalizedUsername)
+              ? `@${normalizedUsername}`
+              : `Telegram ID ${/^\d+$/.test(String(accountId)) ? accountId : "noma'lum"}`;
+            const safeAccountId = /^\d+$/.test(String(accountId)) ? accountId : "noma'lum";
+            return `\n• Foydalanuvchi ID ${safeUserId} → ${safeUsername} (akkaunt ID: ${safeAccountId})`;
+          })
+          .join("");
         await ctx.edit(
           doc.type === "user-scheduler"
-            ? `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}\n🔗 Hozir ulangan akkauntlar: ${connectedAccounts}`
+            ? `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}\n🔗 Hozir ulangan akkauntlar: ${connectedAccounts.length}${connectedAccountsText}`
             : `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}`,
           panelMarkup(doc),
         );

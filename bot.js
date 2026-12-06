@@ -205,7 +205,7 @@ async function buildChild(doc) {
     encryptSecret: encrypt,
     onCancel: templateControls?.cancelPending,
     onUserUpdated: templateControls?.updateUser,
-    onGetConnectedAccountCount: templateControls?.getConnectedAccountCount,
+    onGetConnectedAccounts: templateControls?.getConnectedAccounts,
   });
   return child;
 }

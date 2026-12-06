@@ -3248,10 +3248,14 @@ function registerUserScheduler(bot, options) {
     runtime.doc.premium = Boolean(premiumUntil && premiumUntil > new Date());
   }
 
-  function getConnectedAccountCount() {
+  function getConnectedAccounts() {
     return [...sessions.values()]
       .filter((entry) => entry.controls.isAccountConnected())
-      .length;
+      .map((entry) => ({
+        userId: entry.doc.ownerId,
+        accountId: entry.doc.userAccount?.id || "",
+        username: entry.doc.userAccount?.username || "",
+      }));
   }
 
   async function stop() {
@@ -3312,7 +3316,7 @@ function registerUserScheduler(bot, options) {
     cancelPending,
     handleApiRequest,
     updateUser: updateUserRuntime,
-    getConnectedAccountCount,
+    getConnectedAccounts,
   };
 }
 
