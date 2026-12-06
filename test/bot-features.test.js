@@ -2274,7 +2274,7 @@ test("bot admin panel rejects non-owners and lets owner set channel", async () =
   assert.ok(edits.length > 0);
 });
 
-test("User Bot stats include linked account count", async () => {
+test("User Bot stats include currently connected account count", async () => {
   const bot = new BotConstructor("test-token");
   const edits = [];
   bot.sendMessage = async () => ({});
@@ -2292,13 +2292,7 @@ test("User Bot stats include linked account count", async () => {
       countDocuments: async (filter) =>
         filter.createdAt ? 2 : 12,
     },
-    UserSchedulerUsers: {
-      countDocuments: async (filter) => {
-        assert.equal(filter.botId, 789);
-        assert.deepEqual(filter.userSessionEncrypted, { $exists: true, $ne: "" });
-        return 7;
-      },
-    },
+    onGetConnectedAccountCount: async () => 7,
   });
 
   await bot.processUpdate({
@@ -2315,7 +2309,7 @@ test("User Bot stats include linked account count", async () => {
 
   assert.match(edits.at(-1), /Jami foydalanuvchi: 12/);
   assert.match(edits.at(-1), /Bugun qo'shilgan: 2/);
-  assert.match(edits.at(-1), /Akkaunti ulangan: 7/);
+  assert.match(edits.at(-1), /Hozir ulangan akkauntlar: 7/);
 });
 
 test("constructor main menu no longer includes a Premium section", () => {

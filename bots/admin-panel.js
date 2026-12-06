@@ -206,6 +206,7 @@ function registerAdminPanel(bot, {
   onCancel,
   encryptSecret,
   onUserUpdated,
+  onGetConnectedAccountCount,
 }) {
   let pendingAction = null;
   let broadcastDraft = null;
@@ -968,22 +969,19 @@ function registerAdminPanel(bot, {
         return;
       }
       case "admin:stats": {
-        const [total, today, linkedAccounts] = await Promise.all([
+        const [total, today, connectedAccounts] = await Promise.all([
           Subs.countDocuments({ botId: doc._id }),
           Subs.countDocuments({
             botId: doc._id,
             createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) },
           }),
-          doc.type === "user-scheduler" && UserSchedulerUsers
-            ? UserSchedulerUsers.countDocuments({
-                botId: doc._id,
-                userSessionEncrypted: { $exists: true, $ne: "" },
-              })
+          doc.type === "user-scheduler" && typeof onGetConnectedAccountCount === "function"
+            ? onGetConnectedAccountCount()
             : Promise.resolve(0),
         ]);
         await ctx.edit(
           doc.type === "user-scheduler"
-            ? `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}\n🔗 Akkaunti ulangan: ${linkedAccounts}`
+            ? `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}\n🔗 Hozir ulangan akkauntlar: ${connectedAccounts}`
             : `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}`,
           panelMarkup(doc),
         );

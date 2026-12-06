@@ -600,6 +600,65 @@ test("media caption fallback includes footer in the original media message", () 
   assert.doesNotMatch(source, /premium_card:no/);
 });
 
+test("connected account count drops when a user unlinks their Telegram account", async () => {
+  const bot = new BotConstructor("test-token");
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner" }),
+    logOut: async () => {},
+    disconnect: async () => {},
+  };
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "owner" },
+    },
+    decryptSecret: (value) => value,
+    createTelegramClient: () => client,
+  });
+
+  try {
+    await runtime.start();
+    assert.equal(runtime.getConnectedAccountCount(), 0);
+
+    await bot.processUpdate({
+      message: {
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    assert.equal(runtime.getConnectedAccountCount(), 1);
+
+    await bot.processUpdate({
+      callback_query: {
+        id: "unlink",
+        data: "userbot:unlink-confirm",
+        from: { id: 77 },
+        message: {
+          chat: { id: 77, type: "private" },
+          message_id: 1,
+        },
+      },
+    });
+    assert.equal(runtime.getConnectedAccountCount(), 0);
+  } finally {
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
+});
+
 test("preview shows the exact text before activation without sending to target chats", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];

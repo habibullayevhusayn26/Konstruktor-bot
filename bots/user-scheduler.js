@@ -2704,6 +2704,7 @@ function registerUserSchedulerSession(bot, options) {
     delete: deleteRuntime,
     cancelPending,
     handleApiRequest,
+    isAccountConnected: () => Boolean(userClient),
     async stop() {
       await stopRuntime();
     },
@@ -3247,6 +3248,12 @@ function registerUserScheduler(bot, options) {
     runtime.doc.premium = Boolean(premiumUntil && premiumUntil > new Date());
   }
 
+  function getConnectedAccountCount() {
+    return [...sessions.values()]
+      .filter((entry) => entry.controls.isAccountConnected())
+      .length;
+  }
+
   async function stop() {
     stopping = true;
     tolovPayments.stop();
@@ -3305,6 +3312,7 @@ function registerUserScheduler(bot, options) {
     cancelPending,
     handleApiRequest,
     updateUser: updateUserRuntime,
+    getConnectedAccountCount,
   };
 }
 
