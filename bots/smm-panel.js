@@ -74,6 +74,46 @@ function registerSmmPanel(bot, options = {}) {
     return requestProvider({ apiUrl, apiKey }, params);
   }
 
+  /**
+   * Provayderga buyurtma yuboradi. Provayder rad etsa yoki buyurtma raqamini
+   * qaytarmasa xato chiqaradi (shunda pul qaytariladi). Buyurtma qabul qilingandan
+   * keyingi bazaga yozish xatosi pulni qaytarishga sabab bo'lmaydi.
+   */
+  async function placeProviderOrder(order) {
+    const result = await smm({
+      action: "add",
+      service: order.serviceId,
+      link: order.link,
+      quantity: order.quantity,
+    });
+    if (result?.order === undefined || result?.order === null || result.order === "") {
+      throw new Error("Provayder buyurtma raqamini qaytarmadi.");
+    }
+    try {
+      await Orders.insertOne({
+        botId,
+        userId: order.userId,
+        serviceId: order.serviceId,
+        serviceName: order.serviceName,
+        link: order.link,
+        quantity: order.quantity,
+        charge: order.charge,
+        providerOrderId: String(result.order),
+        providerApiUrl: apiUrl,
+        providerApiKeyEncrypted: encryptSecret?.(apiKey),
+        status: "Pending",
+        final: false,
+        createdAt: new Date(),
+      });
+    } catch (error) {
+      console.error(
+        `SMM bot ${botId}: provayder buyurtmasi №${result.order} bazaga yozilmadi:`,
+        error.message,
+      );
+    }
+    return result.order;
+  }
+
   async function loadServices(force = false) {
     if (!force && services.size) return;
     const list = await smm({ action: "services" });
@@ -475,7 +515,7 @@ function registerSmmPanel(bot, options = {}) {
     if (approved) {
       await Users.updateOne(
         { _id: topup.ownerId },
-        { $inc: { balance: topup.amount } },
+        { $inc: { balance: topup.amount }, $set: { botId } },
         { upsert: true },
       );
     }
@@ -498,37 +538,26 @@ function registerSmmPanel(bot, options = {}) {
     );
     if (!paid) return ctx.reply("❌ Balans yetarli emas. Hisobni to‘ldiring.");
 
+    let orderId;
     try {
       const service = services.get(state.serviceId);
       if (!service) {
         throw new Error("Xizmatlar ro'yxati eskirgan. Qaytadan buyurtma boshlang.");
       }
-      const result = await smm({
-        action: "add",
-        service: state.serviceId,
-        link: state.link,
-        quantity: state.quantity,
-      });
-      await Orders.insertOne({
-        botId,
+      orderId = await placeProviderOrder({
         userId: ctx.from.id,
         serviceId: service.id,
         serviceName: service.name,
         link: state.link,
         quantity: state.quantity,
         charge: state.price,
-        providerOrderId: String(result.order),
-        providerApiUrl: apiUrl,
-        providerApiKeyEncrypted: encryptSecret?.(apiKey),
-        status: "Pending",
-        final: false,
-        createdAt: new Date(),
       });
-      await ctx.reply(`✅ Buyurtma qabul qilindi.\n№ ${result.order}\nNarx: ${som(state.price)}`, replyKeyboard(ctx.from.id));
     } catch (error) {
       await Users.updateOne({ _id: ctx.from.id }, { $inc: { balance: state.price } });
       await ctx.reply(`❌ Buyurtma rad qilindi. Pul balansingizga qaytarildi.\n${error.message}`);
+      return;
     }
+    await ctx.reply(`✅ Buyurtma qabul qilindi.\n№ ${orderId}\nNarx: ${som(state.price)}`, replyKeyboard(ctx.from.id));
   });
 
   const STATUS_UZ = {
@@ -603,7 +632,7 @@ function registerSmmPanel(bot, options = {}) {
               { $set: { refunded: true, refund } },
             );
             if (refundResult.modifiedCount) {
-              await Users.updateOne({ _id: order.userId, botId }, { $inc: { balance: refund } });
+              await Users.updateOne({ _id: order.userId }, { $inc: { balance: refund } });
             }
           }
 
@@ -669,33 +698,17 @@ function registerSmmPanel(bot, options = {}) {
         if (!paid) return { error: "Not enough balance." };
 
         try {
-          const result = await smm({
-            action: "add",
-            service: service.id,
-            link,
-            quantity,
-          });
-          await Orders.insertOne({
-            botId,
+          const order = await placeProviderOrder({
             userId: user._id,
             serviceId: service.id,
             serviceName: service.name,
             link,
             quantity,
             charge,
-            providerOrderId: String(result.order),
-            providerApiUrl: apiUrl,
-            providerApiKeyEncrypted: encryptSecret?.(apiKey),
-            status: "Pending",
-            final: false,
-            createdAt: new Date(),
           });
-          return { order: result.order };
+          return { order };
         } catch (error) {
-          await Users.updateOne(
-            { _id: user._id, botId },
-            { $inc: { balance: charge } },
-          );
+          await Users.updateOne({ _id: user._id }, { $inc: { balance: charge } });
           return { error: error.message };
         }
       }
@@ -747,8 +760,9 @@ function registerSmmPanel(bot, options = {}) {
 
   return {
     handleApiRequest,
-    cancelPending: async () => {
-      states.clear();
+    cancelPending: async (ctx) => {
+      // Faqat /cancel yuborgan foydalanuvchining amalini bekor qilamiz.
+      return states.delete(ctx?.from?.id);
     },
   };
 }

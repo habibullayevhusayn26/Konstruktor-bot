@@ -361,7 +361,7 @@ function registerAdminPanel(bot, {
 
   bot.command("cancel", async (ctx) => {
     if (!isOwner(ctx)) {
-      if (["user-scheduler", "join-request"].includes(doc.type) && await onCancel?.(ctx)) {
+      if (await onCancel?.(ctx)) {
         await ctx.reply("Amal bekor qilindi.");
       }
       return;

@@ -430,6 +430,15 @@ function registerFileEditor(bot) {
     await ctx.reply("✅ Saqlandi.", menu(session));
     ctx.handled = true;
   });
+
+  return {
+    cancelPending: async (ctx) => {
+      const userId = ctx?.from?.id;
+      if (!sessions.has(userId)) return false;
+      await cleanupSession(sessions, userId);
+      return true;
+    },
+  };
 }
 
 async function sendEditedFile(bot, ctx, sessions, userId, session) {

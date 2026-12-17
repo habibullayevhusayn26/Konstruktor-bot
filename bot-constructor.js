@@ -504,13 +504,19 @@ class BotConstructor {
         if (context.handled) return;
       }
 
+      let matched = false;
       for (const item of this.callbackHandlers) {
         item.pattern.lastIndex = 0;
         const match = item.pattern.exec(context.text);
         if (match) {
+          matched = true;
           await this._runWithLoading(item.handler, context, match);
           break;
         }
+      }
+      if (!matched) {
+        // Eski yoki noma'lum tugma: Telegram'dagi "yuklanmoqda" belgisini yopamiz.
+        await context.answer({ text: "Bu tugma eskirgan. /start ni bosing." }).catch(() => {});
       }
       return;
     }

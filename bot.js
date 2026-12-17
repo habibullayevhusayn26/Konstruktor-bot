@@ -2,6 +2,8 @@
  * Telegram bot konstruktori: tayyor bot turini tanlatadi va token bilan ishga tushiradi.
  */
 require("dotenv").config();
+// "Bugun" statistikasi va sanalar O'zbekiston vaqtida hisoblanadi (server UTC bo'lsa ham).
+process.env.TZ ||= "Asia/Tashkent";
 
 const http = require("node:http");
 const fs = require("node:fs/promises");

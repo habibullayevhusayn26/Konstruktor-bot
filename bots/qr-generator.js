@@ -70,7 +70,7 @@ function registerQrGenerator(bot) {
     try {
       const image = await createStyledQr(text);
       await bot.sendPhoto(ctx.chat.id, image, "qr-code.png", {
-        caption: "Rangli QR-kodingiz tayyor.",
+        caption: "✅ QR-kodingiz tayyor.",
       });
     } catch (error) {
       console.error("QR-kod yaratib bo'lmadi:", error.message);

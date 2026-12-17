@@ -244,6 +244,15 @@ function registerImageTextEditor(bot) {
       await ctx.reply("Rasmni tahrirlashda xato yuz berdi. Keyinroq urinib ko'ring.");
     }
   });
+
+  return {
+    cancelPending: async (ctx) => {
+      const userId = ctx?.from?.id;
+      if (!sessions.has(userId)) return false;
+      sessions.delete(userId);
+      return true;
+    },
+  };
 }
 
 module.exports = registerImageTextEditor;

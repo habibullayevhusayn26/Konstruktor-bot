@@ -2208,3 +2208,108 @@ test("non-owner users can cancel their own User Bot input", async () => {
   assert.deepEqual(cancelledUsers, [90]);
   assert.deepEqual(replies, ["Amal bekor qilindi."]);
 });
+
+test("SMM API keeps the charge when the provider accepted the order", async () => {
+  const crypto = require("node:crypto");
+  const key = "smm_test_key";
+  const user = {
+    _id: 5,
+    botId: 321,
+    balance: 100000,
+    smmApiKeyHash: crypto.createHash("sha256").update(key).digest("hex"),
+  };
+  const users = {
+    createIndex: async () => "index",
+    findOne: async (filter) => (filter.smmApiKeyHash === user.smmApiKeyHash || filter._id === user._id ? { ...user } : null),
+    updateOne: async (filter, update) => {
+      if (filter._id !== user._id) return { matchedCount: 0 };
+      user.balance += update.$inc?.balance || 0;
+      return { matchedCount: 1 };
+    },
+    findOneAndUpdate: async (filter, update) => {
+      if (filter._id !== user._id || user.balance < filter.balance.$gte) return null;
+      user.balance += update.$inc.balance;
+      return { ...user };
+    },
+  };
+  let providerOrder = { order: 777 };
+  const bot = new BotConstructor("test-token");
+  bot.config = { _id: 321, ownerId: 1, smmApiUrl: "https://provider.example/api/v2", smmApiKey: "PROVIDER" };
+  bot.api = async () => ({ message_id: 1 });
+  const controls = registerSmmPanel(bot, {
+    SmmUsers: users,
+    SmmOrders: {
+      createIndex: async () => "index",
+      insertOne: async () => { throw new Error("db down"); },
+    },
+    SmmTopups: { createIndex: async () => "index" },
+    fetch: async (_url, options) => {
+      const action = new URLSearchParams(options.body).get("action");
+      const payload = action === "services"
+        ? [{ service: 1, name: "Likes", category: "IG", rate: 1, min: 10, max: 1000 }]
+        : providerOrder;
+      return { ok: true, json: async () => payload };
+    },
+  });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const before = user.balance;
+    const ok = await controls.handleApiRequest({ key, action: "add", service: 1, link: "https://x.com/p", quantity: 100 });
+    assert.equal(ok.order, 777);
+    assert.ok(user.balance < before, "charge must stay when the provider accepted the order");
+
+    providerOrder = {};
+    const afterFirst = user.balance;
+    const failed = await controls.handleApiRequest({ key, action: "add", service: 1, link: "https://x.com/p", quantity: 100 });
+    assert.match(failed.error, /buyurtma raqamini qaytarmadi/);
+    assert.equal(user.balance, afterFirst, "charge must be refunded when no order was created");
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("unknown callback buttons are answered instead of spinning forever", async () => {
+  const bot = new BotConstructor("test-token", { disableLoading: true });
+  const calls = [];
+  bot._apiRequest = async (method, payload) => { calls.push({ method, payload }); return true; };
+  bot.onCallbackData(/^known$/, async (ctx) => ctx.answer());
+  await bot.processUpdate({
+    callback_query: { id: "q1", data: "stale:button", from: { id: 1 }, message: { chat: { id: 1, type: "private" }, message_id: 1 } },
+  });
+  const answer = calls.find((call) => call.method === "answerCallbackQuery");
+  assert.equal(answer.payload.callback_query_id, "q1");
+  assert.match(answer.payload.text, /eskirgan/);
+});
+
+test("child admin panel opens sections and returns to the main menu", async () => {
+  const bot = new BotConstructor("test-token", { disableLoading: true });
+  const doc = { _id: 11, ownerId: 55, username: "demo_bot", requiredChannels: [{ chatId: -1, title: "Kanal", link: "https://t.me/kanal" }] };
+  bot.config = doc;
+  const edits = [];
+  bot.editMessageText = async (_chat, _id, text, options) => edits.push({ text, options });
+  bot.sendMessage = async () => ({ message_id: 1 });
+  bot.answerCallbackQuery = async () => true;
+  registerAdminPanel(bot, {
+    doc,
+    Bots: { updateOne: async () => ({ matchedCount: 1 }) },
+    Subs: { countDocuments: async (filter) => (filter.createdAt ? 1 : 5) },
+  });
+  const press = (data) => bot.processUpdate({
+    callback_query: { id: data, data, from: { id: 55 }, message: { chat: { id: 55, type: "private" }, message_id: 3 } },
+  });
+
+  await press("admin:channels");
+  const channels = edits.at(-1);
+  assert.match(channels.text, /Majburiy obuna/);
+  assert.equal(channels.options.reply_markup.inline_keyboard[0][0].url, "https://t.me/kanal");
+  assert.equal(channels.options.reply_markup.inline_keyboard.at(-1)[0].callback_data, "admin:home");
+
+  await press("admin:stats");
+  assert.match(edits.at(-1).text, /Oxirgi 7 kun: 1/);
+
+  await press("admin:home");
+  assert.match(edits.at(-1).text, /Foydalanuvchilar: 5 \(bugun \+1\)/);
+  const main = edits.at(-1).options.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(main.includes("admin:channels") && main.includes("admin:broadcast") && main.includes("admin:welcome"));
+});
