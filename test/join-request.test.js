@@ -72,7 +72,7 @@ const OWNER = 500;
 const CHANNEL = { id: -100777, type: "channel", title: "Maxfiy kanal" };
 
 function setup() {
-  const bot = new BotConstructor("1:test", { disableLoading: true, disablePremiumEmoji: true });
+  const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
     calls.push({ method, payload });

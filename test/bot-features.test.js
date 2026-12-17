@@ -408,182 +408,36 @@ test("file uploads support a document thumbnail and MP3 metadata", async () => {
   assert.match(uploads[0].url, /\/sendDocument$/);
   assert.equal(uploads[0].form.get("document").name, "report.pdf");
   assert.equal(uploads[0].form.get("thumbnail").name, "thumbnail.jpg");
-  assert.equal(
-    uploads[0].form.get("caption"),
-    '<tg-emoji emoji-id="5260726538302660868">✅</tg-emoji> Done',
-  );
-  assert.equal(uploads[0].form.get("parse_mode"), "HTML");
+  assert.equal(uploads[0].form.get("caption"), "Done");
+  assert.equal(uploads[0].form.get("parse_mode"), null);
   assert.match(uploads[1].url, /\/sendAudio$/);
   assert.equal(uploads[1].form.get("audio").name, "track.mp3");
   assert.equal(uploads[1].form.get("title"), "New title");
   assert.equal(uploads[1].form.get("performer"), "New artist");
 });
 
-test("bot messages and inline buttons use mapped custom emoji IDs", async () => {
+test("bot payloads never contain premium (custom) emoji", async () => {
   const bot = new BotConstructor("test-token");
-  const originalFetch = global.fetch;
-  let payload;
-  global.fetch = async (_url, options) => {
-    payload = JSON.parse(options.body);
-    return {
-      ok: true,
-      json: async () => ({ ok: true, result: { message_id: 1 } }),
-    };
-  };
-  try {
-    await bot.sendMessage(7, "👤 Profil", {
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "👤 Profil", callback_data: "profile" },
-          { text: "Fayllar", callback_data: "files" },
-          { text: "❌", callback_data: "cancel" },
-        ]],
-      },
-    });
-  } finally {
-    global.fetch = originalFetch;
-  }
-
-  assert.equal(
-    payload.text,
-    '<tg-emoji emoji-id="5258362837411045098">👤</tg-emoji> Profil',
-  );
-  assert.equal(payload.parse_mode, "HTML");
-  assert.equal(payload.reply_markup.inline_keyboard[0][0].text, "Profil");
-  assert.equal(
-    payload.reply_markup.inline_keyboard[0][0].icon_custom_emoji_id,
-    "5258362837411045098",
-  );
-  assert.equal(
-    payload.reply_markup.inline_keyboard[0][1].icon_custom_emoji_id,
-    "5258514780469075716",
-  );
-  assert.equal(payload.reply_markup.inline_keyboard[0][2].text, "\u00a0");
-  assert.equal(
-    payload.reply_markup.inline_keyboard[0][2].icon_custom_emoji_id,
-    "5258226313285607065",
-  );
+  const sent = [];
+  bot._apiRequest = async (method, payload) => { sent.push({ method, payload }); return { message_id: 1 }; };
+  await bot.api("sendMessage", {
+    chat_id: 1,
+    text: '<tg-emoji emoji-id="5260726538302660868">✅</tg-emoji> Tayyor',
+    parse_mode: "HTML",
+    entities: [{ type: "bold", offset: 0, length: 1 }, { type: "custom_emoji", offset: 0, length: 1, custom_emoji_id: "1" }],
+    disablePremiumEmoji: true,
+    reply_markup: { inline_keyboard: [[{ text: "✅ Ha", callback_data: "x", icon_custom_emoji_id: "1" }]] },
+  });
+  const payload = sent[0].payload;
+  assert.equal(payload.text, "✅ Tayyor");
+  assert.deepEqual(payload.entities.map((e) => e.type), ["bold"]);
+  assert.equal(payload.disablePremiumEmoji, undefined);
+  assert.deepEqual(payload.reply_markup.inline_keyboard[0][0], { text: "✅ Ha", callback_data: "x" });
+  await bot.api("sendMessage", { chat_id: 1, text: "👤 Profil" });
+  assert.equal(sent[1].payload.text, "👤 Profil");
+  assert.equal(sent[1].payload.entities, undefined);
 });
 
-test("custom emoji entities preserve existing Telegram text entities", async () => {
-  const bot = new BotConstructor("test-token");
-  const originalFetch = global.fetch;
-  let payload;
-  global.fetch = async (_url, options) => {
-    payload = JSON.parse(options.body);
-    return {
-      ok: true,
-      json: async () => ({ ok: true, result: true }),
-    };
-  };
-  try {
-    await bot.api("editMessageText", {
-      chat_id: 7,
-      message_id: 2,
-      text: "Read ✅",
-      entities: [{ type: "bold", offset: 0, length: 4 }],
-    });
-  } finally {
-    global.fetch = originalFetch;
-  }
-
-  assert.equal(payload.text, "Read ✅");
-  assert.deepEqual(payload.entities, [
-    { type: "bold", offset: 0, length: 4 },
-    {
-      type: "custom_emoji",
-      offset: 5,
-      length: 1,
-      custom_emoji_id: "5260726538302660868",
-    },
-  ]);
-});
-
-test("custom emoji API rejection retries with the original message", async () => {
-  const bot = new BotConstructor("test-token");
-  const originalFetch = global.fetch;
-  const requests = [];
-  const originalWarn = console.warn;
-  console.warn = () => {};
-  global.fetch = async (_url, options) => {
-    requests.push(JSON.parse(options.body));
-    if (requests.length === 1) {
-      return {
-        ok: false,
-        json: async () => ({
-          ok: false,
-          error_code: 400,
-          description: "Bad Request: custom emoji is not allowed",
-        }),
-      };
-    }
-    return {
-      ok: true,
-      json: async () => ({ ok: true, result: { message_id: 3 } }),
-    };
-  };
-  try {
-    await bot.sendMessage(7, "✅ Tayyor");
-  } finally {
-    global.fetch = originalFetch;
-    console.warn = originalWarn;
-  }
-
-  assert.equal(requests.length, 2);
-  assert.equal(requests[0].parse_mode, "HTML");
-  assert.equal(requests[1].text, "✅ Tayyor");
-  assert.equal(requests[1].parse_mode, undefined);
-});
-
-test("custom emoji upload rejection retries without custom markup", async () => {
-  const bot = new BotConstructor("test-token");
-  const originalFetch = global.fetch;
-  const originalWarn = console.warn;
-  const uploads = [];
-  console.warn = () => {};
-  global.fetch = async (_url, options) => {
-    uploads.push(options.body);
-    if (uploads.length === 1) {
-      return {
-        ok: false,
-        json: async () => ({
-          ok: false,
-          error_code: 400,
-          description: "Bad Request: custom emoji is not allowed",
-        }),
-      };
-    }
-    return {
-      ok: true,
-      json: async () => ({ ok: true, result: { message_id: 4 } }),
-    };
-  };
-  try {
-    await bot.sendDocument(7, Buffer.from("file"), "file.pdf", {
-      caption: "✅ Tayyor",
-      reply_markup: {
-        inline_keyboard: [[{ text: "📂 Fayllar", callback_data: "files" }]],
-      },
-    });
-  } finally {
-    global.fetch = originalFetch;
-    console.warn = originalWarn;
-  }
-
-  assert.equal(uploads.length, 2);
-  assert.match(uploads[0].get("caption"), /<tg-emoji emoji-id=/);
-  assert.ok(uploads[0].get("reply_markup").includes("icon_custom_emoji_id"));
-  assert.equal(uploads[1].get("caption"), "✅ Tayyor");
-  assert.equal(
-    JSON.parse(uploads[1].get("reply_markup")).inline_keyboard[0][0].text,
-    "📂 Fayllar",
-  );
-  assert.equal(
-    JSON.parse(uploads[1].get("reply_markup")).inline_keyboard[0][0]
-      .icon_custom_emoji_id,
-    undefined,
-  );
-});
 
 test("file editor sanitizes names, prepares thumbnails, and writes MP3 tags", async () => {
   assert.equal(isMp3({ mime_type: "application/octet-stream" }, "song.bin", Buffer.from("ID3tag")), true);

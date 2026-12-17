@@ -169,10 +169,7 @@ async function buildChild(doc) {
 
   const child = new BotConstructor(
     decrypt(doc.token),
-    {
-      disablePremiumEmoji: doc.type === "user-scheduler",
-      disableLoading: doc.type === "user-scheduler",
-    },
+    { disableLoading: doc.type === "user-scheduler" },
   );
   child.config = doc;
   const templateControls = generated.register(child, {
@@ -2330,7 +2327,6 @@ async function main() {
           await mother.api("editMessageReplyMarkup", {
             chat_id: ctx.chat.id,
             message_id: copied.message_id,
-            disablePremiumEmoji: true,
             reply_markup: { inline_keyboard: inlineKeyboard },
           });
         }
@@ -2380,7 +2376,6 @@ async function main() {
             await mother.api("editMessageReplyMarkup", {
               chat_id: user._id,
               message_id: copied.message_id,
-              disablePremiumEmoji: true,
               reply_markup: { inline_keyboard: inlineKeyboard },
             });
           }

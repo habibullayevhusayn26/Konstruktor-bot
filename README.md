@@ -93,12 +93,9 @@ topib, balansini o'rnatish, botlarini ko'rish, foydalanuvchini bloklash yoki
 unga xabar yuborish mumkin. Admin yuborgan xabarlar Telegram `copyMessage`
 orqali ko'chiriladi; format, media va custom emoji entitilari saqlanadi.
 
-Botning matnlari va tugmalarida sozlangan Telegram custom emoji ID'lari
-ishlatiladi. Inline tugmalar `icon_custom_emoji_id`, matnlar esa HTML
-`<tg-emoji>` tegi orqali bezatiladi. Telegram bu emojilarni qabul qilmasa,
-bot xabarni oddiy emoji bilan qayta yuboradi. Premium emoji ko'rsatish uchun
-bot egasida Telegram Premium yoki Fragment orqali olingan qo'shimcha username
-bo'lishi kerak.
+Bot matnlari va tugmalarida faqat oddiy emojilar ishlatiladi. Konstruktor
+va barcha tayyor botlar yuboradigan xabarlardan premium (custom) emoji
+belgilari va tugma ikonkalari avtomatik olib tashlanadi.
 
 Har bir yaratilgan bot uchun `bots/generated/<bot-id>.js` fayli hosil bo'ladi.
 Token bu faylga yozilmaydi; u MongoDB'da shifrlangan holda saqlanadi. Fayl deploy

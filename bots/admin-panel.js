@@ -1156,7 +1156,6 @@ function registerAdminPanel(bot, {
             await bot.api("editMessageReplyMarkup", {
               chat_id: doc.ownerId,
               message_id: copied.message_id,
-              disablePremiumEmoji: true,
               reply_markup: { inline_keyboard: inlineKeyboard },
             });
           }
@@ -1326,7 +1325,6 @@ async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
               await bot.api("editMessageReplyMarkup", {
                 chat_id: subscriber.userId,
                 message_id: copied.message_id,
-                disablePremiumEmoji: true,
                 reply_markup: {
                   inline_keyboard: draftOrText.buttons.map((button) => [{
                     text: button.text,

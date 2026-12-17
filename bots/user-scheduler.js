@@ -2715,10 +2715,7 @@ function registerUserScheduler(bot, options) {
   const { doc, Bots, UserSchedulerUsers } = options;
   const decryptSecret = options.decryptSecret;
   const createSessionBot = options.createSessionBot ||
-    ((token, botOptions) => new BotConstructor(token, {
-      ...botOptions,
-      disablePremiumEmoji: true,
-    }));
+    ((token, botOptions) => new BotConstructor(token, botOptions));
   const sessions = new Map();
   const pendingSessions = new Map();
   let migrationPromise = null;

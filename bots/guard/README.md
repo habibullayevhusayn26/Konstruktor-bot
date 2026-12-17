@@ -37,10 +37,8 @@ public HTTPS endpoint; local testing requires a tunnel or equivalent.
   commands are shown in groups; panel input can be canceled and returns to the
   selected group's settings.
 
-The keyboard uses grammY `InlineKeyboard` with Telegram button styles. Replace
-`PLACEHOLDER_ID_*` values in `emojis.js` with numeric custom emoji IDs to use
-premium custom emojis; until then the configured ordinary emoji fallbacks are
-used.
+The keyboard uses grammY `InlineKeyboard` with Telegram button styles and
+ordinary emojis defined in `emojis.js` (no premium custom emojis).
 
 ## Database
 

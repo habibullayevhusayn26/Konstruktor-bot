@@ -1,5 +1,7 @@
 const { MongoClient } = require("mongodb");
-const { decoratePayload } = require("./bots/premium-emojis");
+
+const stripTgEmoji = (text) =>
+  text.replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
 
 const CHAT_UPDATE_TYPES = [
   ["chat_join_request", "chatJoinRequest"],
@@ -31,7 +33,6 @@ class BotConstructor {
     this.running = false;
     this.mongoClient = null;
     this.db = null;
-    this.premiumEmojiFallbackLogged = false;
   }
 
   use(middleware) {
@@ -105,27 +106,32 @@ class BotConstructor {
   }
 
   async api(method, payload = {}) {
-    if (this.options.disablePremiumEmoji) {
-      const plainPayload = { ...payload };
-      if (plainPayload.reply_markup) {
-        plainPayload.reply_markup = this._stripPremiumEmojiMarkup(plainPayload.reply_markup);
-      }
-      if (plainPayload.entities) {
-        plainPayload.entities = plainPayload.entities.filter((entity) => entity.type !== "custom_emoji");
-      }
-      if (plainPayload.caption_entities) {
-        plainPayload.caption_entities = plainPayload.caption_entities.filter((entity) => entity.type !== "custom_emoji");
-      }
-      return this._apiRequest(method, plainPayload);
+    return this._apiRequest(method, this._plainPayload(payload));
+  }
+
+  /**
+   * Bot yuboradigan xabarlarda faqat oddiy emoji ishlatiladi: premium (custom)
+   * emoji belgilari va tugma ikonkalari olib tashlanadi.
+   */
+  _plainPayload(payload) {
+    if (!payload || typeof payload !== "object") return payload;
+    const plain = { ...payload };
+    delete plain.disablePremiumEmoji;
+    if (plain.reply_markup) {
+      plain.reply_markup = this._stripPremiumEmojiMarkup(plain.reply_markup);
     }
-    const decorated = decoratePayload(method, payload);
-    try {
-      return await this._apiRequest(method, decorated.payload);
-    } catch (error) {
-      if (!decorated.changed || error.error_code !== 400) throw error;
-      this._logPremiumEmojiFallback();
-      return this._apiRequest(method, payload);
+    for (const field of ["entities", "caption_entities"]) {
+      if (Array.isArray(plain[field])) {
+        plain[field] = plain[field].filter((entity) => entity?.type !== "custom_emoji");
+      }
     }
+    if (typeof plain.text === "string" && plain.parse_mode === "HTML") {
+      plain.text = stripTgEmoji(plain.text);
+    }
+    if (typeof plain.caption === "string" && plain.parse_mode === "HTML") {
+      plain.caption = stripTgEmoji(plain.caption);
+    }
+    return plain;
   }
 
   async _apiRequest(method, payload) {
@@ -166,13 +172,6 @@ class BotConstructor {
     return result;
   }
 
-  _logPremiumEmojiFallback() {
-    if (this.premiumEmojiFallbackLogged) return;
-    this.premiumEmojiFallbackLogged = true;
-    console.warn(
-      "Telegram custom emoji ruxsat bermadi; xabar oddiy emoji bilan yuborildi.",
-    );
-  }
 
   async sendMessage(chatId, text, options = {}) {
     return this.api("sendMessage", { chat_id: chatId, text, ...options });
@@ -215,18 +214,6 @@ class BotConstructor {
   }
 
   async _sendFileUpload(method, field, mimeType, chatId, file, filename, options) {
-    if (this.options.disablePremiumEmoji) {
-      const plainOptions = { ...options };
-      delete plainOptions.disablePremiumEmoji;
-      if (plainOptions.reply_markup) {
-        plainOptions.reply_markup = this._stripPremiumEmojiMarkup(plainOptions.reply_markup);
-      }
-      if (plainOptions.caption_entities) {
-        plainOptions.caption_entities = plainOptions.caption_entities.filter((entity) => entity.type !== "custom_emoji");
-      }
-      options = plainOptions;
-    }
-    const decorated = decoratePayload(method, options);
     const upload = async (uploadOptions) => {
       const form = new FormData();
       form.set("chat_id", String(chatId));
@@ -259,13 +246,7 @@ class BotConstructor {
       return data.result;
     };
 
-    try {
-      return await upload(decorated.payload);
-    } catch (error) {
-      if (!decorated.changed || error.error_code !== 400) throw error;
-      this._logPremiumEmojiFallback();
-      return upload(options);
-    }
+    return upload(this._plainPayload(options));
   }
 
   async downloadFile(filePath) {
