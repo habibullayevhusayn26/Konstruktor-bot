@@ -213,3 +213,38 @@ test("owner panel opens on /start and lists pending requests", async () => {
   const list = calls.filter((c) => c.method === "editMessageText").pop();
   assert.match(list.payload.text, /User80/);
 });
+
+test("export builds summary and safe CSV files", () => {
+  const { buildExport } = registerJoinRequest;
+  const created = new Date("2026-12-17T05:00:00Z");
+  const requests = [
+    { chatId: -1, userId: 1, firstName: "=HYPERLINK(1)", username: "a", status: "approved", createdAt: created, processedAt: new Date(created.getTime() + 120_000), processedBy: "auto" },
+    { chatId: -1, userId: 2, firstName: 'Ali; "Vali"', status: "declined", createdAt: created, processedAt: created, processedBy: 500 },
+    { chatId: -1, userId: 3, firstName: "Sardor", status: "pending", createdAt: created },
+  ];
+  const data = buildExport(requests, new Map([[-1, "Kanal"]]), { days: 0, scopeTitle: "Kanal" });
+  assert.equal(data.counts.total, 3);
+  assert.match(data.summary, /Qabul: <b>1<\/b>/);
+  assert.match(data.summary, /Qabul ulushi: <b>50%<\/b>/);
+  assert.match(data.summary, /2 daqiqa/);
+  assert.ok(data.requestsCsv.startsWith("\uFEFF"));
+  assert.match(data.requestsCsv, /;'=HYPERLINK\(1\);/);
+  assert.match(data.requestsCsv, /"Ali; ""Vali""";/);
+  assert.match(data.dailyCsv, /2026-12-17;Kanal;3;1;1;1;0;50/);
+});
+
+test("export button sends two CSV documents to the admin", async () => {
+  const { bot } = setup();
+  const docs = [];
+  bot.sendDocument = async (chatId, buffer, filename, options) => {
+    docs.push({ chatId, text: buffer.toString("utf8"), filename, options });
+  };
+  await bot.processUpdate(joinRequest(90));
+  await bot.processUpdate(callback("jr:ex:all:0"));
+  assert.equal(docs.length, 2);
+  assert.equal(docs[0].chatId, OWNER);
+  assert.match(docs[0].filename, /^zayavkalar_barcha_.*\.csv$/);
+  assert.match(docs[0].text, /User90/);
+  assert.match(docs[0].options.caption, /Jami so'rovlar: <b>1<\/b>/);
+  assert.match(docs[1].filename, /^kunlik_statistika_/);
+});

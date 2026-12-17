@@ -37,7 +37,7 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
 - Zayavka bot: maxfiy va ommaviy kanal/guruhlarga kelgan qo'shilish so'rovlarini
   avtomatik (darhol yoki kechikish bilan) yoki admin panel orqali qo'lda qabul/rad
   qiladi. Bir nechta kanal ulash, har biriga alohida rejim, salom xabari,
-  "so'rov bilan" havola yaratish, ommaviy qabul/rad, statistika va qo'shimcha
+  "so'rov bilan" havola yaratish, ommaviy qabul/rad, statistika (CSV eksport: zayavkalar ro'yxati va kunlik hisobot) va qo'shimcha
   adminlar mavjud. Botni chatga "Foydalanuvchilarni taklif qilish" huquqi bilan
   admin qiling, so'ng bot ichida /start bosing.
 

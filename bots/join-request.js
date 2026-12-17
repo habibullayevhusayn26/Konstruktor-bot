@@ -60,6 +60,122 @@ const startOfDay = () => {
   date.setHours(0, 0, 0, 0);
   return date;
 };
+const EXPORT_LIMIT = 100_000;
+const EXPORT_PERIODS = { 1: "Bugun", 7: "Oxirgi 7 kun", 30: "Oxirgi 30 kun", 0: "Butun davr" };
+const STATUS_LABELS = {
+  pending: "Kutilmoqda",
+  processing: "Jarayonda",
+  approved: "Qabul qilingan",
+  declined: "Rad etilgan",
+  expired: "Eskirgan",
+  failed: "Xato",
+};
+const tashkentFormat = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Tashkent",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+const fmtDate = (date) => (date ? tashkentFormat.format(new Date(date)) : "");
+const dayKey = (date) => fmtDate(date).slice(0, 10);
+function csvCell(value, text) {
+  let cell = value === null || value === undefined ? "" : String(value);
+  // Excel formula injection himoyasi (foydalanuvchi ismlari va h.k.)
+  if (text && /^[=+\-@\t\r]/.test(cell)) cell = `'${cell}`;
+  return /[";\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell;
+}
+const toCsv = (header, rows) =>
+  "\uFEFF" + [header, ...rows].map((row) => row.map(([value, text]) => csvCell(value, text)).join(";")).join("\r\n");
+const fmtDuration = (seconds) => {
+  if (!Number.isFinite(seconds)) return "—";
+  if (seconds < 60) return `${Math.round(seconds)} soniya`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} daqiqa`;
+  return `${(seconds / 3600).toFixed(1)} soat`;
+};
+
+/**
+ * Zayavkalar ro'yxatidan statistika va ikkita CSV (ro'yxat + kunlik) tayyorlaydi.
+ */
+function buildExport(requests, chatTitles, { days, scopeTitle, now = new Date() }) {
+  const counts = { total: requests.length, pending: 0, processing: 0, approved: 0, declined: 0, expired: 0, failed: 0 };
+  const daily = new Map();
+  const perChat = new Map();
+  let waitSum = 0;
+  let waitCount = 0;
+  const rows = [];
+  for (const r of requests) {
+    counts[r.status] = (counts[r.status] || 0) + 1;
+    const title = chatTitles.get(r.chatId) || String(r.chatId);
+    const wait = r.processedAt && r.createdAt
+      ? (new Date(r.processedAt) - new Date(r.createdAt)) / 1000
+      : null;
+    if (r.status === "approved" && wait !== null && wait >= 0) {
+      waitSum += wait;
+      waitCount++;
+    }
+    const key = `${dayKey(r.createdAt)}|${r.chatId}`;
+    const day = daily.get(key) || { date: dayKey(r.createdAt), title, received: 0, approved: 0, declined: 0, pending: 0, other: 0 };
+    day.received++;
+    if (r.status === "approved") day.approved++;
+    else if (r.status === "declined") day.declined++;
+    else if (r.status === "pending" || r.status === "processing") day.pending++;
+    else day.other++;
+    daily.set(key, day);
+    const chatStat = perChat.get(title) || { received: 0, approved: 0 };
+    chatStat.received++;
+    if (r.status === "approved") chatStat.approved++;
+    perChat.set(title, chatStat);
+    rows.push([
+      [fmtDate(r.createdAt)],
+      [title, true],
+      [r.chatId],
+      [r.userId],
+      [[r.firstName, r.lastName].filter(Boolean).join(" "), true],
+      [r.username ? `@${r.username}` : "", true],
+      [STATUS_LABELS[r.status] || r.status],
+      [fmtDate(r.processedAt)],
+      [r.processedBy === "auto" ? "Avto" : r.processedBy || ""],
+      [wait !== null && wait >= 0 ? Math.round(wait) : ""],
+      [r.inviteLink || "", true],
+      [r.bio || "", true],
+    ]);
+  }
+  const decided = counts.approved + counts.declined;
+  const rate = decided ? Math.round((counts.approved / decided) * 100) : 0;
+  const top = [...perChat.entries()].sort((a, b) => b[1].received - a[1].received).slice(0, 5);
+  const summary =
+    `📊 <b>Zayavka statistikasi</b>\n` +
+    `📢 ${esc(scopeTitle)} · ${EXPORT_PERIODS[days] || "Butun davr"}\n` +
+    `🕒 ${fmtDate(now)} (Toshkent)\n\n` +
+    `📥 Jami so'rovlar: <b>${counts.total}</b>\n` +
+    `✅ Qabul: <b>${counts.approved}</b> · ❌ Rad: <b>${counts.declined}</b>\n` +
+    `⏳ Kutilmoqda: <b>${counts.pending + counts.processing}</b> · ⌛ Eskirgan/xato: <b>${counts.expired + counts.failed}</b>\n` +
+    `📈 Qabul ulushi: <b>${rate}%</b>\n` +
+    `⏱ O'rtacha kutish (qabulgacha): <b>${fmtDuration(waitCount ? waitSum / waitCount : NaN)}</b>` +
+    (top.length > 1
+      ? "\n\n🏆 <b>Eng faol chatlar:</b>\n" +
+        top.map(([title, s], i) => `${i + 1}. ${esc(title.slice(0, 40))} — ${s.received} (${s.approved} qabul)`).join("\n")
+      : "");
+  const requestsCsv = toCsv(
+    [["So'rov vaqti"], ["Chat"], ["Chat ID"], ["User ID"], ["Ism"], ["Username"], ["Holat"],
+      ["Ko'rib chiqilgan vaqt"], ["Kim tomonidan"], ["Kutish (soniya)"], ["Havola"], ["Bio"]],
+    rows,
+  );
+  const dailyCsv = toCsv(
+    [["Sana"], ["Chat"], ["Kelgan"], ["Qabul"], ["Rad"], ["Kutilmoqda"], ["Eskirgan/xato"], ["Qabul ulushi %"]],
+    [...daily.values()]
+      .sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : a.date < b.date ? 1 : -1))
+      .map((d) => [
+        [d.date], [d.title, true], [d.received], [d.approved], [d.declined], [d.pending], [d.other],
+        [d.approved + d.declined ? Math.round((d.approved / (d.approved + d.declined)) * 100) : 0],
+      ]),
+  );
+  return { summary: summary.slice(0, 1024), requestsCsv, dailyCsv, counts };
+}
+
 const html = (reply_markup) => ({
   parse_mode: "HTML",
   link_preview_options: { is_disabled: true },
@@ -303,6 +419,71 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     );
   }
 
+  /* ---------- Eksport ---------- */
+  function exportMenu(scope) {
+    const back = scope === "all" ? "jr:home" : `jr:c:${scope}`;
+    return {
+      text:
+        "📤 <b>Statistika eksporti</b>\n\n" +
+        "Davrni tanlang. Bot ikkita CSV fayl yuboradi (Excel va Google Sheets'da ochiladi):\n" +
+        "• <b>zayavkalar</b> — har bir so'rov: vaqt, foydalanuvchi, holat, kim qabul qilgani, kutish vaqti;\n" +
+        "• <b>kunlik</b> — har kun va har chat bo'yicha kelgan/qabul/rad soni.",
+      markup: {
+        inline_keyboard: [
+          [
+            { text: EXPORT_PERIODS[1], callback_data: `jr:ex:${scope}:1` },
+            { text: EXPORT_PERIODS[7], callback_data: `jr:ex:${scope}:7` },
+          ],
+          [
+            { text: EXPORT_PERIODS[30], callback_data: `jr:ex:${scope}:30` },
+            { text: EXPORT_PERIODS[0], callback_data: `jr:ex:${scope}:0` },
+          ],
+          [{ text: "⬅️ Orqaga", callback_data: back }],
+        ],
+      },
+    };
+  }
+
+  async function sendExport(ctx, scope, days) {
+    const chats = await JoinChats.find(scope === "all" ? {} : { _id: Number(scope) }).toArray();
+    const chatTitles = new Map(chats.map((chat) => [chat._id, chat.title]));
+    let since = null;
+    if (days === 1) {
+      since = new Date(`${dayKey(new Date())}T00:00:00+05:00`);
+    } else if (days > 0) {
+      since = new Date(Date.now() - days * 86_400_000);
+    }
+    const filter = {
+      ...(scope === "all" ? {} : { chatId: Number(scope) }),
+      ...(since ? { createdAt: { $gte: since } } : {}),
+    };
+    const requests = await JoinRequests.find(filter).sort({ createdAt: -1 }).limit(EXPORT_LIMIT).toArray();
+    const scopeTitle = scope === "all" ? "Barcha chatlar" : chatTitles.get(Number(scope)) || String(scope);
+    if (!requests.length) {
+      await ctx.reply(`📭 ${EXPORT_PERIODS[days] || "Tanlangan davr"} uchun zayavkalar topilmadi.`);
+      return;
+    }
+    const data = buildExport(requests, chatTitles, { days, scopeTitle });
+    const stamp = dayKey(new Date());
+    const base = scope === "all" ? "barcha" : String(Math.abs(Number(scope)));
+    await bot.sendDocument(
+      ctx.from.id,
+      Buffer.from(data.requestsCsv, "utf8"),
+      `zayavkalar_${base}_${stamp}.csv`,
+      { caption: data.summary, parse_mode: "HTML" },
+    );
+    await bot.sendDocument(
+      ctx.from.id,
+      Buffer.from(data.dailyCsv, "utf8"),
+      `kunlik_statistika_${base}_${stamp}.csv`,
+      {
+        caption: requests.length >= EXPORT_LIMIT
+          ? `⚠️ Faqat oxirgi ${EXPORT_LIMIT} ta so'rov eksport qilindi.`
+          : "📅 Kunlik statistika",
+      },
+    );
+  }
+
   /* ---------- Panellar ---------- */
   function addKeyboard() {
     const rights = { can_manage_chat: true, can_invite_users: true };
@@ -356,6 +537,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         [{ text: `📢 Kanal va guruhlar (${chats.length})`, callback_data: "jr:chats" }],
         [{ text: "➕ Kanal/guruh ulash", callback_data: "jr:add", style: "success" }],
         [{ text: `⏳ Kutilayotganlar (${pending})`, callback_data: "jr:p:all:0", style: "primary" }],
+        [{ text: "📤 Statistika eksporti", callback_data: "jr:e:all" }],
         [
           ...(Number(userId) === ownerId ? [{ text: "👥 Adminlar", callback_data: "jr:adm" }] : []),
           { text: "❓ Yo'riqnoma", callback_data: "jr:help" },
@@ -419,7 +601,10 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
           { text: "✅ Hammasini qabul", callback_data: `jr:ba:${chatId}`, style: "success" },
           { text: "❌ Hammasini rad", callback_data: `jr:bd:${chatId}`, style: "danger" },
         ],
-        [{ text: "🔗 Zayavka havolasi yaratish", callback_data: `jr:l:${chatId}` }],
+        [
+          { text: "🔗 Zayavka havolasi", callback_data: `jr:l:${chatId}` },
+          { text: "📤 Eksport", callback_data: `jr:e:${chatId}` },
+        ],
         [
           { text: "🗑 Uzish", callback_data: `jr:x:${chatId}` },
           { text: "⬅️ Orqaga", callback_data: "jr:chats" },
@@ -743,6 +928,22 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         );
         return;
       }
+      case "e":
+        await ctx.answer();
+        await show(exportMenu(parts[2] === "all" ? "all" : String(chatId)));
+        return;
+      case "ex": {
+        const days = Number(parts[3]);
+        if (!(days in EXPORT_PERIODS)) return ctx.answer();
+        await ctx.answer({ text: "Fayl tayyorlanmoqda..." });
+        try {
+          await sendExport(ctx, parts[2] === "all" ? "all" : String(chatId), days);
+        } catch (error) {
+          console.error(`@${doc.username} statistikasini eksport qilib bo'lmadi:`, error.message);
+          await ctx.reply("❌ Eksport qilib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.");
+        }
+        return;
+      }
       case "ba":
         await ctx.answer();
         await bulkDecide(ctx, parts[2] === "all" ? "all" : chatId, true);
@@ -945,3 +1146,4 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
 }
 
 module.exports = registerJoinRequest;
+module.exports.buildExport = buildExport;
