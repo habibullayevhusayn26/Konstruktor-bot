@@ -117,6 +117,12 @@ class BotConstructor {
     if (!payload || typeof payload !== "object") return payload;
     const plain = { ...payload };
     delete plain.disablePremiumEmoji;
+    // Foydalanuvchi kontenti (masalan, kanal postini tahrirlash) o'zgarmasdan qoladi.
+    if (plain.keepCustomEmoji) {
+      delete plain.keepCustomEmoji;
+      return plain;
+    }
+    delete plain.keepCustomEmoji;
     if (plain.reply_markup) {
       plain.reply_markup = this._stripPremiumEmojiMarkup(plain.reply_markup);
     }

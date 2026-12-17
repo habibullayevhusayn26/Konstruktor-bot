@@ -284,6 +284,7 @@ function registerChannelFooter(bot, { doc, Settings }) {
           entities,
           link_preview_options: { is_disabled: true },
           reply_markup: post.reply_markup,
+          keepCustomEmoji: true,
         });
       }
       return ctx.api("editMessageCaption", {
@@ -293,6 +294,7 @@ function registerChannelFooter(bot, { doc, Settings }) {
         caption_entities: entities,
         show_caption_above_media: post.show_caption_above_media,
         reply_markup: post.reply_markup,
+        keepCustomEmoji: true,
       });
     };
 

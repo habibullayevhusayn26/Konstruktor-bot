@@ -1293,7 +1293,7 @@ async function main() {
         broadcastState.mediaMessageId = ctx.message.message_id;
         broadcastState.type = "adm_bc_text";
         states.set(ctx.from.id, broadcastState);
-        await ctx.reply("2/3 — Premium emoji qo'llab-quvvatlaydigan matnni yuboring:");
+        await ctx.reply("2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi):");
         ctx.handled = true;
         return;
       }
@@ -1796,17 +1796,37 @@ async function main() {
   /* --- Admin panel --- */
   cb(/^adm$/, async (ctx) => {
     states.delete(ctx.from.id);
+    const today = new Date(new Date().setHours(0, 0, 0, 0));
+    const [users, usersToday, bots, pendingTopups] = await Promise.all([
+      Users.countDocuments(),
+      Users.countDocuments({ createdAt: { $gte: today } }),
+      Bots.countDocuments(),
+      Topups.countDocuments({ method: "manual", status: "pending" }),
+    ]);
     await show(
       ctx,
-      "🛠 Admin panel",
+      "🛠 Konstruktor admin paneli\n" +
+        "━━━━━━━━━━━━━━━\n" +
+        `👥 Foydalanuvchilar: ${users} (bugun +${usersToday})\n` +
+        `🤖 Botlar: ${bots} · ishlayapti: ${children.size}\n` +
+        `💰 Tasdiq kutayotgan to'lovlar: ${pendingTopups}\n` +
+        "━━━━━━━━━━━━━━━\n" +
+        "Kerakli bo'limni tanlang 👇",
       kb([
-        [{ text: "📊 Statistika", callback_data: "adm_stats" }],
-        [{ text: "🔎 Foydalanuvchini ID orqali topish", callback_data: "adm_user_search" }],
-        [{ text: "💳 Tariflar va to'lovlar", callback_data: "adm_tariffs" }],
-        [{ text: "💰 To'ldirish so'rovlari", callback_data: "adm_topups" }],
-        [{ text: "🤖 Barcha botlar", callback_data: "adm_bots:0" }],
+        [
+          { text: "📊 Statistika", callback_data: "adm_stats" },
+          { text: "🔎 Foydalanuvchi", callback_data: "adm_user_search" },
+        ],
+        [
+          { text: "🤖 Barcha botlar", callback_data: "adm_bots:0" },
+          { text: `💰 To'lovlar (${pendingTopups})`, callback_data: "adm_topups" },
+        ],
+        [
+          { text: "💳 Tariflar", callback_data: "adm_tariffs" },
+          { text: "🔒 Majburiy obuna", callback_data: "adm_gate" },
+        ],
         [{ text: "📢 Hammaga xabar", callback_data: "adm_bc" }],
-        [{ text: "🔒 Majburiy obuna", callback_data: "adm_gate" }],
+        [{ text: "🔄 Yangilash", callback_data: "adm" }],
         back("menu"),
       ]),
     );
@@ -2142,16 +2162,42 @@ async function main() {
   }, true);
 
   cb(/^adm_stats$/, async (ctx) => {
-    const [users, bots, banned, subs] = await Promise.all([
-      Users.countDocuments(),
-      Bots.countDocuments(),
-      Bots.countDocuments({ banned: true }),
-      Subs.countDocuments(),
-    ]);
+    const today = new Date(new Date().setHours(0, 0, 0, 0));
+    const week = new Date(Date.now() - 7 * 86_400_000);
+    const [users, usersToday, usersWeek, bots, botsToday, banned, subs, trial, active, suspended, byType] =
+      await Promise.all([
+        Users.countDocuments(),
+        Users.countDocuments({ createdAt: { $gte: today } }),
+        Users.countDocuments({ createdAt: { $gte: week } }),
+        Bots.countDocuments(),
+        Bots.countDocuments({ createdAt: { $gte: today } }),
+        Bots.countDocuments({ banned: true }),
+        Subs.countDocuments(),
+        Bots.countDocuments({ billingStatus: "trial" }),
+        Bots.countDocuments({ billingStatus: "active" }),
+        Bots.countDocuments({ billingStatus: "suspended" }),
+        Promise.all(
+          Object.entries(BOT_TYPES).map(async ([type, definition]) => [
+            definition.label,
+            await Bots.countDocuments({ type }),
+          ]),
+        ),
+      ]);
+    const typeLines = byType
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1])
+      .map(([label, count]) => `• ${label}: ${count}`)
+      .join("\n");
     await show(
       ctx,
-      `📊 Platforma statistikasi\n\nFoydalanuvchilar: ${users}\nBotlar: ${bots}\nIshlayotgan: ${children.size}\nBloklangan: ${banned}\nMijoz botlaridagi jami obunachilar: ${subs}`,
-      kb([back("adm")]),
+      "📊 Platforma statistikasi\n━━━━━━━━━━━━━━━\n" +
+        `👥 Foydalanuvchilar: ${users}\n   bugun +${usersToday} · 7 kun +${usersWeek}\n` +
+        `🤖 Botlar: ${bots} (bugun +${botsToday})\n` +
+        `   ▶️ ishlayapti: ${children.size} · ⛔ bloklangan: ${banned}\n` +
+        `💳 Holat: sinov ${trial} · faol ${active} · to'xtatilgan ${suspended}\n` +
+        `📨 Mijoz botlaridagi obunachilar: ${subs}` +
+        (typeLines ? `\n━━━━━━━━━━━━━━━\n🧩 Bot turlari bo'yicha:\n${typeLines}` : ""),
+      kb([[{ text: "🔄 Yangilash", callback_data: "adm_stats" }], back("adm")]),
     );
   }, true);
 
@@ -2253,7 +2299,7 @@ async function main() {
   cb(/^adm_bc:skip_media$/, async (ctx) => {
     if (states.get(ctx.from.id)?.type !== "adm_bc_media") return;
     states.set(ctx.from.id, { ...states.get(ctx.from.id), type: "adm_bc_text" });
-    await show(ctx, "2/3 — Premium emoji qo'llab-quvvatlaydigan matnni yuboring:", kb([back("adm")]));
+    await show(ctx, "2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi):", kb([back("adm")]));
   }, true);
 
   cb(/^adm_bc:style:(default|primary|success|danger)$/, async (ctx, match) => {

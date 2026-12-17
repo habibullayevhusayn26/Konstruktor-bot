@@ -36,41 +36,68 @@ function getRequiredChannels(config = {}) {
   return channels.filter((channel) => channel?.chatId);
 }
 
+const DIVIDER = "━━━━━━━━━━━━━━━";
+const BACK_HOME = [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }];
+
+/** Admin panel bosh menyusi: har bir bo'lim alohida sahifada ochiladi. */
 function panelMarkup(doc) {
-  const channels = getRequiredChannels(doc);
-  const count = channels.length;
+  const count = getRequiredChannels(doc).length;
   return {
     reply_markup: {
       inline_keyboard: [
-        [{ text: "📊 Statistika", callback_data: "admin:stats" }],
-        [{ text: "✏️ Salomlashuv matni", callback_data: "admin:welcome" }],
-        [{ text: "📢 Obunachilarga xabar", callback_data: "admin:broadcast" }],
+        [
+          { text: "📊 Statistika", callback_data: "admin:stats" },
+          { text: "📢 Xabar yuborish", callback_data: "admin:broadcast" },
+        ],
+        [
+          { text: "✏️ Salomlashuv", callback_data: "admin:welcome" },
+          { text: `🔒 Majburiy obuna (${count})`, callback_data: "admin:channels" },
+        ],
         ...(doc.type === "user-scheduler"
-          ? [
-              [{ text: "⭐ Premium sozlamalari", callback_data: "admin:premium" }],
-              [{ text: "👥 Foydalanuvchini boshqarish", callback_data: "admin:user:search" }],
-            ]
-          : []),
-        [{ text: `🔒 Majburiy obunalar: ${count}`, callback_data: "admin:channel" }],
-        ...channels.map((channel, index) => [
-          {
-            text: `${index + 1}. ${String(channel.title).slice(0, 38)}`,
-            callback_data: `admin:channel:open:${index}`,
-          },
-          {
-            text: "❌",
-            callback_data: `admin:channel:remove:${index}`,
-          },
-        ]),
-        ...(count
           ? [[
-              { text: "➕ Yana qo'shish", callback_data: "admin:channel" },
-              { text: "🗑️ Hammasini o'chirish", callback_data: "admin:channel:off" },
+              { text: "⭐ Premium", callback_data: "admin:premium" },
+              { text: "👥 Foydalanuvchilar", callback_data: "admin:user:search" },
             ]]
-          : [[{ text: "➕ Kanal yoki guruh qo'shish", callback_data: "admin:channel" }]]),
+          : []),
+        [{ text: "🔄 Yangilash", callback_data: "admin:home" }],
       ],
     },
   };
+}
+
+/** Majburiy obuna bo'limi: kanallar ro'yxati, qo'shish va o'chirish. */
+function channelsMarkup(doc) {
+  const channels = getRequiredChannels(doc);
+  return {
+    reply_markup: {
+      inline_keyboard: [
+        ...channels.map((channel, index) => [
+          channel.link
+            ? { text: `${index + 1}. ${String(channel.title).slice(0, 38)}`, url: channel.link }
+            : { text: `${index + 1}. ${String(channel.title).slice(0, 38)}`, callback_data: "admin:channels" },
+          { text: "❌ O'chirish", callback_data: `admin:channel:remove:${index}` },
+        ]),
+        [{ text: "➕ Kanal yoki guruh qo'shish", callback_data: "admin:channel" }],
+        ...(channels.length
+          ? [[{ text: "🗑 Hammasini o'chirish", callback_data: "admin:channel:off", style: "danger" }]]
+          : []),
+        BACK_HOME,
+      ],
+    },
+  };
+}
+
+function channelsText(doc) {
+  const channels = getRequiredChannels(doc);
+  return (
+    `🔒 Majburiy obuna\n${DIVIDER}\n` +
+    (channels.length
+      ? channels.map((channel, index) => `${index + 1}. ${channel.title}`).join("\n")
+      : "Hozircha majburiy kanal yo'q.") +
+    `\n${DIVIDER}\n` +
+    "Foydalanuvchi botdan foydalanishdan oldin shu kanal/guruhlarga obuna bo'lishi shart. " +
+    "Bot har bir chatda administrator bo'lishi kerak."
+  );
 }
 
 function registerSubscriptionGate(bot, { doc, Subs }) {
@@ -259,12 +286,28 @@ function registerAdminPanel(bot, {
     return true;
   }
 
-  const panelText = () => {
+  const dayStart = () => new Date(new Date().setHours(0, 0, 0, 0));
+  const panelText = (stats) => {
     const channels = getRequiredChannels(doc);
-    const lines = channels.length
-      ? channels.map((channel, index) => `${index + 1}. ${channel.title}`).join("\n")
-      : "Sozlanmagan";
-    return `🛠 @${doc.username} botining admin paneli\n\n🔒 Majburiy obunalar:\n${lines}`;
+    return (
+      `🛠 @${doc.username} botining admin paneli\n${DIVIDER}\n` +
+      (stats ? `👥 Foydalanuvchilar: ${stats.total} (bugun +${stats.today})\n` : "") +
+      `🔒 Majburiy obuna: ${channels.length ? `${channels.length} ta` : "yo'q"}\n` +
+      `💬 Salomlashuv: ${bot.config?.welcome ? "sozlangan" : "standart"}\n` +
+      `${DIVIDER}\nKerakli bo'limni tanlang 👇`
+    );
+  };
+  const loadPanelStats = async () => {
+    try {
+      const [total, today] = await Promise.all([
+        Subs.countDocuments({ botId: doc._id }),
+        Subs.countDocuments({ botId: doc._id, createdAt: { $gte: dayStart() } }),
+      ]);
+      return { total, today };
+    } catch (error) {
+      console.error(`@${doc.username} panel statistikasini olib bo'lmadi:`, error.message);
+      return null;
+    }
   };
   const getManagedUser = (userId) =>
     UserSchedulerUsers.findOne({ botId: doc._id, userId });
@@ -297,7 +340,7 @@ function registerAdminPanel(bot, {
       pendingAction = null;
       await ctx.reply(
         `✅ Majburiy obuna ulandi: ${doc.requiredChannelTitle}\nBotni tanlangan chatga to'liq admin huquqi bilan qo'shing.`,
-        panelMarkup(doc),
+        channelsMarkup(doc),
       );
     } catch (error) {
       console.error(`@${doc.username} majburiy obuna ulamadi:`, error.message);
@@ -313,7 +356,7 @@ function registerAdminPanel(bot, {
       return;
     }
     pendingAction = null;
-    await ctx.reply(panelText(), panelMarkup(doc));
+    await ctx.reply(panelText(await loadPanelStats()), panelMarkup(doc));
   });
 
   bot.command("cancel", async (ctx) => {
@@ -354,7 +397,7 @@ function registerAdminPanel(bot, {
       try {
         await setRequiredChannel(bot, Bots, doc, ctx.text.trim());
         pendingAction = null;
-        await ctx.reply("Majburiy kanal sozlandi.", panelMarkup(doc));
+        await ctx.reply("Majburiy kanal sozlandi.", channelsMarkup(doc));
       } catch (error) {
         await ctx.reply(`Kanalni sozlab bo'lmadi: ${error.message}\nQayta urinib ko'ring yoki /cancel bosing.`);
       }
@@ -612,7 +655,7 @@ function registerAdminPanel(bot, {
           style: "default",
         };
         pendingAction = "broadcast-text";
-        await ctx.reply("2/3 — Premium emoji qo'llab-quvvatlaydigan matnni yuboring.");
+        await ctx.reply("2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi).");
         return;
       }
       if (ctx.text?.trim()) {
@@ -733,14 +776,18 @@ function registerAdminPanel(bot, {
     }
 
     if (action === "welcome") {
-      const welcome = ctx.text.trim().slice(0, 4000);
+      const welcome = (ctx.text || "").trim().slice(0, 4000);
+      if (!welcome) {
+        await ctx.reply("Salomlashuv uchun matn yuboring yoki /cancel bosing.");
+        return;
+      }
       await Bots.updateOne(
         { _id: doc._id, ownerId: doc.ownerId },
         { $set: { welcome } },
       );
       bot.config.welcome = welcome;
       pendingAction = null;
-      await ctx.reply("Salomlashuv matni saqlandi.");
+      await ctx.reply("✅ Salomlashuv matni saqlandi.", panelMarkup(doc));
       return;
     }
 
@@ -763,7 +810,7 @@ function registerAdminPanel(bot, {
       try {
         await setRequiredChannel(bot, Bots, doc, ctx.text.trim());
         pendingAction = null;
-        await ctx.reply("Majburiy kanal sozlandi.", panelMarkup(doc));
+        await ctx.reply("Majburiy kanal sozlandi.", channelsMarkup(doc));
       } catch (error) {
         console.error(`@${doc.username} majburiy kanalini sozlab bo'lmadi:`, error.message);
         await ctx.reply(`Kanalni sozlab bo'lmadi: ${error.message}\nQayta urinib ko'ring yoki /cancel bosing.`);
@@ -771,7 +818,7 @@ function registerAdminPanel(bot, {
     }
   });
 
-  bot.onCallbackData(/^admin:(stats|welcome|broadcast|channel|premium|premium:stars|premium:tolov|premium:tolov:shop-id|premium:tolov:shop-key|premium:tolov-search|user:search|user:balance:\d+|user:premium:(1|3|12|off):\d+|channel:off|channel:remove:\d+)$/, async (ctx) => {
+  bot.onCallbackData(/^admin:(home|channels|welcome:reset|stats|welcome|broadcast|channel|premium|premium:stars|premium:tolov|premium:tolov:shop-id|premium:tolov:shop-key|premium:tolov-search|user:search|user:balance:\d+|user:premium:(1|3|12|off):\d+|channel:off|channel:remove:\d+)$/, async (ctx) => {
     await ctx.answer();
     if (!isOwner(ctx)) return;
 
@@ -788,7 +835,7 @@ function registerAdminPanel(bot, {
         doc.requiredChannels = channels;
         bot.config.requiredChannels = channels;
       }
-      await ctx.edit(panelText(), panelMarkup(doc));
+      await ctx.edit(channelsText(doc), channelsMarkup(doc));
       return;
     }
 
@@ -968,13 +1015,29 @@ function registerAdminPanel(bot, {
         );
         return;
       }
+      case "admin:home":
+        pendingAction = null;
+        await ctx.edit(panelText(await loadPanelStats()), panelMarkup(doc));
+        break;
+      case "admin:channels":
+        await ctx.edit(channelsText(doc), channelsMarkup(doc));
+        break;
+      case "admin:welcome:reset":
+        pendingAction = null;
+        await Bots.updateOne(
+          { _id: doc._id, ownerId: doc.ownerId },
+          { $set: { welcome: "" } },
+        );
+        bot.config.welcome = "";
+        await ctx.edit("♻️ Standart salomlashuv matni tiklandi.", panelMarkup(doc));
+        break;
       case "admin:stats": {
-        const [total, today, connectedAccounts] = await Promise.all([
+        const daysAgo = (days) => new Date(Date.now() - days * 86_400_000);
+        const [total, today, week, month, connectedAccounts] = await Promise.all([
           Subs.countDocuments({ botId: doc._id }),
-          Subs.countDocuments({
-            botId: doc._id,
-            createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) },
-          }),
+          Subs.countDocuments({ botId: doc._id, createdAt: { $gte: dayStart() } }),
+          Subs.countDocuments({ botId: doc._id, createdAt: { $gte: daysAgo(7) } }),
+          Subs.countDocuments({ botId: doc._id, createdAt: { $gte: daysAgo(30) } }),
           doc.type === "user-scheduler" && typeof onGetConnectedAccounts === "function"
             ? onGetConnectedAccounts()
             : Promise.resolve([]),
@@ -990,17 +1053,45 @@ function registerAdminPanel(bot, {
             return `\n• Foydalanuvchi ID ${safeUserId} → ${safeUsername} (akkaunt ID: ${safeAccountId})`;
           })
           .join("");
+        const createdAt = doc.createdAt ? new Date(doc.createdAt) : null;
+        const ageDays = createdAt ? Math.max(1, Math.ceil((Date.now() - createdAt) / 86_400_000)) : null;
         await ctx.edit(
-          doc.type === "user-scheduler"
-            ? `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}\n🔗 Hozir ulangan akkauntlar: ${connectedAccounts.length}${connectedAccountsText}`
-            : `📊 @${doc.username}\nJami foydalanuvchi: ${total}\nBugun qo'shilgan: ${today}`,
-          panelMarkup(doc),
+          `📊 @${doc.username} — statistika\n${DIVIDER}\n` +
+            `👥 Jami foydalanuvchi: ${total}\n` +
+            `🆕 Bugun qo'shilgan: ${today}\n` +
+            `📅 Oxirgi 7 kun: ${week}\n` +
+            `🗓 Oxirgi 30 kun: ${month}\n` +
+            (ageDays ? `📈 O'rtacha kunlik o'sish: ${(total / ageDays).toFixed(1)}\n` : "") +
+            `🔒 Majburiy obuna: ${getRequiredChannels(doc).length} ta` +
+            (doc.type === "user-scheduler"
+              ? `\n🔗 Hozir ulangan akkauntlar: ${connectedAccounts.length}${connectedAccountsText}`
+              : ""),
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Yangilash", callback_data: "admin:stats" }],
+                BACK_HOME,
+              ],
+            },
+          },
         );
         break;
       }
       case "admin:welcome":
         pendingAction = "welcome";
-        await ctx.edit("Yangi salomlashuv matnini yuboring (/cancel — bekor qilish).");
+        await ctx.edit(
+          `✏️ Salomlashuv matni\n${DIVIDER}\n` +
+            `Hozirgi: ${bot.config?.welcome ? `\n${String(bot.config.welcome).slice(0, 1500)}` : "standart matn"}\n${DIVIDER}\n` +
+            "Foydalanuvchi /start bosganda ko'rinadigan yangi matnni yuboring.\nBekor qilish: /cancel",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "♻️ Standart matnga qaytarish", callback_data: "admin:welcome:reset" }],
+                BACK_HOME,
+              ],
+            },
+          },
+        );
         break;
       case "admin:broadcast":
         pendingAction = "broadcast-media";
@@ -1068,7 +1159,7 @@ function registerAdminPanel(bot, {
         delete bot.config.requiredChannelLink;
         bot.config.requiredChannels = [];
         pendingAction = null;
-        await ctx.reply("Barcha majburiy obunalar o'chirildi.", panelMarkup(doc));
+        await ctx.reply("Barcha majburiy obunalar o'chirildi.", channelsMarkup(doc));
         break;
     }
   });
@@ -1086,7 +1177,7 @@ function registerAdminPanel(bot, {
         style: "default",
       };
       pendingAction = "broadcast-text";
-      await ctx.edit("2/3 — Premium emoji qo'llab-quvvatlaydigan matnni yuboring.");
+      await ctx.edit("2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi).");
       return;
     }
 
