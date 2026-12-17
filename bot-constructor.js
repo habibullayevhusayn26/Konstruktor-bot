@@ -1,5 +1,5 @@
 const { MongoClient } = require("mongodb");
-const { decoratePayload, stripPremium } = require("./bots/premium-emojis");
+const { colorize, decoratePayload, stripPremium } = require("./bots/premium-emojis");
 
 const PREMIUM_RETRY_AFTER_MS = 10 * 60 * 1000;
 const MAX_REPLY_LABELS = 500;
@@ -125,9 +125,8 @@ class BotConstructor {
     const keep = original.keepCustomEmoji === true || original.disablePremiumEmoji === true;
     delete original.keepCustomEmoji;
     delete original.disablePremiumEmoji;
-    if (keep || Date.now() < this.premiumBlockedUntil) {
-      return send(Date.now() < this.premiumBlockedUntil && !keep ? stripPremium(original) : original);
-    }
+    if (keep) return send(original);
+    if (Date.now() < this.premiumBlockedUntil) return send(colorize(stripPremium(original)));
     const decorated = decoratePayload(method, original, {
       onReplyLabel: (label, text) => this._rememberReplyLabel(label, text),
     });
@@ -135,7 +134,7 @@ class BotConstructor {
       return await send(decorated);
     } catch (error) {
       if (decorated === original || error.error_code !== 400) throw error;
-      const result = await send(stripPremium(original));
+      const result = await send(colorize(stripPremium(original)));
       // Oddiy variant o'tdi — demak sabab premium emoji edi.
       this.premiumBlockedUntil = Date.now() + PREMIUM_RETRY_AFTER_MS;
       console.warn(`Telegram premium emojini rad etdi (${error.message}); oddiy emoji ishlatildi.`);

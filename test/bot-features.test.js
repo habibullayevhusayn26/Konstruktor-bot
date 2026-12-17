@@ -2456,3 +2456,23 @@ test("watermark menu buttons cancel template naming instead of becoming a name",
   assert.equal(profile.pendingTemplateName, undefined);
   assert.equal(replies.at(-1).text, "Shablonlar ro'yxati:");
 });
+
+test("buttons get a color matching their function", async () => {
+  const bot = new BotConstructor("test-token");
+  const sent = [];
+  bot._apiRequest = async (method, payload) => { sent.push(payload); return { message_id: 1 }; };
+  await bot.api("sendMessage", {
+    chat_id: 1,
+    text: "Tanlang",
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "✅ Qabul qilish", callback_data: "a" }, { text: "❌ Rad etish", callback_data: "b" }],
+        [{ text: "📢 Kanallar", callback_data: "c" }, { text: "1/3", callback_data: "d" }],
+        [{ text: "⬅️ Orqaga", callback_data: "e" }, { text: "Bekor qilish", callback_data: "f" }],
+        [{ text: "🔄 Yangilash", callback_data: "g", style: "success" }],
+      ],
+    },
+  });
+  const styles = sent[0].reply_markup.inline_keyboard.flat().map((button) => button.style ?? null);
+  assert.deepEqual(styles, ["success", "danger", "primary", null, null, "danger", "success"]);
+});

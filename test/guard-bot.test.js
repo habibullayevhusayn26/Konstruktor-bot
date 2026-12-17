@@ -343,7 +343,7 @@ test("guard premium transformer decorates payloads and falls back on rejection",
   await transformer(previous, "sendMessage", payload);
   assert.equal(sent[0].entities[0].custom_emoji_id, EMOJI_IDS["✅"]);
   assert.deepEqual(sent[0].reply_markup.inline_keyboard[0][0], {
-    text: "Bekor", callback_data: "x", icon_custom_emoji_id: EMOJI_IDS["❌"],
+    text: "Bekor", callback_data: "x", style: "danger", icon_custom_emoji_id: EMOJI_IDS["❌"],
   });
 
   reject = true;

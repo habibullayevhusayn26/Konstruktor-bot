@@ -105,6 +105,67 @@ const CAPTION_METHODS = new Set([
 ]);
 
 const normalize = (emoji) => emoji.replace(/\uFE0F/g, "");
+
+/*
+ * Tugma ranglari (Telegram style): vazifasiga qarab avtomatik tanlanadi.
+ *  danger  (qizil)  — bekor qilish, o'chirish, rad etish, ban;
+ *  success (yashil) — tasdiqlash, qabul, qo'shish, to'lov, buyurtma;
+ *  rangsiz          — orqaga/oldinga, sahifa raqamlari;
+ *  primary (ko'k)   — qolgan barcha amal tugmalari.
+ * Kodda style aniq berilgan bo'lsa, u o'zgarmaydi.
+ */
+const DANGER_EMOJI = new Set(["❌", "🗑", "🚫", "⛔", "🔴", "🔕", "⏸"]);
+const SUCCESS_EMOJI = new Set(["✅", "➕", "💳", "💰", "🛒", "🚀", "🟢", "💵", "🎁"]);
+const NEUTRAL_EMOJI = new Set(["⬅", "➡", "◀", "▶", "🔙", "↩", "⏭", "🏠"]);
+const DANGER_WORDS = /\b(bekor|o['‘’ʻ]?chir|rad\b|uzish|ban\b|kick|to['‘’ʻ]?xtat|yo['‘’ʻ]?q\b|chiqish|cancel|delete|remove)/i;
+const SUCCESS_WORDS = /\b(tasdiq|qabul|saqla|qo['‘’ʻ]?sh|ulash|to['‘’ʻ]?la|sotib|buyurtma|davom|yoqish|ha\b|tayyor|confirm|approve)/i;
+const NEUTRAL_WORDS = /^(orqaga|ortga|bosh menyu|asosiy menyu|keyingi|oldingi|back)\b/i;
+const LEADING_EMOJI =
+  /^\s*((?:\p{Regional_Indicator}{2})|(?:\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*))\s*/u;
+
+function buttonStyle(text) {
+  const match = text.match(LEADING_EMOJI);
+  const emoji = match ? normalize(match[1]) : "";
+  const label = (match ? text.slice(match[0].length) : text).trim();
+  if (!label || /^[\d\s/•.]+$/.test(label) || NEUTRAL_EMOJI.has(emoji) || NEUTRAL_WORDS.test(label)) return null;
+  if (DANGER_EMOJI.has(emoji)) return "danger";
+  if (SUCCESS_EMOJI.has(emoji)) return "success";
+  if (DANGER_WORDS.test(label)) return "danger";
+  if (SUCCESS_WORDS.test(label)) return "success";
+  return "primary";
+}
+
+function colorButton(button) {
+  if (!button || typeof button !== "object" || typeof button.text !== "string" || button.style) return button;
+  // Ulashish/web-app/request tugmalari ham rang oladi; to'lov tugmasi (pay) Telegram tomonidan bo'yaladi.
+  if (button.pay) return button;
+  const style = buttonStyle(button.text);
+  return style ? { ...button, style } : button;
+}
+
+/** Barcha tugmalarga vazifasiga qarab rang beradi (premiumdan mustaqil). */
+function colorizeMarkup(markup) {
+  if (!markup || typeof markup !== "object") return markup;
+  let changed = false;
+  const result = { ...markup };
+  for (const field of ["inline_keyboard", "keyboard"]) {
+    if (!Array.isArray(markup[field])) continue;
+    result[field] = markup[field].map((row) => Array.isArray(row)
+      ? row.map((button) => {
+          const colored = colorButton(button);
+          if (colored !== button) changed = true;
+          return colored;
+        })
+      : row);
+  }
+  return changed ? result : markup;
+}
+
+function colorize(payload) {
+  if (!payload || typeof payload !== "object" || !payload.reply_markup) return payload;
+  const markup = colorizeMarkup(payload.reply_markup);
+  return markup === payload.reply_markup ? payload : { ...payload, reply_markup: markup };
+}
 const emojiId = (emoji) => EMOJI_IDS[normalize(emoji)] || null;
 
 function decorateEntities(text, entities = []) {
@@ -200,7 +261,8 @@ function decoratePayload(method, payload, { onReplyLabel } = {}) {
   if (TEXT_METHODS.has(method)) result = decorateText(result, "text", "entities");
   else if (CAPTION_METHODS.has(method)) result = decorateText(result, "caption", "caption_entities");
   if (result.reply_markup) {
-    const markup = decorateMarkup(result.reply_markup, onReplyLabel);
+    // Rang asl matn (emoji bilan) bo'yicha tanlanadi, keyin emoji ikonkaga aylanadi.
+    const markup = decorateMarkup(colorizeMarkup(result.reply_markup), onReplyLabel);
     if (markup !== result.reply_markup) result = { ...result, reply_markup: markup };
   }
   return result;
@@ -247,12 +309,13 @@ function stripPremium(payload) {
 function createPremiumTransformer({ pauseMs = 10 * 60 * 1000, onFallback } = {}) {
   let blockedUntil = 0;
   return async (previous, method, payload, signal) => {
-    if (!payload || Date.now() < blockedUntil) return previous(method, payload, signal);
+    if (!payload) return previous(method, payload, signal);
+    if (Date.now() < blockedUntil) return previous(method, colorize(stripPremium(payload)), signal);
     const decorated = decoratePayload(method, payload);
     if (decorated === payload) return previous(method, payload, signal);
     const response = await previous(method, decorated, signal);
     if (response.ok || response.error_code !== 400) return response;
-    const plain = await previous(method, stripPremium(payload), signal);
+    const plain = await previous(method, colorize(stripPremium(payload)), signal);
     if (plain.ok) {
       blockedUntil = Date.now() + pauseMs;
       onFallback?.(response.description);
@@ -261,4 +324,12 @@ function createPremiumTransformer({ pauseMs = 10 * 60 * 1000, onFallback } = {})
   };
 }
 
-module.exports = { EMOJI_IDS, createPremiumTransformer, decoratePayload, emojiId, stripPremium };
+module.exports = {
+  EMOJI_IDS,
+  buttonStyle,
+  colorize,
+  createPremiumTransformer,
+  decoratePayload,
+  emojiId,
+  stripPremium,
+};
