@@ -47,6 +47,11 @@ const BOT_TYPES = Object.freeze({
     description: "Har bir foydalanuvchi o'z Telegram akkauntini ulab, o'z jadvali bilan guruh/kanallarga post yuboradi.",
     module: "user-scheduler",
   },
+  game: {
+    label: "Game bot — Qahramonlar Jangi 5v5",
+    description: "Telegram ichida ochiladigan MOBA o'yini: 3 yo'lak, minoralar, 5 qahramon, AI bilan 5v5 jang.",
+    module: "game-bot",
+  },
 });
 
 const generatedDirectory = path.join(__dirname, "generated");

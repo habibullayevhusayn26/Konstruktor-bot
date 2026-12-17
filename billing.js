@@ -10,6 +10,7 @@ const BOT_TYPES = [
   "image-text",
   "guard",
   "user-scheduler",
+  "game",
 ];
 
 const DEFAULT_BILLING_SETTINGS = Object.freeze({

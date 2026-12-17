@@ -340,6 +340,8 @@ async function createBot(ownerId, botType, token) {
                 ? "Guruhni captcha va spamdan himoyalash uchun Telegram Qorovul Bot."
                 : botType === "user-scheduler"
                   ? "Telegram akkauntingizni ulang va a'zo bo'lgan guruh/kanallarga postlarni jadval bilan yuboring."
+                  : botType === "game"
+                    ? "🎮 Qahramonlar Jangi 5v5 — telefoningizda to'liq MOBA jangi! Pastdagi tugmani bosib o'yinni oching."
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
     requiredChannel: null,
     banned: false,
@@ -481,6 +483,35 @@ async function startHealthServer(mother) {
           response.writeHead(500);
           response.end("Webhook update bajarilmadi.");
         }
+      }
+      return;
+    }
+
+    if (routePath === "/game/game.js" || /^\/game\/app\/\d+$/.test(routePath)) {
+      if (request.method !== "GET") {
+        response.writeHead(405, { Allow: "GET" });
+        response.end();
+        return;
+      }
+      const isScript = routePath === "/game/game.js";
+      try {
+        const body = await fs.readFile(
+          path.join(__dirname, "bots", "game", isScript ? "game.js" : "index.html"),
+        );
+        response.writeHead(200, {
+          "Content-Type": isScript
+            ? "application/javascript; charset=utf-8"
+            : "text/html; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'",
+        });
+        response.end(body);
+      } catch (error) {
+        console.error("O'yin faylini o'qib bo'lmadi:", error.message);
+        response.writeHead(500);
+        response.end("O'yin fayli mavjud emas.");
       }
       return;
     }
@@ -782,6 +813,8 @@ const botPanel = (b) => [
           ? "Fayl yuborib nomi yoki rasmini o'zgartiring. MP3 uchun ijrochi va musiqa nomi ham tahrirlanadi."
           : b.type === "image-text"
             ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
+          : b.type === "game"
+            ? "O'yinchilar /start bosib MOBA o'yinini Telegram ichida ochadi.\nAdmin panel: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
   kb([
     ...(b.pricing && !b.banned
@@ -2569,6 +2602,8 @@ async function main() {
                         ? "✅ Telegram Qorovul Bot yaratildi. 3 kunlik bepul sinov boshlandi. Botni guruhga qo'shib administrator qiling va guruh egasi /claim buyrug'ini yuborsin."
                         : doc.type === "user-scheduler"
                           ? "✅ User Bot yaratildi. 3 kunlik bepul sinov boshlandi. Har bir foydalanuvchi /start yuborib, Mini App orqali o'z Telegram akkauntini ulashi mumkin."
+                        : doc.type === "game"
+                          ? "✅ Game bot yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start bosib \"O'yinni boshlash\" tugmasi orqali o'ynang."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",
             );
             await ctx.reply(
