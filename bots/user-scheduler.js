@@ -6,7 +6,7 @@ const { StringSession } = require("teleproto/sessions");
 const { NewMessage } = require("teleproto/events");
 const { BotConstructor } = require("../bot-constructor");
 const { createTolovApi } = require("./user-scheduler/tolov-api");
-const { createTolovPaymentService } = require("./user-scheduler/tolov-payments");
+const { addPremiumMonths, createTolovPaymentService } = require("./user-scheduler/tolov-payments");
 
 const MIN_INTERVAL_SECONDS = 10;
 const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
@@ -49,40 +49,51 @@ async function purchasePremiumWithBalance({
   if (!plan || !Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error("Premium narxi yoki muddati noto'g'ri.");
   }
-  const user = await UserSchedulerUsers.findOne({ botId, userId });
-  const currentBalance = Number(user?.balance) || 0;
-  const currentUntil = user?.premiumUntil instanceof Date
-    ? user.premiumUntil
-    : user?.premiumUntil
-      ? new Date(user.premiumUntil)
-      : null;
-  const start = currentUntil && currentUntil > now ? currentUntil : now;
-  const premiumUntil = new Date(start);
-  premiumUntil.setUTCMonth(premiumUntil.getUTCMonth() + plan.months);
-  const result = await UserSchedulerUsers.updateOne(
-    { botId, userId, balance: { $gte: amount } },
-    {
-      $set: { premium: true, premiumUntil, premiumPlan: plan.label },
-      $inc: { balance: -amount },
-      $push: {
-        premiumHistory: {
-          plan: plan.label,
-          amount,
-          method: "balance",
-          paidAt: now,
+  // Optimistik qulf: premiumUntil o'qilgandan beri o'zgargan bo'lsa (parallel
+  // xarid), qayta o'qiymiz — aks holda bir xarid boshqasining muddatini yutib yuboradi.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const user = await UserSchedulerUsers.findOne({ botId, userId });
+    const currentBalance = Number(user?.balance) || 0;
+    if (currentBalance < amount) {
+      return { status: "insufficient", amount, currentBalance };
+    }
+    const currentUntil = user?.premiumUntil instanceof Date
+      ? user.premiumUntil
+      : user?.premiumUntil
+        ? new Date(user.premiumUntil)
+        : null;
+    const start = currentUntil && currentUntil > now ? currentUntil : now;
+    const premiumUntil = addPremiumMonths(start, plan.months);
+    const result = await UserSchedulerUsers.updateOne(
+      {
+        botId,
+        userId,
+        balance: { $gte: amount },
+        premiumUntil: user?.premiumUntil ?? null,
+      },
+      {
+        $set: { premium: true, premiumUntil, premiumPlan: plan.label },
+        $inc: { balance: -amount },
+        $push: {
+          premiumHistory: {
+            plan: plan.label,
+            amount,
+            method: "balance",
+            paidAt: now,
+          },
         },
       },
-    },
-  );
-  if (result.matchedCount !== 1) {
-    return { status: "insufficient", amount, currentBalance };
+    );
+    if (result.matchedCount !== 1) continue;
+    return {
+      status: "purchased",
+      amount,
+      premiumUntil,
+      user: await UserSchedulerUsers.findOne({ botId, userId }),
+    };
   }
-  return {
-    status: "purchased",
-    amount,
-    premiumUntil,
-    user: await UserSchedulerUsers.findOne({ botId, userId }),
-  };
+  const latest = await UserSchedulerUsers.findOne({ botId, userId });
+  return { status: "insufficient", amount, currentBalance: Number(latest?.balance) || 0 };
 }
 
 function getTolovPaymentReply(result) {
@@ -1168,6 +1179,9 @@ function registerUserSchedulerSession(bot, options) {
         const message = event?.message;
         if (!message?.out || !Number.isSafeInteger(message.id) || message.id < 1) return;
         if (typeof event.isPrivate === "boolean" && !event.isPrivate) return;
+        // Faqat shu bot bilan suhbatdagi xabarlar manba bo'la oladi.
+        const peerUserId = message.peerId?.userId;
+        if (sourceBotPeer?.id != null && peerUserId != null && String(peerUserId) !== String(sourceBotPeer.id)) return;
         const text = typeof message.text === "string"
           ? message.text
           : typeof message.message === "string"
@@ -1192,6 +1206,15 @@ function registerUserSchedulerSession(bot, options) {
         mtprotoMessageRefs.set(signature, refs);
         const mtprotoIdKey = `id:${message.id}`;
         mtprotoMessageRefs.set(mtprotoIdKey, [{ id: message.id, timestamp: Date.now() }]);
+        if (mtprotoMessageRefs.size > 200) {
+          // 10 daqiqadan eski yozuvlar endi ishlatilmaydi — xotira cheksiz o'smasin.
+          const cutoff = Date.now() - 10 * 60_000;
+          for (const [key, entries] of mtprotoMessageRefs) {
+            const fresh = entries.filter((entry) => entry.timestamp > cutoff);
+            if (fresh.length) mtprotoMessageRefs.set(key, fresh);
+            else mtprotoMessageRefs.delete(key);
+          }
+        }
       } catch (error) {
         console.error(`User scheduler ${doc._id} MTProto xabarini kuzatib bo'lmadi:`, error.message);
       }
@@ -1217,6 +1240,20 @@ function registerUserSchedulerSession(bot, options) {
       .filter((ref) => Date.now() - ref.timestamp <= 10 * 60_000)
       .sort((left, right) => right.timestamp - left.timestamp);
     return sameTypeRefs[0]?.id || null;
+  }
+
+  // Albom elementlari bir xil imzoga ega, shuning uchun ularni imzo bo'yicha
+  // emas, bot suhbatidagi eng so'nggi N ta chiquvchi xabar sifatida olamiz.
+  function findMtprotoAlbumIds(count) {
+    const ids = [...mtprotoMessageRefs.entries()]
+      .filter(([key]) => key.startsWith("id:"))
+      .flatMap(([, refs]) => refs)
+      .filter((ref) => Date.now() - ref.timestamp <= 10 * 60_000)
+      .map((ref) => ref.id)
+      .sort((left, right) => right - left)
+      .slice(0, count)
+      .sort((left, right) => left - right);
+    return ids.length === count ? ids : null;
   }
 
   async function sendScheduledMessage(target, schedule) {
@@ -2495,12 +2532,14 @@ function registerUserSchedulerSession(bot, options) {
         await getSourceBotPeer();
       }
       await new Promise((resolve) => setTimeout(resolve, 500));
-      const mtprotoMessageIds = [];
-      for (const botMessageId of messageRef.messageIds) {
+      let mtprotoMessageIds = null;
+      if (messageRef.messageIds.length > 1) {
+        mtprotoMessageIds = findMtprotoAlbumIds(messageRef.messageIds.length);
+      } else {
         const mtprotoId = findMtprotoMessageId(ctx.message);
-        if (mtprotoId) mtprotoMessageIds.push(mtprotoId);
+        if (mtprotoId) mtprotoMessageIds = [mtprotoId];
       }
-      if (mtprotoMessageIds.length === messageRef.messageIds.length) {
+      if (mtprotoMessageIds?.length === messageRef.messageIds.length) {
         messageRef.mtprotoMessageIds = mtprotoMessageIds;
       }
       await saveSchedule({
@@ -2819,14 +2858,24 @@ function registerUserScheduler(bot, options) {
       : record.premiumUntil
         ? new Date(record.premiumUntil)
         : null;
-    const premium = Boolean(premiumUntil && premiumUntil > new Date());
     const sessionDoc = {
       ...doc,
       ownerId: userId,
       userSchedule: record.userSchedule || { ...EMPTY_SCHEDULE },
       balance: Number(record.balance) || 0,
-      premium,
+      premiumUntil,
     };
+    // Premium holati har safar muddatdan hisoblanadi: runtime uzoq ishlasa
+    // ham muddati tugagan Premium avtomatik o'chadi.
+    Object.defineProperty(sessionDoc, "premium", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const until = this.premiumUntil ? new Date(this.premiumUntil) : null;
+        return Boolean(until && until.getTime() > Date.now());
+      },
+      set() {},
+    });
     for (const field of ["userSessionEncrypted", "userAccount"]) {
       if (record[field] !== undefined) sessionDoc[field] = record[field];
       else delete sessionDoc[field];
@@ -3135,7 +3184,7 @@ function registerUserScheduler(bot, options) {
       const runtime = sessions.get(ctx.from.id);
       if (runtime && result.user) {
         runtime.doc.balance = Number(result.user.balance) || 0;
-        runtime.doc.premium = true;
+        runtime.doc.premiumUntil = result.premiumUntil;
       }
       await ctx.reply(
         `Balansdan ${result.amount.toLocaleString("uz-UZ")} so'm yechildi.\n` +
@@ -3176,10 +3225,11 @@ function registerUserScheduler(bot, options) {
         ? new Date(record.premiumUntil)
         : null;
     const start = currentUntil && currentUntil > now ? currentUntil : now;
-    const premiumUntil = new Date(start);
-    premiumUntil.setUTCMonth(premiumUntil.getUTCMonth() + plan.months);
-    await UserSchedulerUsers.updateOne(
-      { botId: doc._id, userId: ctx.from.id },
+    const premiumUntil = addPremiumMonths(start, plan.months);
+    // Payload filtri bir xil to'lov update'i qayta kelsa Premium'ni
+    // ikkinchi marta uzaytirib yubormaydi.
+    const applied = await UserSchedulerUsers.updateOne(
+      { botId: doc._id, userId: ctx.from.id, pendingPremiumPayload: payment.invoice_payload },
       {
         $set: {
           premium: true,
@@ -3196,11 +3246,12 @@ function registerUserScheduler(bot, options) {
         $unset: { pendingPremiumPayload: "" },
       },
     );
+    if (applied?.matchedCount === 0) return;
     const updatedUser = await UserSchedulerUsers.findOne({ botId: doc._id, userId: ctx.from.id });
     const runtime = sessions.get(ctx.from.id);
     if (runtime && updatedUser) {
       runtime.doc.balance = Number(updatedUser.balance) || 0;
-      runtime.doc.premium = true;
+      runtime.doc.premiumUntil = updatedUser.premiumUntil || premiumUntil;
     }
     await ctx.reply(
       `⭐ PREMIUM FAOLLASHTIRILDI\n` +
@@ -3240,9 +3291,8 @@ function registerUserScheduler(bot, options) {
     if (!runtime) return;
     const record = user || await UserSchedulerUsers.findOne({ botId: doc._id, userId });
     if (!record) return;
-    const premiumUntil = record.premiumUntil ? new Date(record.premiumUntil) : null;
     runtime.doc.balance = Number(record.balance) || 0;
-    runtime.doc.premium = Boolean(premiumUntil && premiumUntil > new Date());
+    runtime.doc.premiumUntil = record.premiumUntil ? new Date(record.premiumUntil) : null;
   }
 
   function getConnectedAccounts() {

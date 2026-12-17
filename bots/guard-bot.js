@@ -93,9 +93,10 @@ function hasBlockedWord(text, words) {
 
 function formatWelcome(template, user, groupTitle) {
   const name = [user.first_name, user.last_name].filter(Boolean).join(" ");
-  return template
-    .replace(/\{name\}/gi, name || user.username || "do'stimiz")
-    .replace(/\{group\}/gi, groupTitle);
+  const displayName = name || user.username || "do'stimiz";
+  return String(template || "")
+    .replace(/\{name\}/gi, () => displayName)
+    .replace(/\{group\}/gi, () => String(groupTitle || ""));
 }
 
 function parseBannedWords(value) {
@@ -203,6 +204,50 @@ function createGuardBot(token, { botId, database }) {
   bot.catch((error) => {
     console.error(`Guard bot ${botId} update xatosi:`, error.message);
   });
+
+  // Keshlar cheksiz o'smasligi uchun eskirgan yozuvlarni davriy tozalash.
+  const FLOOD_RETENTION_MS = 10 * 60 * 1000;
+  function pruneCaches(now = Date.now()) {
+    for (const cache of [adminCache, groupCache, panelAdminCache]) {
+      for (const [key, entry] of cache) {
+        if (!entry || !(entry.expiresAt > now)) cache.delete(key);
+      }
+    }
+    for (const [key, stamps] of floodMessages) {
+      if (!stamps.length || now - stamps[stamps.length - 1] > FLOOD_RETENTION_MS) floodMessages.delete(key);
+    }
+  }
+  const pruneTimer = setInterval(() => pruneCaches(), 60_000);
+  pruneTimer.unref?.();
+
+  async function runModeration(ctx, action, failureText) {
+    try {
+      await action();
+      return true;
+    } catch (error) {
+      console.error(`Guard bot ${botId} moderatsiya xatosi:`, error.message);
+      await ctx.reply(`${failureText} Botda kerakli admin huquqlari borligini tekshiring.`).catch(() => {});
+      return false;
+    }
+  }
+
+  async function protectedTarget(ctx, target) {
+    if (target.userId === ctx.from.id) {
+      await ctx.reply("O'zingizga nisbatan bu buyruqni ishlatib bo'lmaydi.");
+      return true;
+    }
+    let admin = false;
+    try {
+      admin = await isChatAdmin(ctx.chat.id, target.userId);
+    } catch (error) {
+      console.error(`Guard bot ${botId} a'zo holatini tekshira olmadi:`, error.message);
+    }
+    if (admin) {
+      await ctx.reply("Guruh adminlariga nisbatan bu buyruqni ishlatib bo'lmaydi.");
+      return true;
+    }
+    return false;
+  }
 
   const sendEmoji = (ctx, emoji, text, options = {}) => {
     const formatted = messageWithEmoji(emoji, text);
@@ -511,12 +556,21 @@ function createGuardBot(token, { botId, database }) {
       await ctx.reply("Foydalanuvchining xabariga reply qilib /warn [sabab] yuboring.");
       return;
     }
+    if (await protectedTarget(ctx, target)) return;
     const count = await database.incrementWarn(botId, ctx.chat.id, target.userId);
     await database.logEvent(botId, ctx.chat.id, target.userId, "warn");
     const reason = target.args.join(" ").trim();
     const reasonText = reason ? ` Sabab: ${reason.slice(0, 500)}` : "";
     if (count >= MAX_WARNINGS) {
-      await bot.api.banChatMember(ctx.chat.id, target.userId);
+      const banned = await runModeration(
+        ctx,
+        () => bot.api.banChatMember(ctx.chat.id, target.userId),
+        `${target.name} ${count} ta ogohlantirish oldi, lekin ban qilib bo'lmadi.`,
+      );
+      if (!banned) return;
+      // Ban qilingach hisob nollanadi: unban qilingan a'zo keyingi
+      // birinchi ogohlantirishdayoq qayta ban bo'lib ketmasligi kerak.
+      await database.resetWarn(botId, ctx.chat.id, target.userId);
       await database.logEvent(botId, ctx.chat.id, target.userId, "ban");
       await sendEmoji(ctx, "ban", `${target.name} 3 ta ogohlantirish oldi va guruhdan ban qilindi.${reasonText}`);
       return;
@@ -542,7 +596,14 @@ function createGuardBot(token, { botId, database }) {
       await ctx.reply("Foydalanuvchining xabariga reply qilib /ban yuboring.");
       return;
     }
-    await bot.api.banChatMember(ctx.chat.id, target.userId);
+    if (await protectedTarget(ctx, target)) return;
+    const banned = await runModeration(
+      ctx,
+      () => bot.api.banChatMember(ctx.chat.id, target.userId),
+      `${target.name} ban qilinmadi.`,
+    );
+    if (!banned) return;
+    await database.resetWarn(botId, ctx.chat.id, target.userId);
     await database.logEvent(botId, ctx.chat.id, target.userId, "ban");
     await sendEmoji(ctx, "ban", `${target.name} ban qilindi.`);
   });
@@ -554,8 +615,12 @@ function createGuardBot(token, { botId, database }) {
       await ctx.reply("Foydalanuvchining xabariga reply qilib /kick yuboring.");
       return;
     }
-    await bot.api.banChatMember(ctx.chat.id, target.userId);
-    await bot.api.unbanChatMember(ctx.chat.id, target.userId);
+    if (await protectedTarget(ctx, target)) return;
+    const kicked = await runModeration(ctx, async () => {
+      await bot.api.banChatMember(ctx.chat.id, target.userId);
+      await bot.api.unbanChatMember(ctx.chat.id, target.userId, { only_if_banned: true });
+    }, `${target.name} guruhdan chiqarilmadi.`);
+    if (!kicked) return;
     await database.logEvent(botId, ctx.chat.id, target.userId, "kick");
     await ctx.reply(`${target.name} guruhdan chiqarildi.`);
   });
@@ -573,7 +638,8 @@ function createGuardBot(token, { botId, database }) {
       await ctx.reply("Mute muddati 30 soniyadan 30 kungacha bo'lishi kerak.");
       return;
     }
-    await bot.api.restrictChatMember(
+    if (await protectedTarget(ctx, target)) return;
+    const muted = await runModeration(ctx, () => bot.api.restrictChatMember(
       ctx.chat.id,
       target.userId,
       { can_send_messages: false },
@@ -581,7 +647,8 @@ function createGuardBot(token, { botId, database }) {
         until_date: Math.floor(Date.now() / 1000) + seconds,
         use_independent_chat_permissions: true,
       },
-    );
+    ), `${target.name} mute qilinmadi.`);
+    if (!muted) return;
     await database.logEvent(botId, ctx.chat.id, target.userId, "mute");
     await ctx.reply(`${target.name} ${seconds} soniyaga mute qilindi.`);
   });
@@ -593,7 +660,12 @@ function createGuardBot(token, { botId, database }) {
       await ctx.reply("Foydalanuvchining xabariga reply qilib /unmute yuboring.");
       return;
     }
-    await restorePermissions(ctx.chat.id, target.userId);
+    const restored = await runModeration(
+      ctx,
+      () => restorePermissions(ctx.chat.id, target.userId),
+      `${target.name} mute'dan chiqarilmadi.`,
+    );
+    if (!restored) return;
     await ctx.reply(`${target.name} mute'dan chiqarildi.`);
   });
 
@@ -616,7 +688,16 @@ function createGuardBot(token, { botId, database }) {
       return;
     }
     const key = `${chatId}:${userId}`;
-    await restorePermissions(chatId, userId);
+    try {
+      await restorePermissions(chatId, userId);
+    } catch (error) {
+      console.error(`Captcha tasdiqlangach ${userId} cheklovi olinmadi:`, error.message);
+      await ctx.answerCallbackQuery({
+        text: "Cheklovni olib bo'lmadi. Birozdan so'ng qayta bosing yoki adminga murojaat qiling.",
+        show_alert: true,
+      });
+      return;
+    }
     await database.clearCaptcha(botId, chatId, userId);
     clearTimeout(captchaTimers.get(key));
     captchaTimers.delete(key);
@@ -629,31 +710,40 @@ function createGuardBot(token, { botId, database }) {
     if (!group) return;
     try {
       for (const member of ctx.message.new_chat_members) {
-        if (member.id === bot.botInfo.id || await isRegisteredAdmin(ctx.chat.id, member.id)) continue;
-        const welcome = formatWelcome(group.welcomeText, member, group.title);
-        if (group.captchaEnabled) {
-          const key = `${ctx.chat.id}:${member.id}`;
-          const keyboard = new InlineKeyboard().add(
-            emojiButton("captcha", "Tasdiqlash", `captcha:${ctx.chat.id}:${member.id}`, "success"),
-          );
-          await enforceCaptcha(ctx.chat.id, member.id, group.captchaTimeoutSeconds);
-          const formatted = messageWithEmoji("welcome", `${welcome}\n\nDavom etish uchun captcha tugmasini bosing.`);
-          await bot.api.sendMessage(ctx.chat.id, formatted.text, {
-            reply_markup: keyboard,
-            ...(formatted.entities ? { entities: formatted.entities } : {}),
-          });
-          if (!captchaTimers.has(key)) {
-            throw new Error(`Captcha timer yaratilmadi: ${key}`);
-          }
-        } else {
-          const formatted = messageWithEmoji("welcome", welcome);
-          await bot.api.sendMessage(ctx.chat.id, formatted.text, {
-            ...(formatted.entities ? { entities: formatted.entities } : {}),
-          });
+        // Bitta a'zodagi xato qolganlarini himoyasiz qoldirmasligi kerak.
+        try {
+          await greetMember(member);
+        } catch (error) {
+          console.error(`Guard bot ${botId} yangi a'zo ${member.id} ni qayta ishlay olmadi:`, error.message);
         }
       }
     } finally {
       await deleteServiceMessage(ctx);
+    }
+
+    async function greetMember(member) {
+      if (member.is_bot || member.id === bot.botInfo.id || await isRegisteredAdmin(ctx.chat.id, member.id)) return;
+      const welcome = formatWelcome(group.welcomeText, member, group.title);
+      if (group.captchaEnabled) {
+        const key = `${ctx.chat.id}:${member.id}`;
+        const keyboard = new InlineKeyboard().add(
+          emojiButton("captcha", "Tasdiqlash", `captcha:${ctx.chat.id}:${member.id}`, "success"),
+        );
+        await enforceCaptcha(ctx.chat.id, member.id, group.captchaTimeoutSeconds);
+        const formatted = messageWithEmoji("welcome", `${welcome}\n\nDavom etish uchun captcha tugmasini bosing.`);
+        await bot.api.sendMessage(ctx.chat.id, formatted.text, {
+          reply_markup: keyboard,
+          ...(formatted.entities ? { entities: formatted.entities } : {}),
+        });
+        if (!captchaTimers.has(key)) {
+          throw new Error(`Captcha timer yaratilmadi: ${key}`);
+        }
+      } else {
+        const formatted = messageWithEmoji("welcome", welcome);
+        await bot.api.sendMessage(ctx.chat.id, formatted.text, {
+          ...(formatted.entities ? { entities: formatted.entities } : {}),
+        });
+      }
     }
   });
 
@@ -719,7 +809,7 @@ function createGuardBot(token, { botId, database }) {
     const linkAd = hasLink(ctx.message);
     if (forwardedAd || blockedWord || linkAd) {
       if (await isModerator(ctx.chat.id, ctx.from.id)) return;
-      await ctx.deleteMessage();
+      await deleteServiceMessage(ctx);
       return;
     }
 
@@ -732,17 +822,22 @@ function createGuardBot(token, { botId, database }) {
     floodMessages.set(key, recent);
     if (recent.length < group.floodLimit) return;
 
-    await bot.api.restrictChatMember(
-      ctx.chat.id,
-      ctx.from.id,
-      { can_send_messages: false },
-      {
-        until_date: Math.floor(now / 1000) + group.muteSeconds,
-        use_independent_chat_permissions: true,
-      },
-    );
-    await database.logEvent(botId, ctx.chat.id, ctx.from.id, "mute");
     floodMessages.delete(key);
+    try {
+      await bot.api.restrictChatMember(
+        ctx.chat.id,
+        ctx.from.id,
+        { can_send_messages: false },
+        {
+          until_date: Math.floor(now / 1000) + group.muteSeconds,
+          use_independent_chat_permissions: true,
+        },
+      );
+    } catch (error) {
+      console.error(`Guard bot ${botId} flood uchun mute qila olmadi:`, error.message);
+      return;
+    }
+    await database.logEvent(botId, ctx.chat.id, ctx.from.id, "mute");
     await sendEmoji(ctx, "flood", `${ctx.from.first_name || "Foydalanuvchi"} flood sababli ${group.muteSeconds} soniyaga mute qilindi.`);
   });
 
@@ -910,7 +1005,9 @@ function createGuardBot(token, { botId, database }) {
         scheduleCaptchaExpiry(captcha.chatId, captcha.userId, captcha.expiresAt);
       }
     },
+    pruneCaches,
     cleanup() {
+      clearInterval(pruneTimer);
       for (const timer of captchaTimers.values()) clearTimeout(timer);
       captchaTimers.clear();
       floodMessages.clear();

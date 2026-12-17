@@ -20,6 +20,9 @@ function createPaymentStore() {
   const matches = (record, filter) => Object.entries(filter).every(([key, expected]) => {
     if (key === "$or") return expected.some((condition) => matches(record, condition));
     const actual = getPath(record, key);
+    // MongoDB kabi: null maydon yo'qligiga ham mos keladi, sanalar qiymati bo'yicha.
+    if (expected === null) return actual == null;
+    if (expected instanceof Date) return actual instanceof Date && actual.getTime() === expected.getTime();
     if (expected && typeof expected === "object" && !Array.isArray(expected)) {
       if (Object.prototype.hasOwnProperty.call(expected, "$exists")) {
         return (actual !== undefined) === expected.$exists;
@@ -639,4 +642,28 @@ test("User Bot balance button accepts a top-up amount and creates its payment", 
   } finally {
     await runtime.stop();
   }
+});
+
+test("Premium months keep the end of month instead of overflowing", () => {
+  const { addPremiumMonths } = require("../bots/user-scheduler/tolov-payments");
+  assert.equal(addPremiumMonths(new Date("2027-01-31T10:00:00Z"), 1).toISOString(), "2027-02-28T10:00:00.000Z");
+  assert.equal(addPremiumMonths(new Date("2028-01-31T10:00:00Z"), 1).toISOString(), "2028-02-29T10:00:00.000Z");
+  assert.equal(addPremiumMonths(new Date("2026-11-30T00:00:00Z"), 3).toISOString(), "2027-02-28T00:00:00.000Z");
+  assert.equal(addPremiumMonths(new Date("2026-05-15T00:00:00Z"), 12).toISOString(), "2027-05-15T00:00:00.000Z");
+});
+
+test("consecutive balance purchases stack Premium time", async () => {
+  const store = createPaymentStore();
+  store.records.set("88:77", { botId: 88, userId: 77, balance: 100000, premiumHistory: [] });
+  const now = new Date("2026-11-10T00:00:00.000Z");
+  const first = await purchasePremiumWithBalance({
+    UserSchedulerUsers: store.collection, botId: 88, userId: 77, months: 1, prices: { 1: 50000 }, now,
+  });
+  const second = await purchasePremiumWithBalance({
+    UserSchedulerUsers: store.collection, botId: 88, userId: 77, months: 1, prices: { 1: 50000 }, now,
+  });
+  assert.equal(first.premiumUntil.toISOString(), "2026-12-10T00:00:00.000Z");
+  assert.equal(second.status, "purchased");
+  assert.equal(second.premiumUntil.toISOString(), "2027-01-10T00:00:00.000Z");
+  assert.equal(second.user.balance, 0);
 });

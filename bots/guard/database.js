@@ -241,6 +241,13 @@ class GuardDatabase {
     return this.getWarnCount(botId, chatId, userId);
   }
 
+  resetWarn(botId, chatId, userId) {
+    this.database.prepare(`
+      DELETE FROM guard_warnings WHERE bot_id = ? AND chat_id = ? AND user_id = ?
+    `).run(botId, String(chatId), userId);
+    return 0;
+  }
+
   getWarnCount(botId, chatId, userId) {
     return this.database.prepare(`
       SELECT count FROM guard_warnings
@@ -462,6 +469,15 @@ class SupabaseGuardDatabase {
       p_user_id: userId,
     }));
     return Number(count) || 0;
+  }
+
+  async resetWarn(botId, chatId, userId) {
+    await this._data(this.client.from("guard_warnings")
+      .delete()
+      .eq("bot_id", botId)
+      .eq("chat_id", String(chatId))
+      .eq("user_id", userId));
+    return 0;
   }
 
   async getWarnCount(botId, chatId, userId) {

@@ -10,6 +10,18 @@ const PREMIUM_PLANS = Object.freeze({
   12: Object.freeze({ months: 12, label: "12 oy" }),
 });
 
+// Oy qo'shishda oy oxiri saqlanadi: 31-yanvar + 1 oy = 28/29-fevral
+// (Date.setUTCMonth esa 3-martga "toshib" ketadi).
+function addPremiumMonths(start, months) {
+  const result = new Date(start);
+  const day = result.getUTCDate();
+  result.setUTCDate(1);
+  result.setUTCMonth(result.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
+  result.setUTCDate(Math.min(day, lastDay));
+  return result;
+}
+
 function positiveAmount(value) {
   const amount = typeof value === "number" ? value : Number(String(value || "").replace(/\s/g, ""));
   return Number.isSafeInteger(amount) && amount > 0 ? amount : null;
@@ -278,8 +290,7 @@ function createTolovPaymentService({
           ? new Date(user.premiumUntil)
           : null;
       const start = currentUntil && currentUntil > paidAt ? currentUntil : paidAt;
-      premiumUntil = new Date(start);
-      premiumUntil.setUTCMonth(premiumUntil.getUTCMonth() + plan.months);
+      premiumUntil = addPremiumMonths(start, plan.months);
       update.$set = {
         premium: true,
         premiumUntil,
@@ -607,6 +618,7 @@ function createTolovPaymentService({
 }
 
 module.exports = {
+  addPremiumMonths,
   POLL_INTERVAL_MS,
   PAYMENT_TTL_MS,
   createTolovPaymentService,
