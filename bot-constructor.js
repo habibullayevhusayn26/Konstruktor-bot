@@ -1,6 +1,11 @@
 const { MongoClient } = require("mongodb");
 const { decoratePayload } = require("./bots/premium-emojis");
 
+const CHAT_UPDATE_TYPES = [
+  ["chat_join_request", "chatJoinRequest"],
+  ["my_chat_member", "myChatMember"],
+];
+
 class BotConstructor {
   constructor(token, options = {}) {
     if (!token) {
@@ -464,6 +469,25 @@ class BotConstructor {
       return;
     }
 
+    for (const [type, key] of CHAT_UPDATE_TYPES) {
+      const payload = update[type];
+      if (!payload) continue;
+      const context = {
+        update,
+        [key]: payload,
+        from: payload.from,
+        chat: payload.chat,
+        text: "",
+        api: this.api.bind(this),
+        reply: (text, options = {}) => this.sendMessage(payload.chat.id, text, options),
+      };
+      for (const handler of this.updateHandlers.get(type) || []) {
+        await handler(context);
+        if (context.handled) return;
+      }
+      return;
+    }
+
     const callbackQuery = update.callback_query;
     if (callbackQuery) {
       const message = callbackQuery.message;
@@ -586,12 +610,7 @@ class BotConstructor {
         const updates = await this.api("getUpdates", {
           offset,
           timeout: this.options.pollingTimeout,
-          allowed_updates: [
-            "message",
-            "callback_query",
-            "channel_post",
-            "pre_checkout_query",
-          ],
+          allowed_updates: this.allowedUpdates(),
         });
 
         for (const update of updates) {
@@ -611,6 +630,19 @@ class BotConstructor {
         );
       }
     }
+  }
+
+  allowedUpdates() {
+    const types = [
+      "message",
+      "callback_query",
+      "channel_post",
+      "pre_checkout_query",
+    ];
+    for (const [type] of CHAT_UPDATE_TYPES) {
+      if (this.updateHandlers.get(type)?.length) types.push(type);
+    }
+    return types;
   }
 
   stop() {

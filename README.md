@@ -34,10 +34,12 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
 - Rasm sarlavhasi tahrirlovchi: `images/uzum.png` shabloniga O'tkazildi yozuvi
   ostida beshta alohida yozuv so'raydi — `10 000 quti`, `Katta Mahsulot`,
   `1728`, `1:42` va `50`; tayyor rasmda tahrirlash tugmalari ham mavjud.
-- Game bot — Qahramonlar Jangi 5v5: Telegram Mini App ichida ochiladigan
-  original MOBA o'yini (3 yo'lak, minoralar, minionlar, o'rmon monstrlari,
-  5 qahramon, do'kon, AI bilan 5v5). O'yin `/game/app/<bot-id>` manzilida
-  beriladi, shuning uchun `PUBLIC_API_URL` (yoki Render URL) HTTPS bo'lishi kerak.
+- Zayavka bot: maxfiy va ommaviy kanal/guruhlarga kelgan qo'shilish so'rovlarini
+  avtomatik (darhol yoki kechikish bilan) yoki admin panel orqali qo'lda qabul/rad
+  qiladi. Bir nechta kanal ulash, har biriga alohida rejim, salom xabari,
+  "so'rov bilan" havola yaratish, ommaviy qabul/rad, statistika va qo'shimcha
+  adminlar mavjud. Botni chatga "Foydalanuvchilarni taklif qilish" huquqi bilan
+  admin qiling, so'ng bot ichida /start bosing.
 
 Kanal-footer botni ishga tushirgach `/start` yuboring, tag matnini o'rnating,
 kanal tanlash tugmasini bosing va admin bo'lgan kanalingizni tanlang. Telegram

@@ -1,0 +1,947 @@
+/**
+ * Zayavka bot: kanal va guruhlarga kelgan qo'shilish so'rovlarini (chat join request)
+ * avtomatik yoki admin panel orqali qo'lda qabul qiladi.
+ */
+
+const PAGE_SIZE = 6;
+const DELAYS = [0, 30, 60, 300, 1800, 3600];
+const REQUEST_CHANNEL = 4101;
+const REQUEST_GROUP = 4102;
+const DUE_INTERVAL_MS = 5000;
+const NOTIFY_LIMIT_PER_MINUTE = 20;
+const BULK_LIMIT = 5000;
+const MODES = {
+  auto: "⚡ Avto qabul",
+  manual: "✋ Qo'lda",
+  off: "⛔ O'chiq",
+};
+const MODE_ICONS = { auto: "⚡", manual: "✋", off: "⛔" };
+const DEFAULT_WELCOME =
+  "Assalomu alaykum, {name}! 👋\n«{chat}» ga qo'shilish so'rovingiz qabul qilindi ✅";
+const BUTTONS = {
+  channel: "📢 Kanal tanlash",
+  group: "👥 Guruh tanlash",
+  cancel: "❌ Bekor qilish",
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const esc = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+const fmtDelay = (seconds) =>
+  !seconds
+    ? "darhol"
+    : seconds < 60
+      ? `${seconds} soniya`
+      : seconds < 3600
+        ? `${seconds / 60} daqiqa`
+        : `${seconds / 3600} soat`;
+const chatKind = (chat) =>
+  chat.type === "channel"
+    ? chat.username ? "Ommaviy kanal" : "Maxfiy kanal"
+    : chat.username ? "Ommaviy guruh" : "Maxfiy guruh";
+const fullName = (r) =>
+  [r.firstName ?? r.first_name, r.lastName ?? r.last_name].filter(Boolean).join(" ") || "Foydalanuvchi";
+const userLabel = (r) => {
+  const username = r.username ? ` (@${esc(r.username)})` : "";
+  return `<a href="tg://user?id=${Number(r.userId ?? r.id)}">${esc(fullName(r))}</a>${username}`;
+};
+const ago = (date) => {
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(date).getTime()) / 1000));
+  if (seconds < 60) return "hozirgina";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} daq oldin`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} soat oldin`;
+  return `${Math.floor(seconds / 86400)} kun oldin`;
+};
+const startOfDay = () => {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date;
+};
+const html = (reply_markup) => ({
+  parse_mode: "HTML",
+  link_preview_options: { is_disabled: true },
+  ...(reply_markup ? { reply_markup } : {}),
+});
+
+function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }) {
+  if (!JoinChats || !JoinRequests || !JoinSettings) {
+    throw new Error("Zayavka bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
+  }
+  const ownerId = Number(doc.ownerId);
+  const states = new Map();
+  let dueTimer = null;
+  let dueRunning = false;
+  let adminCache = { at: 0, list: [] };
+  const notifyWindow = { start: 0, count: 0, skipped: 0 };
+
+  /* ---------- Adminlar ---------- */
+  async function getAdmins() {
+    if (Date.now() - adminCache.at < 30_000) return adminCache.list;
+    const settings = await JoinSettings.findOne({ _id: "main" });
+    adminCache = {
+      at: Date.now(),
+      list: Array.isArray(settings?.admins) ? settings.admins.map(Number) : [],
+    };
+    return adminCache.list;
+  }
+  const isAdmin = async (userId) =>
+    Number(userId) === ownerId || (await getAdmins()).includes(Number(userId));
+  async function notifyAdmins(text, reply_markup) {
+    const recipients = [ownerId, ...(await getAdmins())];
+    for (const id of new Set(recipients)) {
+      await bot.sendMessage(id, text, html(reply_markup)).catch((error) => {
+        console.error(`@${doc.username} adminiga xabar yuborilmadi:`, error.message);
+      });
+    }
+  }
+
+  /* ---------- Telegram chaqiruvlari ---------- */
+  async function callApi(method, payload) {
+    try {
+      return await bot.api(method, payload);
+    } catch (error) {
+      const retryAfter = error.parameters?.retry_after;
+      if (!retryAfter) throw error;
+      await sleep((retryAfter + 1) * 1000);
+      return bot.api(method, payload);
+    }
+  }
+  async function safeEdit(ctx, text, reply_markup) {
+    try {
+      await ctx.edit(text, html(reply_markup));
+    } catch (error) {
+      if (/message is not modified/i.test(error.message)) return;
+      await ctx.reply(text, html(reply_markup));
+    }
+  }
+
+  /* ---------- Chatlar ---------- */
+  async function upsertChat(chat) {
+    await JoinChats.updateOne(
+      { _id: chat.id },
+      {
+        $set: {
+          title: chat.title || chat.username || String(chat.id),
+          type: chat.type,
+          username: chat.username || null,
+          active: true,
+        },
+        $setOnInsert: {
+          mode: "manual",
+          delay: 0,
+          notify: true,
+          welcome: null,
+          approved: 0,
+          declined: 0,
+          addedAt: new Date(),
+        },
+      },
+      { upsert: true },
+    );
+    return JoinChats.findOne({ _id: chat.id });
+  }
+
+  async function attachChat(ctx, chatRef) {
+    try {
+      const chat = await bot.api("getChat", { chat_id: chatRef });
+      if (!["channel", "supergroup", "group"].includes(chat.type)) {
+        throw new Error("Faqat kanal yoki guruh ulash mumkin.");
+      }
+      const member = await bot.api("getChatMember", { chat_id: chat.id, user_id: doc._id });
+      if (member.status !== "administrator") {
+        throw new Error(`@${doc.username} bu chatda administrator emas. Avval botni admin qiling.`);
+      }
+      if (!member.can_invite_users) {
+        throw new Error("Botga \"Foydalanuvchilarni taklif qilish\" (Invite users) huquqini bering.");
+      }
+      const user = await bot.api("getChatMember", { chat_id: chat.id, user_id: ctx.from.id });
+      if (!["creator", "administrator"].includes(user.status)) {
+        throw new Error("Siz bu chatning administratori emassiz.");
+      }
+      states.delete(ctx.from.id);
+      await upsertChat(chat);
+      await ctx.reply(`✅ Ulandi: <b>${esc(chat.title || chat.username)}</b>`, html({ remove_keyboard: true }));
+      const panel = await chatPanel(chat.id);
+      await ctx.reply(panel.text, html(panel.markup));
+    } catch (error) {
+      await ctx.reply(
+        `❌ ${esc(error.message)}\n\nQayta tanlang yoki /cancel bosing.`,
+        html(addKeyboard()),
+      );
+    }
+  }
+
+  /* ---------- So'rovlarni qayta ishlash ---------- */
+  async function sendWelcome(request, chat) {
+    if (chat.welcome === false) return;
+    const custom = chat.welcome && chat.welcome.text ? chat.welcome : null;
+    const source = custom ? custom.text : DEFAULT_WELCOME;
+    const hasPlaceholders = /\{(name|chat)\}/.test(source);
+    const text = source
+      .replaceAll("{name}", request.firstName || "do'st")
+      .replaceAll("{chat}", chat.title || "");
+    await bot.sendMessage(request.userChatId || request.userId, text, {
+      ...(custom?.entities?.length && !hasPlaceholders ? { entities: custom.entities } : {}),
+      link_preview_options: { is_disabled: true },
+    }).catch(() => {
+      // Telegram foydalanuvchiga faqat so'rovdan keyingi qisqa vaqt ichida yozishga ruxsat beradi.
+    });
+  }
+
+  async function decide(chatId, userId, approve, by) {
+    const id = `${chatId}:${userId}`;
+    const request = await JoinRequests.findOne({ _id: id });
+    if (!request) return { ok: false, status: "missing" };
+    const claim = await JoinRequests.updateOne(
+      { _id: id, status: "pending" },
+      { $set: { status: "processing" } },
+    );
+    if (!claim.modifiedCount) return { ok: false, status: request.status };
+
+    let status;
+    let lastError = null;
+    try {
+      await callApi(approve ? "approveChatJoinRequest" : "declineChatJoinRequest", {
+        chat_id: chatId,
+        user_id: userId,
+      });
+      status = approve ? "approved" : "declined";
+    } catch (error) {
+      const message = String(error.message || "");
+      if (/USER_ALREADY_PARTICIPANT/i.test(message)) status = "approved";
+      else if (/HIDE_REQUESTER_MISSING|REQUEST_MISSING|not found/i.test(message)) status = "expired";
+      else {
+        lastError = message;
+        status = (request.attempts || 0) + 1 >= 3 ? "failed" : "pending";
+      }
+    }
+    await JoinRequests.updateOne(
+      { _id: id },
+      {
+        $set: {
+          status,
+          processedAt: status === "pending" ? null : new Date(),
+          processedBy: by,
+          lastError,
+          ...(status === "pending" ? { dueAt: new Date(Date.now() + 60_000) } : {}),
+        },
+        ...(lastError ? { $inc: { attempts: 1 } } : {}),
+      },
+    );
+    if (status === "approved" || status === "declined") {
+      await JoinChats.updateOne({ _id: chatId }, { $inc: { [status]: 1 } });
+    }
+    if (status === "approved" && approve) {
+      const chat = await JoinChats.findOne({ _id: chatId });
+      if (chat) await sendWelcome(request, chat);
+    }
+    return { ok: status === "approved" || status === "declined", status, error: lastError };
+  }
+
+  async function processDue() {
+    if (dueRunning) return;
+    dueRunning = true;
+    try {
+      const due = await JoinRequests.find({ status: "pending", dueAt: { $lte: new Date() } })
+        .sort({ dueAt: 1 })
+        .limit(50)
+        .toArray();
+      const modes = new Map();
+      for (const request of due) {
+        if (!modes.has(request.chatId)) {
+          modes.set(request.chatId, (await JoinChats.findOne({ _id: request.chatId }))?.mode);
+        }
+        if (modes.get(request.chatId) !== "auto") {
+          await JoinRequests.updateOne({ _id: request._id }, { $set: { dueAt: null } });
+          continue;
+        }
+        await decide(request.chatId, request.userId, true, "auto");
+        await sleep(40);
+      }
+    } catch (error) {
+      console.error(`@${doc.username} kechiktirilgan zayavkalarni qabul qilib bo'lmadi:`, error.message);
+    } finally {
+      dueRunning = false;
+    }
+  }
+
+  async function bulkDecide(ctx, chatId, approve) {
+    const filter = { status: "pending", ...(chatId === "all" ? {} : { chatId }) };
+    const list = await JoinRequests.find(filter).sort({ createdAt: 1 }).limit(BULK_LIMIT).toArray();
+    if (!list.length) {
+      await safeEdit(ctx, "Kutilayotgan so'rovlar yo'q.", {
+        inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: chatId === "all" ? "jr:home" : `jr:c:${chatId}` }]],
+      });
+      return;
+    }
+    const verb = approve ? "Qabul qilinmoqda" : "Rad etilmoqda";
+    await safeEdit(ctx, `⏳ ${verb}: 0/${list.length}`);
+    let done = 0;
+    let ok = 0;
+    let skipped = 0;
+    for (const request of list) {
+      const result = await decide(request.chatId, request.userId, approve, ctx.from.id);
+      done++;
+      if (result.ok) ok++;
+      else skipped++;
+      if (done % 25 === 0) await safeEdit(ctx, `⏳ ${verb}: ${done}/${list.length}`);
+      await sleep(40);
+    }
+    await safeEdit(
+      ctx,
+      `${approve ? "✅ Qabul qilindi" : "❌ Rad etildi"}: <b>${ok}</b>` +
+        (skipped ? `\n⚠️ O'tkazib yuborildi (eskirgan yoki xato): ${skipped}` : ""),
+      {
+        inline_keyboard: [[{
+          text: "⬅️ Orqaga",
+          callback_data: chatId === "all" ? "jr:home" : `jr:c:${chatId}`,
+        }]],
+      },
+    );
+  }
+
+  /* ---------- Panellar ---------- */
+  function addKeyboard() {
+    const rights = { can_manage_chat: true, can_invite_users: true };
+    return {
+      resize_keyboard: true,
+      one_time_keyboard: true,
+      keyboard: [
+        [
+          {
+            text: BUTTONS.channel,
+            request_chat: {
+              request_id: REQUEST_CHANNEL,
+              chat_is_channel: true,
+              user_administrator_rights: rights,
+              bot_administrator_rights: rights,
+            },
+          },
+          {
+            text: BUTTONS.group,
+            request_chat: {
+              request_id: REQUEST_GROUP,
+              chat_is_channel: false,
+              user_administrator_rights: rights,
+              bot_administrator_rights: rights,
+            },
+          },
+        ],
+        [{ text: BUTTONS.cancel }],
+      ],
+    };
+  }
+
+  async function mainPanel(userId) {
+    const chats = await JoinChats.find({}).toArray();
+    const pending = await JoinRequests.countDocuments({ status: "pending" });
+    const today = await JoinRequests.countDocuments({
+      status: "approved",
+      processedAt: { $gte: startOfDay() },
+    });
+    const approved = chats.reduce((sum, chat) => sum + (chat.approved || 0), 0);
+    const declined = chats.reduce((sum, chat) => sum + (chat.declined || 0), 0);
+    const text =
+      "📥 <b>Zayavka bot — boshqaruv paneli</b>\n\n" +
+      `📢 Ulangan kanal/guruhlar: <b>${chats.length}</b>\n` +
+      `⏳ Kutilayotgan so'rovlar: <b>${pending}</b>\n` +
+      `✅ Bugun qabul qilingan: <b>${today}</b>\n` +
+      `📊 Jami: qabul <b>${approved}</b> · rad <b>${declined}</b>` +
+      (chats.length ? "" : "\n\nBoshlash uchun «➕ Kanal/guruh ulash» tugmasini bosing.");
+    const markup = {
+      inline_keyboard: [
+        [{ text: `📢 Kanal va guruhlar (${chats.length})`, callback_data: "jr:chats" }],
+        [{ text: "➕ Kanal/guruh ulash", callback_data: "jr:add", style: "success" }],
+        [{ text: `⏳ Kutilayotganlar (${pending})`, callback_data: "jr:p:all:0", style: "primary" }],
+        [
+          ...(Number(userId) === ownerId ? [{ text: "👥 Adminlar", callback_data: "jr:adm" }] : []),
+          { text: "❓ Yo'riqnoma", callback_data: "jr:help" },
+        ],
+        [{ text: "🔄 Yangilash", callback_data: "jr:home" }],
+      ],
+    };
+    return { text, markup };
+  }
+
+  async function chatsPanel() {
+    const chats = await JoinChats.find({}).sort({ addedAt: 1 }).toArray();
+    const rows = chats.map((chat) => [{
+      text: `${MODE_ICONS[chat.mode] || "✋"} ${chat.active === false ? "⚠️ " : ""}${chat.title}`.slice(0, 60),
+      callback_data: `jr:c:${chat._id}`,
+    }]);
+    rows.push([{ text: "➕ Ulash", callback_data: "jr:add" }, { text: "⬅️ Orqaga", callback_data: "jr:home" }]);
+    return {
+      text: chats.length
+        ? "📢 <b>Ulangan kanal va guruhlar</b>\n\n⚡ avto · ✋ qo'lda · ⛔ o'chiq · ⚠️ bot admin emas"
+        : "Hali hech qanday kanal yoki guruh ulanmagan.",
+      markup: { inline_keyboard: rows },
+    };
+  }
+
+  async function chatPanel(chatId) {
+    const chat = await JoinChats.findOne({ _id: chatId });
+    if (!chat) {
+      return {
+        text: "Bu chat topilmadi yoki uzilgan.",
+        markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "jr:chats" }]] },
+      };
+    }
+    const pending = await JoinRequests.countDocuments({ chatId, status: "pending" });
+    const welcome = chat.welcome === false ? "o'chirilgan" : chat.welcome?.text ? "maxsus" : "standart";
+    const text =
+      `📢 <b>${esc(chat.title)}</b>\n` +
+      `${chatKind(chat)}${chat.username ? ` · @${esc(chat.username)}` : ""}\n\n` +
+      `⚙️ Rejim: <b>${MODES[chat.mode] || MODES.manual}</b>\n` +
+      `⏱ Avto qabul kechikishi: <b>${fmtDelay(chat.delay)}</b>\n` +
+      `💬 Salom xabari: <b>${welcome}</b>\n` +
+      `🔔 Yangi so'rov haqida xabar: <b>${chat.notify === false ? "o'chiq" : "yoqiq"}</b>\n\n` +
+      `⏳ Kutilmoqda: <b>${pending}</b> · ✅ Qabul: <b>${chat.approved || 0}</b> · ❌ Rad: <b>${chat.declined || 0}</b>` +
+      (chat.active === false
+        ? "\n\n⚠️ Bot bu chatda administrator emas. So'rovlar kelmaydi — botni qayta admin qiling."
+        : "");
+    const mode = (key) => ({
+      text: `${chat.mode === key ? "• " : ""}${MODES[key]}`,
+      callback_data: `jr:m:${chatId}:${key}`,
+    });
+    const markup = {
+      inline_keyboard: [
+        [mode("auto"), mode("manual"), mode("off")],
+        [{ text: `⏱ Kechikish: ${fmtDelay(chat.delay)}`, callback_data: `jr:dl:${chatId}` }],
+        [
+          { text: "💬 Salom xabari", callback_data: `jr:w:${chatId}` },
+          { text: `🔔 Xabarnoma: ${chat.notify === false ? "o'chiq" : "yoqiq"}`, callback_data: `jr:n:${chatId}` },
+        ],
+        [{ text: `⏳ Kutilayotganlar (${pending})`, callback_data: `jr:p:${chatId}:0`, style: "primary" }],
+        [
+          { text: "✅ Hammasini qabul", callback_data: `jr:ba:${chatId}`, style: "success" },
+          { text: "❌ Hammasini rad", callback_data: `jr:bd:${chatId}`, style: "danger" },
+        ],
+        [{ text: "🔗 Zayavka havolasi yaratish", callback_data: `jr:l:${chatId}` }],
+        [
+          { text: "🗑 Uzish", callback_data: `jr:x:${chatId}` },
+          { text: "⬅️ Orqaga", callback_data: "jr:chats" },
+        ],
+      ],
+    };
+    return { text, markup };
+  }
+
+  async function pendingPanel(scope, page) {
+    const filter = { status: "pending", ...(scope === "all" ? {} : { chatId: Number(scope) }) };
+    const total = await JoinRequests.countDocuments(filter);
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    page = Math.min(Math.max(0, page), pages - 1);
+    const list = await JoinRequests.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(page * PAGE_SIZE)
+      .limit(PAGE_SIZE)
+      .toArray();
+    const titles = new Map();
+    for (const request of list) {
+      if (!titles.has(request.chatId)) {
+        titles.set(request.chatId, (await JoinChats.findOne({ _id: request.chatId }))?.title || "?");
+      }
+    }
+    const back = scope === "all" ? "jr:home" : `jr:c:${scope}`;
+    if (!total) {
+      return {
+        text: "✅ Kutilayotgan so'rovlar yo'q.",
+        markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: back }]] },
+      };
+    }
+    const lines = list.map((request, index) =>
+      `${page * PAGE_SIZE + index + 1}. ${userLabel(request)}` +
+      (scope === "all" ? ` → ${esc(titles.get(request.chatId))}` : "") +
+      ` · <i>${ago(request.createdAt)}</i>`,
+    );
+    const rows = list.map((request, index) => {
+      const n = page * PAGE_SIZE + index + 1;
+      const tail = `${request.chatId}:${request.userId}:${scope === "all" ? "a" : "c"}:${page}`;
+      return [
+        { text: `✅ ${n}. ${fullName(request)}`.slice(0, 40), callback_data: `jr:y:${tail}` },
+        { text: "❌", callback_data: `jr:r:${tail}` },
+      ];
+    });
+    const nav = [];
+    if (page > 0) nav.push({ text: "◀️", callback_data: `jr:p:${scope}:${page - 1}` });
+    nav.push({ text: `${page + 1}/${pages}`, callback_data: `jr:p:${scope}:${page}` });
+    if (page < pages - 1) nav.push({ text: "▶️", callback_data: `jr:p:${scope}:${page + 1}` });
+    rows.push(nav);
+    rows.push([
+      { text: "✅ Hammasini qabul", callback_data: `jr:ba:${scope}`, style: "success" },
+      { text: "❌ Hammasini rad", callback_data: `jr:bd:${scope}`, style: "danger" },
+    ]);
+    rows.push([{ text: "⬅️ Orqaga", callback_data: back }]);
+    return {
+      text: `⏳ <b>Kutilayotgan so'rovlar: ${total}</b>\n\n${lines.join("\n")}`,
+      markup: { inline_keyboard: rows },
+    };
+  }
+
+  async function adminsPanel() {
+    const admins = await getAdmins();
+    const rows = admins.map((id) => [{ text: `❌ ${id}`, callback_data: `jr:ar:${id}` }]);
+    rows.push([{ text: "➕ Admin qo'shish", callback_data: "jr:aa" }]);
+    rows.push([{ text: "⬅️ Orqaga", callback_data: "jr:home" }]);
+    return {
+      text:
+        "👥 <b>Adminlar</b>\n\n" +
+        "Adminlar zayavkalarni qabul/rad qila oladi va kanal sozlamalarini o'zgartira oladi.\n\n" +
+        (admins.length ? admins.map((id) => `• <code>${id}</code>`).join("\n") : "Qo'shimcha admin yo'q.") +
+        "\n\nO'chirish uchun ID tugmasini bosing.",
+      markup: { inline_keyboard: rows },
+    };
+  }
+
+  const helpText =
+    "❓ <b>Yo'riqnoma</b>\n\n" +
+    "1) Botni kanal yoki guruhingizga <b>administrator</b> qiling va unga " +
+    "<b>«Foydalanuvchilarni taklif qilish»</b> huquqini bering. Eng osoni — «➕ Kanal/guruh ulash» tugmasi.\n\n" +
+    "2) <b>Maxfiy kanal/guruh:</b> taklif havolasida «So'rov orqali qo'shilish» yoqilgan bo'lishi kerak " +
+    "yoki botdagi «🔗 Zayavka havolasi» tugmasi orqali tayyor havola oling.\n\n" +
+    "3) <b>Ommaviy kanal:</b> zayavka faqat «So'rov orqali» havola bilan keladi — " +
+    "«🔗 Zayavka havolasi» yaratib, shuni tarqating.\n" +
+    "<b>Ommaviy guruh:</b> guruh sozlamalarida «Qo'shilish uchun ariza» ni yoqing.\n\n" +
+    "4) Rejimni tanlang:\n" +
+    "⚡ <b>Avto qabul</b> — so'rovlar darhol yoki belgilangan kechikish bilan qabul qilinadi.\n" +
+    "✋ <b>Qo'lda</b> — har bir so'rov haqida xabar keladi, qabul/rad tugmasi bilan.\n" +
+    "⛔ <b>O'chiq</b> — bot so'rovlarga tegmaydi.\n\n" +
+    "💬 Qabul qilingan foydalanuvchiga salom xabari yuboriladi. Matnda {name} va {chat} ishlatish mumkin.\n\n" +
+    "ℹ️ Telegram bot ishga tushishidan oldin kelgan so'rovlarni ko'rsatmaydi — " +
+    "faqat bot admin bo'lgandan keyingi yangi so'rovlar boshqariladi.";
+
+  /* ---------- Buyruqlar ---------- */
+  bot.command("start", async (ctx) => {
+    if (await isAdmin(ctx.from?.id)) {
+      states.delete(ctx.from.id);
+      const panel = await mainPanel(ctx.from.id);
+      await ctx.reply(panel.text, html(panel.markup));
+      return;
+    }
+    await ctx.reply(
+      bot.config?.welcome ||
+        "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi.",
+    );
+  });
+
+  bot.command("panel", async (ctx) => {
+    if (!(await isAdmin(ctx.from?.id))) return;
+    const panel = await mainPanel(ctx.from.id);
+    await ctx.reply(panel.text, html(panel.markup));
+  });
+
+  /* ---------- Xabarlar (kiritish holatlari) ---------- */
+  bot.onUpdate("message", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    if (!(await isAdmin(ctx.from.id))) return;
+    const message = ctx.message;
+    const state = states.get(ctx.from.id);
+
+    if ([REQUEST_CHANNEL, REQUEST_GROUP].includes(message.chat_shared?.request_id)) {
+      ctx.handled = true;
+      await attachChat(ctx, message.chat_shared.chat_id);
+      return;
+    }
+    if (message.text === BUTTONS.cancel) {
+      ctx.handled = true;
+      states.delete(ctx.from.id);
+      await ctx.reply("Bekor qilindi.", { reply_markup: { remove_keyboard: true } });
+      return;
+    }
+    if (!state) return;
+    ctx.handled = true;
+
+    if (state.type === "add") {
+      const forwarded = message.forward_origin?.type === "channel" ? message.forward_origin.chat.id : null;
+      const text = (message.text || "").trim();
+      const ref = forwarded || (/^@\w{4,}$/.test(text) || /^-\d+$/.test(text) ? text : null);
+      if (!ref) {
+        await ctx.reply("Tugma orqali chat tanlang, kanal postini forward qiling yoki @username / ID yuboring.");
+        return;
+      }
+      await attachChat(ctx, ref);
+      return;
+    }
+
+    if (state.type === "welcome") {
+      const text = message.text;
+      if (!text) {
+        await ctx.reply("Matnli xabar yuboring yoki /cancel bosing.");
+        return;
+      }
+      if (text.length > 1000) {
+        await ctx.reply("Matn 1000 belgidan oshmasin.");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await JoinChats.updateOne(
+        { _id: state.chatId },
+        { $set: { welcome: { text, entities: message.entities || [] } } },
+      );
+      await ctx.reply("✅ Salom xabari saqlandi.");
+      const panel = await chatPanel(state.chatId);
+      await ctx.reply(panel.text, html(panel.markup));
+      return;
+    }
+
+    if (state.type === "admin") {
+      if (Number(ctx.from.id) !== ownerId) return;
+      const forwardedUser = message.forward_origin?.type === "user" ? message.forward_origin.sender_user?.id : null;
+      const id = forwardedUser || (/^\d{5,15}$/.test((message.text || "").trim()) ? Number(message.text.trim()) : null);
+      if (!id) {
+        await ctx.reply("Foydalanuvchi Telegram ID raqamini yuboring yoki uning xabarini forward qiling.");
+        return;
+      }
+      if (id === ownerId) {
+        await ctx.reply("Siz bot egasisiz — allaqachon to'liq huquqqa egasiz.");
+        return;
+      }
+      states.delete(ctx.from.id);
+      const admins = await getAdmins();
+      if (!admins.includes(id)) {
+        await JoinSettings.updateOne(
+          { _id: "main" },
+          { $set: { admins: [...admins, id].slice(0, 20) } },
+          { upsert: true },
+        );
+        adminCache.at = 0;
+      }
+      await ctx.reply(`✅ Admin qo'shildi: <code>${id}</code>\nU botga /start yuborib panelni ochishi mumkin.`, html());
+      const panel = await adminsPanel();
+      await ctx.reply(panel.text, html(panel.markup));
+    }
+  });
+
+  /* ---------- Tugmalar ---------- */
+  bot.onCallbackData(/^jr:/, async (ctx) => {
+    if (!(await isAdmin(ctx.from?.id))) {
+      await ctx.answer({ text: "Bu panel faqat adminlar uchun.", show_alert: true });
+      return;
+    }
+    const parts = ctx.text.split(":");
+    const action = parts[1];
+    const chatId = Number(parts[2]);
+    const show = async (panel) => safeEdit(ctx, panel.text, panel.markup);
+
+    switch (action) {
+      case "home":
+        await ctx.answer();
+        await show(await mainPanel(ctx.from.id));
+        return;
+      case "chats":
+        await ctx.answer();
+        await show(await chatsPanel());
+        return;
+      case "help":
+        await ctx.answer();
+        await safeEdit(ctx, helpText, { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "jr:home" }]] });
+        return;
+      case "add":
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "add" });
+        await ctx.reply(
+          "Pastdagi tugma orqali kanal yoki guruhni tanlang. Telegram botni kerakli huquq bilan admin qilishni so'raydi.\n\n" +
+            "Yoki kanal postini forward qiling / @username yoki ID yuboring.",
+          { reply_markup: addKeyboard() },
+        );
+        return;
+      case "c":
+        await ctx.answer();
+        await show(await chatPanel(chatId));
+        return;
+      case "m": {
+        const mode = parts[3];
+        if (!MODES[mode]) return ctx.answer();
+        await JoinChats.updateOne({ _id: chatId }, { $set: { mode } });
+        await ctx.answer({ text: MODES[mode] });
+        await show(await chatPanel(chatId));
+        return;
+      }
+      case "dl": {
+        const chat = await JoinChats.findOne({ _id: chatId });
+        const next = DELAYS[(DELAYS.indexOf(chat?.delay || 0) + 1) % DELAYS.length];
+        await JoinChats.updateOne({ _id: chatId }, { $set: { delay: next } });
+        await ctx.answer({ text: `Kechikish: ${fmtDelay(next)}` });
+        await show(await chatPanel(chatId));
+        return;
+      }
+      case "n": {
+        const chat = await JoinChats.findOne({ _id: chatId });
+        await JoinChats.updateOne({ _id: chatId }, { $set: { notify: chat?.notify === false } });
+        await ctx.answer();
+        await show(await chatPanel(chatId));
+        return;
+      }
+      case "w": {
+        await ctx.answer();
+        const chat = await JoinChats.findOne({ _id: chatId });
+        states.set(ctx.from.id, { type: "welcome", chatId });
+        const current = chat?.welcome === false
+          ? "o'chirilgan"
+          : `\n<blockquote>${esc(chat?.welcome?.text || DEFAULT_WELCOME)}</blockquote>`;
+        await ctx.reply(
+          `💬 <b>Salom xabari</b> — qabul qilingan foydalanuvchiga yuboriladi.\n\nHozirgi: ${current}\n\n` +
+            "Yangi matnni yuboring. <code>{name}</code> — ism, <code>{chat}</code> — kanal nomi.\nBekor qilish: /cancel",
+          html({
+            inline_keyboard: [
+              [
+                { text: "♻️ Standart matn", callback_data: `jr:wd:${chatId}` },
+                { text: "🔕 Yubormaslik", callback_data: `jr:wo:${chatId}` },
+              ],
+              [{ text: "⬅️ Orqaga", callback_data: `jr:c:${chatId}` }],
+            ],
+          }),
+        );
+        return;
+      }
+      case "wd":
+      case "wo":
+        states.delete(ctx.from.id);
+        await JoinChats.updateOne({ _id: chatId }, { $set: { welcome: action === "wd" ? null : false } });
+        await ctx.answer({ text: action === "wd" ? "Standart matn o'rnatildi" : "Salom xabari o'chirildi" });
+        await show(await chatPanel(chatId));
+        return;
+      case "p":
+        await ctx.answer();
+        await show(await pendingPanel(parts[2], Number(parts[3]) || 0));
+        return;
+      case "y":
+      case "r": {
+        const userId = Number(parts[3]);
+        const result = await decide(chatId, userId, action === "y", ctx.from.id);
+        await ctx.answer({
+          text: result.ok
+            ? action === "y" ? "✅ Qabul qilindi" : "❌ Rad etildi"
+            : result.error ? `Xato: ${result.error}`.slice(0, 190) : "So'rov allaqachon ko'rib chiqilgan yoki eskirgan.",
+          show_alert: Boolean(result.error),
+        });
+        const scope = parts[4] === "a" ? "all" : String(chatId);
+        await show(await pendingPanel(scope, Number(parts[5]) || 0));
+        return;
+      }
+      case "ny":
+      case "nr": {
+        const userId = Number(parts[3]);
+        const result = await decide(chatId, userId, action === "ny", ctx.from.id);
+        const request = await JoinRequests.findOne({ _id: `${chatId}:${userId}` });
+        const chat = await JoinChats.findOne({ _id: chatId });
+        const statusText = {
+          approved: "✅ Qabul qilindi",
+          declined: "❌ Rad etildi",
+          expired: "⌛ So'rov eskirgan yoki bekor qilingan",
+          failed: "⚠️ Xatolik",
+          pending: "⚠️ Bajarilmadi, keyinroq qayta urinib ko'ring",
+        }[request?.status] || "ℹ️ Allaqachon ko'rib chiqilgan";
+        await ctx.answer({ text: result.ok ? statusText : statusText.slice(0, 190) });
+        await safeEdit(
+          ctx,
+          `📥 ${request ? userLabel(request) : "Foydalanuvchi"} → <b>${esc(chat?.title || "")}</b>\n\n${statusText}`,
+          { inline_keyboard: [[{ text: "📋 Panel", callback_data: `jr:c:${chatId}` }]] },
+        );
+        return;
+      }
+      case "ba":
+        await ctx.answer();
+        await bulkDecide(ctx, parts[2] === "all" ? "all" : chatId, true);
+        return;
+      case "bd":
+        await ctx.answer();
+        await safeEdit(ctx, "❗ Barcha kutilayotgan so'rovlar rad etilsinmi?", {
+          inline_keyboard: [[
+            { text: "❌ Ha, rad etish", callback_data: `jr:bdo:${parts[2]}`, style: "danger" },
+            { text: "⬅️ Yo'q", callback_data: parts[2] === "all" ? "jr:home" : `jr:c:${chatId}` },
+          ]],
+        });
+        return;
+      case "bdo":
+        await ctx.answer();
+        await bulkDecide(ctx, parts[2] === "all" ? "all" : chatId, false);
+        return;
+      case "l": {
+        try {
+          const link = await bot.api("createChatInviteLink", {
+            chat_id: chatId,
+            name: "Zayavka bot",
+            creates_join_request: true,
+          });
+          await ctx.answer();
+          await ctx.reply(
+            `🔗 <b>Zayavka havolasi</b>\n\n${esc(link.invite_link)}\n\n` +
+              "Shu havola orqali kirgan har bir foydalanuvchi so'rov yuboradi va bot uni tanlangan rejim bo'yicha qabul qiladi.",
+            html(),
+          );
+        } catch (error) {
+          await ctx.answer({
+            text: `Havola yaratilmadi: ${error.message}`.slice(0, 190),
+            show_alert: true,
+          });
+        }
+        return;
+      }
+      case "x":
+        await ctx.answer();
+        await safeEdit(ctx, "❗ Bu chat botdan uzilsinmi? Kutilayotgan so'rovlar ro'yxati ham o'chiriladi.", {
+          inline_keyboard: [[
+            { text: "🗑 Ha, uzish", callback_data: `jr:xo:${chatId}`, style: "danger" },
+            { text: "⬅️ Yo'q", callback_data: `jr:c:${chatId}` },
+          ]],
+        });
+        return;
+      case "xo":
+        await JoinChats.deleteOne({ _id: chatId });
+        await JoinRequests.deleteMany({ chatId });
+        await ctx.answer({ text: "Chat uzildi" });
+        await show(await chatsPanel());
+        return;
+      case "adm":
+      case "aa":
+      case "ar": {
+        if (Number(ctx.from.id) !== ownerId) {
+          await ctx.answer({ text: "Adminlarni faqat bot egasi boshqaradi.", show_alert: true });
+          return;
+        }
+        await ctx.answer();
+        if (action === "aa") {
+          states.set(ctx.from.id, { type: "admin" });
+          await ctx.reply("Yangi adminning Telegram ID raqamini yuboring yoki uning xabarini forward qiling.\nBekor qilish: /cancel");
+          return;
+        }
+        if (action === "ar") {
+          const admins = (await getAdmins()).filter((id) => id !== Number(parts[2]));
+          await JoinSettings.updateOne({ _id: "main" }, { $set: { admins } }, { upsert: true });
+          adminCache.at = 0;
+        }
+        await show(await adminsPanel());
+        return;
+      }
+      default:
+        await ctx.answer();
+    }
+  });
+
+  /* ---------- Telegram hodisalari ---------- */
+  bot.onUpdate("chat_join_request", async (ctx) => {
+    const request = ctx.chatJoinRequest;
+    const chat = request.chat;
+    const user = request.from;
+    let config = await JoinChats.findOne({ _id: chat.id });
+    if (!config || config.active === false) config = await upsertChat(chat);
+    if (config.mode === "off") return;
+
+    const auto = config.mode === "auto";
+    await JoinRequests.updateOne(
+      { _id: `${chat.id}:${user.id}` },
+      {
+        $set: {
+          chatId: chat.id,
+          userId: user.id,
+          userChatId: request.user_chat_id || user.id,
+          firstName: user.first_name || "",
+          lastName: user.last_name || "",
+          username: user.username || null,
+          bio: request.bio || null,
+          inviteLink: request.invite_link?.name || null,
+          status: "pending",
+          attempts: 0,
+          lastError: null,
+          createdAt: new Date((request.date || Date.now() / 1000) * 1000),
+          dueAt: auto ? new Date(Date.now() + (config.delay || 0) * 1000) : null,
+          processedAt: null,
+        },
+      },
+      { upsert: true },
+    );
+
+    if (auto) {
+      if (!config.delay) await decide(chat.id, user.id, true, "auto");
+      return;
+    }
+    if (config.notify === false) return;
+
+    const now = Date.now();
+    if (now - notifyWindow.start > 60_000) {
+      notifyWindow.start = now;
+      notifyWindow.count = 0;
+    }
+    if (notifyWindow.count >= NOTIFY_LIMIT_PER_MINUTE) {
+      notifyWindow.skipped++;
+      return;
+    }
+    notifyWindow.count++;
+    const skipped = notifyWindow.skipped;
+    notifyWindow.skipped = 0;
+    const tail = `${chat.id}:${user.id}`;
+    await notifyAdmins(
+      `📥 <b>Yangi zayavka</b>\n\n👤 ${userLabel({ ...user, userId: user.id })}\n🆔 <code>${user.id}</code>\n` +
+        `📢 ${esc(config.title)}` +
+        (request.bio ? `\n📝 ${esc(request.bio).slice(0, 200)}` : "") +
+        (skipped ? `\n\n➕ Yana ${skipped} ta so'rov keldi — «Kutilayotganlar» bo'limida.` : ""),
+      {
+        inline_keyboard: [
+          [
+            { text: "✅ Qabul qilish", callback_data: `jr:ny:${tail}`, style: "success" },
+            { text: "❌ Rad etish", callback_data: `jr:nr:${tail}`, style: "danger" },
+          ],
+          [{ text: "⏳ Barcha kutilayotganlar", callback_data: `jr:p:${chat.id}:0` }],
+        ],
+      },
+    );
+  });
+
+  bot.onUpdate("my_chat_member", async (ctx) => {
+    const update = ctx.myChatMember;
+    const chat = update.chat;
+    if (chat.type === "private") return;
+    const status = update.new_chat_member?.status;
+    const known = await JoinChats.findOne({ _id: chat.id });
+
+    if (status === "administrator") {
+      if (!known && !(await isAdmin(update.from?.id))) return;
+      await upsertChat(chat);
+      const canInvite = Boolean(update.new_chat_member.can_invite_users);
+      await notifyAdmins(
+        `✅ Bot <b>${esc(chat.title || chat.username)}</b> ga administrator qilindi.` +
+          (canInvite
+            ? "\nEndi qo'shilish so'rovlarini boshqarish mumkin."
+            : "\n⚠️ Botga «Foydalanuvchilarni taklif qilish» huquqini bering, aks holda so'rovlarni qabul qila olmaydi."),
+        { inline_keyboard: [[{ text: "⚙️ Sozlash", callback_data: `jr:c:${chat.id}` }]] },
+      );
+      return;
+    }
+    if (known && known.active !== false) {
+      await JoinChats.updateOne({ _id: chat.id }, { $set: { active: false } });
+      await notifyAdmins(
+        `⚠️ Bot <b>${esc(known.title)}</b> da administratorlikdan olindi yoki chiqarildi. ` +
+          "Yangi so'rovlar endi qabul qilinmaydi.",
+      );
+    }
+  });
+
+  return {
+    async start() {
+      if (dueTimer) return;
+      dueTimer = setInterval(() => {
+        processDue();
+      }, DUE_INTERVAL_MS);
+      dueTimer.unref?.();
+      processDue();
+    },
+    async stop() {
+      if (dueTimer) clearInterval(dueTimer);
+      dueTimer = null;
+    },
+    async cancelPending(ctx) {
+      const id = ctx?.from?.id;
+      if (!states.has(id)) return false;
+      states.delete(id);
+      return true;
+    },
+    processDue,
+    decide,
+  };
+}
+
+module.exports = registerJoinRequest;
