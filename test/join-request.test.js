@@ -10,11 +10,14 @@ function matches(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => {
     const value = doc[key];
     if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+      if ("$exists" in cond && (value !== undefined) !== cond.$exists) return false;
+      if ("$in" in cond && !cond.$in.includes(value)) return false;
       if ("$lte" in cond && !(value != null && value <= cond.$lte)) return false;
       if ("$gte" in cond && !(value != null && value >= cond.$gte)) return false;
       if ("$ne" in cond && value === cond.$ne) return false;
       return true;
     }
+    if (Array.isArray(value)) return value.includes(cond);
     return value === cond;
   });
 }
@@ -56,7 +59,19 @@ function fakeCollection() {
       }
       Object.assign(doc, update.$set || {});
       for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
+      for (const [key, v] of Object.entries(update.$addToSet || {})) {
+        doc[key] = Array.isArray(doc[key]) ? doc[key] : [];
+        if (!doc[key].includes(v)) doc[key].push(v);
+      }
+      for (const [key, v] of Object.entries(update.$pull || {})) {
+        if (Array.isArray(doc[key])) doc[key] = doc[key].filter((item) => item !== v);
+      }
       return { matchedCount: 1, modifiedCount: 1, upsertedCount: upserted ? 1 : 0 };
+    },
+    async updateMany(filter, update) {
+      const found = list(filter);
+      for (const doc of found) Object.assign(doc, update.$set || {});
+      return { matchedCount: found.length, modifiedCount: found.length };
     },
     async deleteOne(filter) {
       const doc = list(filter)[0];
@@ -71,7 +86,7 @@ function fakeCollection() {
 const OWNER = 500;
 const CHANNEL = { id: -100777, type: "channel", title: "Maxfiy kanal" };
 
-function setup() {
+function setup({ legacy = false, connect = true } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -84,6 +99,13 @@ function setup() {
     JoinRequests: fakeCollection(),
     JoinSettings: fakeCollection(),
   };
+  if (!legacy) db.JoinSettings.docs.set("main", { _id: "main", multiUser: true });
+  if (connect) {
+    db.JoinChats.docs.set(CHANNEL.id, {
+      _id: CHANNEL.id, title: CHANNEL.title, type: "channel", mode: "manual", delay: 0,
+      notify: true, welcome: null, approved: 0, declined: 0, addedAt: new Date(), managers: [OWNER],
+    });
+  }
   const controls = registerJoinRequest(bot, {
     doc: { _id: 1, ownerId: OWNER, username: "zayavka_bot" },
     ...db,
@@ -247,4 +269,79 @@ test("export button sends two CSV documents to the admin", async () => {
   assert.match(docs[0].text, /User90/);
   assert.match(docs[0].options.caption, /Jami so'rovlar: <b>1<\/b>/);
   assert.match(docs[1].filename, /^kunlik_statistika_/);
+});
+
+test("every user manages only their own chats", async () => {
+  const { bot, calls, db } = setup();
+  const OTHER = 600;
+  const OTHER_GROUP = { id: -100888, type: "supergroup", title: "Boshqa guruh" };
+  bot.api = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method === "getChat") return OTHER_GROUP;
+    if (method === "getChatMember") {
+      return payload.user_id === 1
+        ? { status: "administrator", can_invite_users: true }
+        : { status: "creator" };
+    }
+    return { message_id: calls.length };
+  };
+
+  // Boshqa foydalanuvchi o'z guruhini ulaydi.
+  await bot.processUpdate({
+    message: { message_id: 1, chat: { id: OTHER, type: "private" }, from: { id: OTHER }, chat_shared: { request_id: 4102, chat_id: OTHER_GROUP.id } },
+  });
+  assert.deepEqual((await db.JoinChats.findOne({ _id: OTHER_GROUP.id })).managers, [OTHER]);
+
+  // Uning paneli faqat o'z guruhini ko'rsatadi.
+  await bot.processUpdate(callback("jr:chats", OTHER));
+  const list = calls.filter((c) => c.method === "editMessageText").pop();
+  const titles = list.payload.reply_markup.inline_keyboard.flat().map((b) => b.text).join("|");
+  assert.match(titles, /Boshqa guruh/);
+  assert.doesNotMatch(titles, /Maxfiy kanal/);
+
+  // Begona chatni boshqara olmaydi.
+  await bot.processUpdate(joinRequest(91));
+  await bot.processUpdate(callback(`jr:ny:${CHANNEL.id}:91`, OTHER));
+  await bot.processUpdate(callback(`jr:m:${CHANNEL.id}:auto`, OTHER));
+  assert.ok(!calls.some((c) => c.method === "approveChatJoinRequest"));
+  assert.equal((await db.JoinChats.findOne({ _id: CHANNEL.id })).mode, "manual");
+
+  // Zayavka xabari faqat o'sha chat boshqaruvchilariga boradi.
+  await bot.processUpdate(joinRequest(92, OTHER_GROUP));
+  const notices = calls.filter((c) => c.method === "sendMessage" && /Yangi zayavka/.test(c.payload.text));
+  assert.deepEqual(notices.map((c) => c.payload.chat_id), [OWNER, OTHER]);
+});
+
+test("a regular user's /start opens their own empty panel", async () => {
+  const { bot, calls } = setup();
+  await bot.processUpdate({
+    message: { message_id: 1, chat: { id: 700, type: "private" }, from: { id: 700 }, text: "/start" },
+  });
+  const panel = calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === 700).pop();
+  assert.match(panel.payload.text, /Sizning kanal\/guruhlaringiz: <b>0<\/b>/);
+});
+
+test("disconnecting keeps the chat for its other managers", async () => {
+  const { bot, db } = setup();
+  await db.JoinChats.updateOne({ _id: CHANNEL.id }, { $addToSet: { managers: 600 } });
+  await bot.processUpdate(joinRequest(93));
+  await bot.processUpdate(callback(`jr:xo:${CHANNEL.id}`, 600));
+  assert.deepEqual((await db.JoinChats.findOne({ _id: CHANNEL.id })).managers, [OWNER]);
+  assert.ok(await db.JoinRequests.findOne({ _id: `${CHANNEL.id}:93` }));
+  await bot.processUpdate(callback(`jr:xo:${CHANNEL.id}`, OWNER));
+  assert.equal(await db.JoinChats.findOne({ _id: CHANNEL.id }), null);
+  assert.equal(await db.JoinRequests.findOne({ _id: `${CHANNEL.id}:93` }), null);
+});
+
+test("legacy shared chats are migrated to the bot owner and old admins", async () => {
+  const { bot, db, controls } = setup({ legacy: true, connect: false });
+  db.JoinSettings.docs.set("main", { _id: "main", admins: [321] });
+  db.JoinChats.docs.set(CHANNEL.id, { _id: CHANNEL.id, title: "Eski", mode: "manual", addedAt: new Date() });
+  await controls.start();
+  await controls.stop();
+  assert.deepEqual((await db.JoinChats.findOne({ _id: CHANNEL.id })).managers, [OWNER, 321]);
+  assert.equal((await db.JoinSettings.findOne({ _id: "main" })).multiUser, true);
+  // Ko'chirishdan keyin paydo bo'lgan egasiz chat hech kimga biriktirilmaydi.
+  await bot.processUpdate(joinRequest(94, { id: -100999, type: "channel", title: "Yangi" }));
+  assert.equal((await db.JoinChats.findOne({ _id: -100999 })).managers, undefined);
 });

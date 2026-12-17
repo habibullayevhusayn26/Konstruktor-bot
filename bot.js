@@ -787,7 +787,7 @@ const botPanel = (b) => [
           : b.type === "image-text"
             ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
           : b.type === "join-request"
-            ? "Bot ichida /start bosib kanal/guruh ulang va zayavkalarni avto yoki qo'lda qabul qiling.\nAdmin panel: /admin."
+            ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
   kb([
     ...(b.pricing && !b.banned
@@ -2620,7 +2620,7 @@ async function main() {
                         : doc.type === "user-scheduler"
                           ? "✅ User Bot yaratildi. 3 kunlik bepul sinov boshlandi. Har bir foydalanuvchi /start yuborib, Mini App orqali o'z Telegram akkauntini ulashi mumkin."
                         : doc.type === "join-request"
-                          ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start bosing, kanal yoki guruhingizni ulang va qabul rejimini tanlang."
+                          ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",
             );
             await ctx.reply(

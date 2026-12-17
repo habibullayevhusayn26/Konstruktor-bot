@@ -1,6 +1,11 @@
 /**
  * Zayavka bot: kanal va guruhlarga kelgan qo'shilish so'rovlarini (chat join request)
- * avtomatik yoki admin panel orqali qo'lda qabul qiladi.
+ * avtomatik yoki qo'lda qabul qiladi.
+ *
+ * Botdan hamma birdek foydalanadi: har bir foydalanuvchi o'zi admin bo'lgan
+ * kanal/guruhlarni ulaydi va faqat ularni boshqaradi. Chatni boshqaruvchilar
+ * ro'yxati JoinChats.managers da saqlanadi (bir chatni bir nechta admin
+ * boshqarishi mumkin).
  */
 
 const PAGE_SIZE = 6;
@@ -10,6 +15,11 @@ const REQUEST_GROUP = 4102;
 const DUE_INTERVAL_MS = 5000;
 const NOTIFY_LIMIT_PER_MINUTE = 20;
 const BULK_LIMIT = 5000;
+const MAX_CHATS_PER_USER = 50;
+const CHAT_ACTIONS = new Set([
+  "c", "m", "dl", "n", "w", "wd", "wo", "p", "y", "r", "ny", "nr",
+  "e", "ex", "ba", "bd", "bdo", "l", "x", "xo",
+]);
 const MODES = {
   auto: "⚡ Avto qabul",
   manual: "✋ Qo'lda",
@@ -190,26 +200,39 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   const states = new Map();
   let dueTimer = null;
   let dueRunning = false;
-  let adminCache = { at: 0, list: [] };
-  const notifyWindow = { start: 0, count: 0, skipped: 0 };
+  let migrated = false;
+  const notifyWindows = new Map();
 
-  /* ---------- Adminlar ---------- */
-  async function getAdmins() {
-    if (Date.now() - adminCache.at < 30_000) return adminCache.list;
+  /* ---------- Boshqaruvchilar ---------- */
+  // Eski versiyada chatlar umumiy edi (bot egasi + adminlar). Bir martalik
+  // ko'chirish: boshqaruvchisi yo'q chatlar shu odamlarga biriktiriladi.
+  async function migrateLegacyChats() {
+    if (migrated) return;
     const settings = await JoinSettings.findOne({ _id: "main" });
-    adminCache = {
-      at: Date.now(),
-      list: Array.isArray(settings?.admins) ? settings.admins.map(Number) : [],
-    };
-    return adminCache.list;
+    if (!settings?.multiUser) {
+      const legacy = [ownerId, ...(Array.isArray(settings?.admins) ? settings.admins.map(Number) : [])]
+        .filter((id) => Number.isSafeInteger(id) && id > 0);
+      await JoinChats.updateMany(
+        { managers: { $exists: false } },
+        { $set: { managers: [...new Set(legacy)] } },
+      );
+      await JoinSettings.updateOne({ _id: "main" }, { $set: { multiUser: true } }, { upsert: true });
+    }
+    migrated = true;
   }
-  const isAdmin = async (userId) =>
-    Number(userId) === ownerId || (await getAdmins()).includes(Number(userId));
-  async function notifyAdmins(text, reply_markup) {
-    const recipients = [ownerId, ...(await getAdmins())];
-    for (const id of new Set(recipients)) {
+  const userChats = async (userId) => {
+    await migrateLegacyChats();
+    return JoinChats.find({ managers: Number(userId) }).sort({ addedAt: 1 }).toArray();
+  };
+  const userChatIds = async (userId) => (await userChats(userId)).map((chat) => chat._id);
+  const canManage = async (userId, chatId) => {
+    await migrateLegacyChats();
+    return Boolean(await JoinChats.findOne({ _id: chatId, managers: Number(userId) }));
+  };
+  async function notifyManagers(chat, text, reply_markup) {
+    for (const id of new Set((chat?.managers || []).map(Number))) {
       await bot.sendMessage(id, text, html(reply_markup)).catch((error) => {
-        console.error(`@${doc.username} adminiga xabar yuborilmadi:`, error.message);
+        console.error(`@${doc.username} foydalanuvchisiga xabar yuborilmadi:`, error.message);
       });
     }
   }
@@ -235,7 +258,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   }
 
   /* ---------- Chatlar ---------- */
-  async function upsertChat(chat) {
+  async function upsertChat(chat, managerId = null) {
     await JoinChats.updateOne(
       { _id: chat.id },
       {
@@ -257,6 +280,9 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       },
       { upsert: true },
     );
+    if (Number.isSafeInteger(Number(managerId)) && Number(managerId) > 0) {
+      await JoinChats.updateOne({ _id: chat.id }, { $addToSet: { managers: Number(managerId) } });
+    }
     return JoinChats.findOne({ _id: chat.id });
   }
 
@@ -277,8 +303,12 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       if (!["creator", "administrator"].includes(user.status)) {
         throw new Error("Siz bu chatning administratori emassiz.");
       }
+      if (!(await canManage(ctx.from.id, chat.id)) &&
+        (await userChats(ctx.from.id)).length >= MAX_CHATS_PER_USER) {
+        throw new Error(`Ko'pi bilan ${MAX_CHATS_PER_USER} ta kanal/guruh ulash mumkin.`);
+      }
       states.delete(ctx.from.id);
-      await upsertChat(chat);
+      await upsertChat(chat, ctx.from.id);
       await ctx.reply(`✅ Ulandi: <b>${esc(chat.title || chat.username)}</b>`, html({ remove_keyboard: true }));
       const panel = await chatPanel(chat.id);
       await ctx.reply(panel.text, html(panel.markup));
@@ -385,7 +415,10 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   }
 
   async function bulkDecide(ctx, chatId, approve) {
-    const filter = { status: "pending", ...(chatId === "all" ? {} : { chatId }) };
+    const filter = {
+      status: "pending",
+      chatId: chatId === "all" ? { $in: await userChatIds(ctx.from.id) } : chatId,
+    };
     const list = await JoinRequests.find(filter).sort({ createdAt: 1 }).limit(BULK_LIMIT).toArray();
     if (!list.length) {
       await safeEdit(ctx, "Kutilayotgan so'rovlar yo'q.", {
@@ -445,7 +478,9 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   }
 
   async function sendExport(ctx, scope, days) {
-    const chats = await JoinChats.find(scope === "all" ? {} : { _id: Number(scope) }).toArray();
+    const chats = scope === "all"
+      ? await userChats(ctx.from.id)
+      : await JoinChats.find({ _id: Number(scope) }).toArray();
     const chatTitles = new Map(chats.map((chat) => [chat._id, chat.title]));
     let since = null;
     if (days === 1) {
@@ -454,7 +489,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       since = new Date(Date.now() - days * 86_400_000);
     }
     const filter = {
-      ...(scope === "all" ? {} : { chatId: Number(scope) }),
+      chatId: scope === "all" ? { $in: chats.map((chat) => chat._id) } : Number(scope),
       ...(since ? { createdAt: { $gte: since } } : {}),
     };
     const requests = await JoinRequests.find(filter).sort({ createdAt: -1 }).limit(EXPORT_LIMIT).toArray();
@@ -517,9 +552,11 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   }
 
   async function mainPanel(userId) {
-    const chats = await JoinChats.find({}).toArray();
-    const pending = await JoinRequests.countDocuments({ status: "pending" });
+    const chats = await userChats(userId);
+    const ids = { $in: chats.map((chat) => chat._id) };
+    const pending = await JoinRequests.countDocuments({ status: "pending", chatId: ids });
     const today = await JoinRequests.countDocuments({
+      chatId: ids,
       status: "approved",
       processedAt: { $gte: startOfDay() },
     });
@@ -527,7 +564,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     const declined = chats.reduce((sum, chat) => sum + (chat.declined || 0), 0);
     const text =
       "📥 <b>Zayavka bot — boshqaruv paneli</b>\n\n" +
-      `📢 Ulangan kanal/guruhlar: <b>${chats.length}</b>\n` +
+      `📢 Sizning kanal/guruhlaringiz: <b>${chats.length}</b>\n` +
       `⏳ Kutilayotgan so'rovlar: <b>${pending}</b>\n` +
       `✅ Bugun qabul qilingan: <b>${today}</b>\n` +
       `📊 Jami: qabul <b>${approved}</b> · rad <b>${declined}</b>` +
@@ -539,17 +576,16 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         [{ text: `⏳ Kutilayotganlar (${pending})`, callback_data: "jr:p:all:0", style: "primary" }],
         [{ text: "📤 Statistika eksporti", callback_data: "jr:e:all" }],
         [
-          ...(Number(userId) === ownerId ? [{ text: "👥 Adminlar", callback_data: "jr:adm" }] : []),
           { text: "❓ Yo'riqnoma", callback_data: "jr:help" },
+          { text: "🔄 Yangilash", callback_data: "jr:home" },
         ],
-        [{ text: "🔄 Yangilash", callback_data: "jr:home" }],
       ],
     };
     return { text, markup };
   }
 
-  async function chatsPanel() {
-    const chats = await JoinChats.find({}).sort({ addedAt: 1 }).toArray();
+  async function chatsPanel(userId) {
+    const chats = await userChats(userId);
     const rows = chats.map((chat) => [{
       text: `${MODE_ICONS[chat.mode] || "✋"} ${chat.active === false ? "⚠️ " : ""}${chat.title}`.slice(0, 60),
       callback_data: `jr:c:${chat._id}`,
@@ -614,8 +650,11 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     return { text, markup };
   }
 
-  async function pendingPanel(scope, page) {
-    const filter = { status: "pending", ...(scope === "all" ? {} : { chatId: Number(scope) }) };
+  async function pendingPanel(scope, page, userId) {
+    const filter = {
+      status: "pending",
+      chatId: scope === "all" ? { $in: await userChatIds(userId) } : Number(scope),
+    };
     const total = await JoinRequests.countDocuments(filter);
     const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
     page = Math.min(Math.max(0, page), pages - 1);
@@ -666,21 +705,6 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     };
   }
 
-  async function adminsPanel() {
-    const admins = await getAdmins();
-    const rows = admins.map((id) => [{ text: `❌ ${id}`, callback_data: `jr:ar:${id}` }]);
-    rows.push([{ text: "➕ Admin qo'shish", callback_data: "jr:aa" }]);
-    rows.push([{ text: "⬅️ Orqaga", callback_data: "jr:home" }]);
-    return {
-      text:
-        "👥 <b>Adminlar</b>\n\n" +
-        "Adminlar zayavkalarni qabul/rad qila oladi va kanal sozlamalarini o'zgartira oladi.\n\n" +
-        (admins.length ? admins.map((id) => `• <code>${id}</code>`).join("\n") : "Qo'shimcha admin yo'q.") +
-        "\n\nO'chirish uchun ID tugmasini bosing.",
-      markup: { inline_keyboard: rows },
-    };
-  }
-
   const helpText =
     "❓ <b>Yo'riqnoma</b>\n\n" +
     "1) Botni kanal yoki guruhingizga <b>administrator</b> qiling va unga " +
@@ -695,25 +719,21 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     "✋ <b>Qo'lda</b> — har bir so'rov haqida xabar keladi, qabul/rad tugmasi bilan.\n" +
     "⛔ <b>O'chiq</b> — bot so'rovlarga tegmaydi.\n\n" +
     "💬 Qabul qilingan foydalanuvchiga salom xabari yuboriladi. Matnda {name} va {chat} ishlatish mumkin.\n\n" +
+    "👥 Kanal/guruhni uning istalgan admini ulashi mumkin — har biri o'z panelida boshqaradi. " +
+    "Siz faqat o'zingiz ulagan chatlarni ko'rasiz.\n\n" +
     "ℹ️ Telegram bot ishga tushishidan oldin kelgan so'rovlarni ko'rsatmaydi — " +
     "faqat bot admin bo'lgandan keyingi yangi so'rovlar boshqariladi.";
 
   /* ---------- Buyruqlar ---------- */
   bot.command("start", async (ctx) => {
-    if (await isAdmin(ctx.from?.id)) {
-      states.delete(ctx.from.id);
-      const panel = await mainPanel(ctx.from.id);
-      await ctx.reply(panel.text, html(panel.markup));
-      return;
-    }
-    await ctx.reply(
-      bot.config?.welcome ||
-        "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi.",
-    );
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    states.delete(ctx.from.id);
+    const panel = await mainPanel(ctx.from.id);
+    await ctx.reply(panel.text, html(panel.markup));
   });
 
   bot.command("panel", async (ctx) => {
-    if (!(await isAdmin(ctx.from?.id))) return;
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
     const panel = await mainPanel(ctx.from.id);
     await ctx.reply(panel.text, html(panel.markup));
   });
@@ -721,7 +741,6 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
   /* ---------- Xabarlar (kiritish holatlari) ---------- */
   bot.onUpdate("message", async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.from) return;
-    if (!(await isAdmin(ctx.from.id))) return;
     const message = ctx.message;
     const state = states.get(ctx.from.id);
 
@@ -762,6 +781,10 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         return;
       }
       states.delete(ctx.from.id);
+      if (!(await canManage(ctx.from.id, state.chatId))) {
+        await ctx.reply("Bu chatni boshqarish huquqingiz yo'q.");
+        return;
+      }
       await JoinChats.updateOne(
         { _id: state.chatId },
         { $set: { welcome: { text, entities: message.entities || [] } } },
@@ -769,47 +792,21 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       await ctx.reply("✅ Salom xabari saqlandi.");
       const panel = await chatPanel(state.chatId);
       await ctx.reply(panel.text, html(panel.markup));
-      return;
-    }
-
-    if (state.type === "admin") {
-      if (Number(ctx.from.id) !== ownerId) return;
-      const forwardedUser = message.forward_origin?.type === "user" ? message.forward_origin.sender_user?.id : null;
-      const id = forwardedUser || (/^\d{5,15}$/.test((message.text || "").trim()) ? Number(message.text.trim()) : null);
-      if (!id) {
-        await ctx.reply("Foydalanuvchi Telegram ID raqamini yuboring yoki uning xabarini forward qiling.");
-        return;
-      }
-      if (id === ownerId) {
-        await ctx.reply("Siz bot egasisiz — allaqachon to'liq huquqqa egasiz.");
-        return;
-      }
-      states.delete(ctx.from.id);
-      const admins = await getAdmins();
-      if (!admins.includes(id)) {
-        await JoinSettings.updateOne(
-          { _id: "main" },
-          { $set: { admins: [...admins, id].slice(0, 20) } },
-          { upsert: true },
-        );
-        adminCache.at = 0;
-      }
-      await ctx.reply(`✅ Admin qo'shildi: <code>${id}</code>\nU botga /start yuborib panelni ochishi mumkin.`, html());
-      const panel = await adminsPanel();
-      await ctx.reply(panel.text, html(panel.markup));
     }
   });
 
   /* ---------- Tugmalar ---------- */
   bot.onCallbackData(/^jr:/, async (ctx) => {
-    if (!(await isAdmin(ctx.from?.id))) {
-      await ctx.answer({ text: "Bu panel faqat adminlar uchun.", show_alert: true });
-      return;
-    }
+    if (!ctx.from) return ctx.answer();
     const parts = ctx.text.split(":");
     const action = parts[1];
     const chatId = Number(parts[2]);
     const show = async (panel) => safeEdit(ctx, panel.text, panel.markup);
+    // Har bir foydalanuvchi faqat o'zi boshqaradigan chatga tegishli tugmalarni ishlata oladi.
+    if (CHAT_ACTIONS.has(action) && parts[2] !== "all" && !(await canManage(ctx.from.id, chatId))) {
+      await ctx.answer({ text: "Bu kanal/guruhni boshqarish huquqingiz yo'q.", show_alert: true });
+      return;
+    }
 
     switch (action) {
       case "home":
@@ -818,7 +815,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         return;
       case "chats":
         await ctx.answer();
-        await show(await chatsPanel());
+        await show(await chatsPanel(ctx.from.id));
         return;
       case "help":
         await ctx.answer();
@@ -891,7 +888,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
         return;
       case "p":
         await ctx.answer();
-        await show(await pendingPanel(parts[2], Number(parts[3]) || 0));
+        await show(await pendingPanel(parts[2], Number(parts[3]) || 0, ctx.from.id));
         return;
       case "y":
       case "r": {
@@ -904,7 +901,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
           show_alert: Boolean(result.error),
         });
         const scope = parts[4] === "a" ? "all" : String(chatId);
-        await show(await pendingPanel(scope, Number(parts[5]) || 0));
+        await show(await pendingPanel(scope, Number(parts[5]) || 0, ctx.from.id));
         return;
       }
       case "ny":
@@ -984,38 +981,22 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       }
       case "x":
         await ctx.answer();
-        await safeEdit(ctx, "❗ Bu chat botdan uzilsinmi? Kutilayotgan so'rovlar ro'yxati ham o'chiriladi.", {
+        await safeEdit(ctx, "❗ Bu chat panelingizdan uzilsinmi? Boshqa boshqaruvchi qolmasa, kutilayotgan so'rovlar ham o'chiriladi.", {
           inline_keyboard: [[
             { text: "🗑 Ha, uzish", callback_data: `jr:xo:${chatId}`, style: "danger" },
             { text: "⬅️ Yo'q", callback_data: `jr:c:${chatId}` },
           ]],
         });
         return;
-      case "xo":
-        await JoinChats.deleteOne({ _id: chatId });
-        await JoinRequests.deleteMany({ chatId });
+      case "xo": {
+        await JoinChats.updateOne({ _id: chatId }, { $pull: { managers: Number(ctx.from.id) } });
+        const rest = await JoinChats.findOne({ _id: chatId });
+        if (!rest?.managers?.length) {
+          await JoinChats.deleteOne({ _id: chatId });
+          await JoinRequests.deleteMany({ chatId });
+        }
         await ctx.answer({ text: "Chat uzildi" });
-        await show(await chatsPanel());
-        return;
-      case "adm":
-      case "aa":
-      case "ar": {
-        if (Number(ctx.from.id) !== ownerId) {
-          await ctx.answer({ text: "Adminlarni faqat bot egasi boshqaradi.", show_alert: true });
-          return;
-        }
-        await ctx.answer();
-        if (action === "aa") {
-          states.set(ctx.from.id, { type: "admin" });
-          await ctx.reply("Yangi adminning Telegram ID raqamini yuboring yoki uning xabarini forward qiling.\nBekor qilish: /cancel");
-          return;
-        }
-        if (action === "ar") {
-          const admins = (await getAdmins()).filter((id) => id !== Number(parts[2]));
-          await JoinSettings.updateOne({ _id: "main" }, { $set: { admins } }, { upsert: true });
-          adminCache.at = 0;
-        }
-        await show(await adminsPanel());
+        await show(await chatsPanel(ctx.from.id));
         return;
       }
       default:
@@ -1062,10 +1043,17 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     }
     if (config.notify === false) return;
 
+    if (!config.managers?.length) return;
     const now = Date.now();
-    if (now - notifyWindow.start > 60_000) {
-      notifyWindow.start = now;
-      notifyWindow.count = 0;
+    let notifyWindow = notifyWindows.get(chat.id);
+    if (!notifyWindow || now - notifyWindow.start > 60_000) {
+      notifyWindow = { start: now, count: 0, skipped: notifyWindow?.skipped || 0 };
+      notifyWindows.set(chat.id, notifyWindow);
+      if (notifyWindows.size > 1000) {
+        for (const [key, value] of notifyWindows) {
+          if (now - value.start > 60_000) notifyWindows.delete(key);
+        }
+      }
     }
     if (notifyWindow.count >= NOTIFY_LIMIT_PER_MINUTE) {
       notifyWindow.skipped++;
@@ -1075,7 +1063,8 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     const skipped = notifyWindow.skipped;
     notifyWindow.skipped = 0;
     const tail = `${chat.id}:${user.id}`;
-    await notifyAdmins(
+    await notifyManagers(
+      config,
       `📥 <b>Yangi zayavka</b>\n\n👤 ${userLabel({ ...user, userId: user.id })}\n🆔 <code>${user.id}</code>\n` +
         `📢 ${esc(config.title)}` +
         (request.bio ? `\n📝 ${esc(request.bio).slice(0, 200)}` : "") +
@@ -1100,10 +1089,16 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     const known = await JoinChats.findOne({ _id: chat.id });
 
     if (status === "administrator") {
-      if (!known && !(await isAdmin(update.from?.id))) return;
-      await upsertChat(chat);
+      // Botni admin qilgan foydalanuvchi o'zi ham chat admini — chat uning paneliga qo'shiladi.
+      const promoter = update.from && !update.from.is_bot ? Number(update.from.id) : null;
+      const promoterAllowed = promoter && (
+        (known?.managers || []).map(Number).includes(promoter) ||
+        (await userChats(promoter)).length < MAX_CHATS_PER_USER
+      );
+      const saved = await upsertChat(chat, promoterAllowed ? promoter : null);
       const canInvite = Boolean(update.new_chat_member.can_invite_users);
-      await notifyAdmins(
+      await notifyManagers(
+        saved,
         `✅ Bot <b>${esc(chat.title || chat.username)}</b> ga administrator qilindi.` +
           (canInvite
             ? "\nEndi qo'shilish so'rovlarini boshqarish mumkin."
@@ -1114,7 +1109,8 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
     }
     if (known && known.active !== false) {
       await JoinChats.updateOne({ _id: chat.id }, { $set: { active: false } });
-      await notifyAdmins(
+      await notifyManagers(
+        known,
         `⚠️ Bot <b>${esc(known.title)}</b> da administratorlikdan olindi yoki chiqarildi. ` +
           "Yangi so'rovlar endi qabul qilinmaydi.",
       );
@@ -1123,6 +1119,9 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
 
   return {
     async start() {
+      await migrateLegacyChats().catch((error) => {
+        console.error(`@${doc.username} chatlarini ko'chirib bo'lmadi:`, error.message);
+      });
       if (dueTimer) return;
       dueTimer = setInterval(() => {
         processDue();
