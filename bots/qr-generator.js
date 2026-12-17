@@ -15,11 +15,19 @@ async function createStyledQr(text) {
   });
 }
 
+const QR_MAX_INPUT_PIXELS = 40_000_000;
+const QR_MAX_SIDE = 2000;
+
 async function decodeQrImage(image) {
+  // Juda katta rasm raw RGBA ko'rinishida gigabaytlab xotira olardi:
+  // piksel sonini cheklab, QR o'qish uchun yetarli o'lchamga kichraytiramiz.
+  const base = () => sharp(image, { limitInputPixels: QR_MAX_INPUT_PIXELS })
+    .rotate()
+    .resize(QR_MAX_SIDE, QR_MAX_SIDE, { fit: "inside", withoutEnlargement: true });
   const variants = [
-    sharp(image).ensureAlpha(),
-    sharp(image).greyscale().normalise().ensureAlpha(),
-    sharp(image).greyscale().normalise().threshold(128).ensureAlpha(),
+    base().ensureAlpha(),
+    base().greyscale().normalise().ensureAlpha(),
+    base().greyscale().normalise().threshold(128).ensureAlpha(),
   ];
 
   for (const pipeline of variants) {
@@ -37,6 +45,9 @@ async function decodeQrImage(image) {
       );
       if (decoded) return decoded.data;
     } catch (error) {
+      if (/pixel limit/i.test(error.message)) {
+        throw new Error("Rasm o'lchami juda katta.");
+      }
       if (!/Malformed data passed to binarizer/i.test(error.message)) throw error;
     }
   }

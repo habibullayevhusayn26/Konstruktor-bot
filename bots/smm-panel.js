@@ -622,8 +622,10 @@ function registerSmmPanel(bot, options = {}) {
           if (statusData.status === "Canceled" || statusData.status === "Refunded") refund = order.charge;
           if (statusData.status === "Partial") {
             const remains = Number(statusData.remains);
-            if (Number.isFinite(remains) && remains >= 0) {
-              refund = Math.floor((order.charge * remains) / order.quantity);
+            if (Number.isFinite(remains) && remains >= 0 && order.quantity > 0) {
+              // Provayder noto'g'ri remains qaytarsa ham to'langan summadan ortiq qaytarilmaydi.
+              const undelivered = Math.min(remains, order.quantity);
+              refund = Math.min(order.charge, Math.floor((order.charge * undelivered) / order.quantity));
             }
           }
           if (refund > 0) {

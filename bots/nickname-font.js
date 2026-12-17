@@ -18,14 +18,16 @@ function stylize(text, options) {
         : originalCharacter;
     const code = character.codePointAt(0);
 
+    // Override jadvallari harf bilan kalitlangan ("H", "h"): Unicode'da bu
+    // harflar uchun matematik blokda bo'sh (mavjud bo'lmagan) kod nuqtalari bor.
     if (code >= 65 && code <= 90) {
       return String.fromCodePoint(
-        upperOverrides[code - 65] || upperStart + code - 65,
+        upperOverrides[character] || upperStart + code - 65,
       );
     }
     if (code >= 97 && code <= 122) {
       return String.fromCodePoint(
-        lowerOverrides[code - 97] || lowerStart + code - 97,
+        lowerOverrides[character] || lowerStart + code - 97,
       );
     }
     if (code >= 48 && code <= 57) {

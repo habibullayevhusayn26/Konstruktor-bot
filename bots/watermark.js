@@ -5,6 +5,12 @@ const MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024;
 const MAX_OUTPUT_FILE_SIZE = 10 * 1024 * 1024;
 const MAX_PIXELS = 16_000_000;
 const LOGO_MAX_SIZE = 2 * 1024 * 1024;
+const MAX_TEMPLATES = 20;
+const MENU_TEXTS = new Set(["shablonlar", "pechat bosish"]);
+const normalizeMenuText = (text) => String(text || "")
+  .trim()
+  .replace(/^[^\p{L}\p{N}]+/u, "")
+  .toLowerCase();
 
 const SHAPES = {
   original: "Asl holi",
@@ -403,6 +409,13 @@ function registerWatermarkBot(bot, { doc, WatermarkProfiles }) {
       }
 
       if (ctx.text === "wm:new-template") {
+        if (templates.length >= MAX_TEMPLATES) {
+          await ctx.edit(
+            `Ko'pi bilan ${MAX_TEMPLATES} ta shablon yaratish mumkin. Keraksizini o'chiring.`,
+            templatesMenu(templates),
+          );
+          return;
+        }
         const id = randomUUID().replace(/-/g, "");
         await saveProfile(userId, {
           awaiting: "template-name",
@@ -615,7 +628,24 @@ function registerWatermarkBot(bot, { doc, WatermarkProfiles }) {
   bot.onUpdate("message", async (ctx) => {
     const userId = ctx.from?.id;
     if (!userId) return;
-    const profile = await getProfile(userId);
+    let profile = await getProfile(userId);
+    const incomingText = ctx.message.text?.trim() || "";
+    // Kutish holatida menyu tugmasi yoki buyruq bosilsa, kiritish bekor qilinadi
+    // (aks holda "📚 Shablonlar" shablon nomi bo'lib saqlanardi).
+    if (
+      profile?.awaiting &&
+      (MENU_TEXTS.has(normalizeMenuText(incomingText)) || incomingText.startsWith("/"))
+    ) {
+      await saveProfile(userId, { awaiting: null }, {
+        pendingTemplateId: "",
+        pendingTemplateName: "",
+      });
+      profile = { ...profile, awaiting: null };
+      if (incomingText.startsWith("/")) {
+        await ctx.reply("Amal bekor qilindi.", mainMenu());
+        return;
+      }
+    }
     if (
       profile?.awaiting === "template-name" ||
       profile?.awaiting === "template-rename"
@@ -664,10 +694,7 @@ function registerWatermarkBot(bot, { doc, WatermarkProfiles }) {
       return;
     }
 
-    const menuText = (ctx.message.text || "")
-      .trim()
-      .replace(/^[^\p{L}\p{N}]+/u, "")
-      .toLowerCase();
+    const menuText = normalizeMenuText(ctx.message.text);
 
     if (menuText === "shablonlar") {
       const templates = getTemplates(profile || {});
@@ -693,7 +720,12 @@ function registerWatermarkBot(bot, { doc, WatermarkProfiles }) {
     }
 
     const image = imageFromMessage(ctx.message);
-    if (!image) return;
+    if (!image) {
+      if (["logo", "template-logo", "image"].includes(profile?.awaiting)) {
+        await ctx.reply("Iltimos, rasm yuboring (foto yoki rasm fayli). Bekor qilish: /cancel");
+      }
+      return;
+    }
 
     if (profile?.awaiting === "logo" || profile?.awaiting === "template-logo") {
       try {
@@ -721,6 +753,9 @@ function registerWatermarkBot(bot, { doc, WatermarkProfiles }) {
           position: oldTemplate?.position || "topRight",
           logoScale: oldTemplate?.logoScale || "10",
         };
+        if (!oldTemplate && templates.length >= MAX_TEMPLATES) {
+          throw new Error(`Ko'pi bilan ${MAX_TEMPLATES} ta shablon yaratish mumkin.`);
+        }
         const updatedTemplates = oldTemplate
           ? updateTemplate(templates, id, template)
           : [...templates, template];

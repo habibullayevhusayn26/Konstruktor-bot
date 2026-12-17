@@ -164,6 +164,18 @@ function registerChannelFooter(bot, { doc, Settings }) {
       return;
     }
 
+    // Matn kutilayotganda menyu tugmasi yoki buyruq footer bo'lib saqlanmasin.
+    const awaitingInterrupted = settings?.awaiting && typeof message.text === "string" &&
+      (Object.values(BUTTONS).includes(message.text.trim()) || message.text.startsWith("/"));
+    if (awaitingInterrupted) {
+      await updateSettings({ $set: { awaiting: false } });
+      settings.awaiting = false;
+      if (message.text.startsWith("/")) {
+        await ctx.reply("Matn kiritish bekor qilindi.", menu);
+        return;
+      }
+    }
+
     if (settings?.awaiting) {
       const text = message.text ?? message.caption;
       const entities = message.entities ?? message.caption_entities ?? [];
@@ -272,6 +284,11 @@ function registerChannelFooter(bot, { doc, Settings }) {
       return;
     }
 
+    // Post muallifining havola preview'ini saqlaymiz; asl postda havola bo'lmasa,
+    // footerdagi havola preview chiqarmasligi uchun o'chiramiz.
+    const baseHasLink = baseEntities.some((entity) => ["url", "text_link"].includes(entity.type));
+    const linkPreviewOptions = post.link_preview_options ||
+      (baseHasLink ? undefined : { is_disabled: true });
     const shiftEntities = (entities) =>
       entities.map((entity) => ({ ...entity, offset: entity.offset + prefix.length }));
     const editPost = (footerEntities) => {
@@ -282,7 +299,7 @@ function registerChannelFooter(bot, { doc, Settings }) {
           message_id: post.message_id,
           text,
           entities,
-          link_preview_options: { is_disabled: true },
+          ...(linkPreviewOptions ? { link_preview_options: linkPreviewOptions } : {}),
           reply_markup: post.reply_markup,
           keepCustomEmoji: true,
         });

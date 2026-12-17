@@ -2313,3 +2313,93 @@ test("child admin panel opens sections and returns to the main menu", async () =
   const main = edits.at(-1).options.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
   assert.ok(main.includes("admin:channels") && main.includes("admin:broadcast") && main.includes("admin:welcome"));
 });
+
+test("nickname styles use the real Unicode letters for reserved code points", () => {
+  const { createNicknameVariants } = require("../bots/nickname-font");
+  const byName = Object.fromEntries(
+    createNicknameVariants("HhBCRZ").map(({ name, value }) => [name, value]),
+  );
+  assert.equal(byName.Italic, "𝐻ℎ𝐵𝐶𝑅𝑍");
+  assert.equal(byName["Double-struck"], "ℍ𝕙𝔹ℂℝℤ");
+  assert.equal(byName.Script, "ℋ𝒽ℬ𝒞ℛ𝒵");
+  assert.equal(byName.Fraktur, "ℌ𝔥𝔅ℭℜℨ");
+});
+
+function footerHarness(settingsInit = {}) {
+  const bot = new BotConstructor("test-token");
+  const doc = { _id: 456, ownerId: 123, username: "footer_bot" };
+  let settings = { botId: 456, ...settingsInit };
+  const api = [];
+  const Settings = {
+    findOne: async () => settings,
+    updateOne: async (_filter, update) => {
+      settings = { ...settings, ...update.$set };
+      for (const key of Object.keys(update.$unset || {})) delete settings[key];
+    },
+  };
+  bot.api = async (method, payload) => {
+    api.push({ method, payload });
+    return { message_id: api.length };
+  };
+  registerChannelFooter(bot, { doc, Settings });
+  return { bot, doc, api, get settings() { return settings; } };
+}
+
+test("channel footer does not save menu buttons or commands as footer text", async () => {
+  const h = footerHarness({ awaiting: true });
+  const send = (text) => h.bot.processUpdate({
+    message: { chat: { id: 123, type: "private" }, from: { id: 123 }, text },
+  });
+  await send("👁 Ko'rish");
+  assert.equal(h.settings.footer, undefined);
+  assert.equal(h.settings.awaiting, false);
+  h.settings.awaiting = true;
+  await send("/help");
+  assert.equal(h.settings.footer, undefined);
+  assert.equal(h.settings.awaiting, false);
+});
+
+test("channel footer keeps the post's own link preview", async () => {
+  const h = footerHarness({ channelId: -1001, footer: { text: "Footer", entities: [] } });
+  await h.bot.processUpdate({
+    channel_post: {
+      message_id: 5,
+      chat: { id: -1001, type: "channel", title: "C" },
+      text: "See https://example.com",
+      entities: [{ type: "url", offset: 4, length: 19 }],
+    },
+  });
+  const linkEdit = h.api.find((call) => call.method === "editMessageText");
+  assert.equal(linkEdit.payload.link_preview_options, undefined);
+
+  await h.bot.processUpdate({
+    channel_post: { message_id: 6, chat: { id: -1001, type: "channel", title: "C" }, text: "Plain" },
+  });
+  const plainEdit = h.api.filter((call) => call.method === "editMessageText").at(-1);
+  assert.deepEqual(plainEdit.payload.link_preview_options, { is_disabled: true });
+});
+
+test("watermark menu buttons cancel template naming instead of becoming a name", async () => {
+  const bot = new BotConstructor("test-token");
+  const profiles = new Map([["456:22", { botId: 456, userId: 22, awaiting: "template-name", pendingTemplateId: "abc" }]]);
+  const replies = [];
+  const WatermarkProfiles = {
+    findOne: async ({ botId, userId }) => profiles.get(`${botId}:${userId}`) || null,
+    updateOne: async ({ botId, userId }, update) => {
+      const profile = profiles.get(`${botId}:${userId}`) || {};
+      Object.assign(profile, update.$setOnInsert, update.$set);
+      for (const field of Object.keys(update.$unset || {})) delete profile[field];
+      profiles.set(`${botId}:${userId}`, profile);
+    },
+  };
+  bot.api = async () => true;
+  bot.sendMessage = async (_chatId, text, options) => replies.push({ text, options });
+  registerWatermarkBot(bot, { doc: { _id: 456 }, WatermarkProfiles });
+  await bot.processUpdate({
+    message: { chat: { id: 22, type: "private" }, from: { id: 22 }, text: "📚 Shablonlar" },
+  });
+  const profile = profiles.get("456:22");
+  assert.equal(profile.awaiting, null);
+  assert.equal(profile.pendingTemplateName, undefined);
+  assert.equal(replies.at(-1).text, "Shablonlar ro'yxati:");
+});

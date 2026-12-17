@@ -94,25 +94,14 @@ async function replaceTemplateTitle(
 function registerImageTextEditor(bot) {
   const sessions = new Map();
 
-  function editMenu() {
+  // Tugmalarda standart emas, foydalanuvchining joriy qiymatlari ko'rinadi.
+  function editMenu(session = DEFAULT_VALUES) {
+    const fields = ["quantity", "productName", "productCode", "time", "battery"];
     return {
-      inline_keyboard: [
-        [
-          { text: "1: 10 000 quti", callback_data: "uzum:edit:quantity" },
-        ],
-        [
-          { text: "2: Katta Mahsulot", callback_data: "uzum:edit:productName" },
-        ],
-        [
-          { text: "3: 1728", callback_data: "uzum:edit:productCode" },
-        ],
-        [
-          { text: "4: 1:42", callback_data: "uzum:edit:time" },
-        ],
-        [
-          { text: "5: 50", callback_data: "uzum:edit:battery" },
-        ],
-      ],
+      inline_keyboard: fields.map((field, index) => [{
+        text: `${index + 1}: ${String(session[field] ?? DEFAULT_VALUES[field]).slice(0, 40)}`,
+        callback_data: `uzum:edit:${field}`,
+      }]),
     };
   }
 
@@ -139,7 +128,7 @@ function registerImageTextEditor(bot) {
     );
     await bot.sendPhoto(ctx.chat.id, image, "edited-uzum.png", {
       caption: "Rasm tayyor. Har bir yozuvni alohida o'zgartiring.",
-      reply_markup: editMenu(),
+      reply_markup: editMenu(session),
     });
   }
 
@@ -169,9 +158,9 @@ function registerImageTextEditor(bot) {
     session.step = null;
     await ctx.answer();
     const prompts = {
-      quantity: "1/3 — Birinchi yozuvning yangi matnini yuboring:",
-      productName: "2/3 — Ikkinchi yozuvning yangi matnini yuboring:",
-      productCode: "3/3 — Uchinchi yozuvning yangi matnini yuboring:",
+      quantity: "1/5 — Birinchi yozuvning yangi matnini yuboring:",
+      productName: "2/5 — Ikkinchi yozuvning yangi matnini yuboring:",
+      productCode: "3/5 — Uchinchi yozuvning yangi matnini yuboring:",
       time: "4/5 — 1:42 matnining yangi qiymatini yuboring:",
       battery: "5/5 — 50 raqamining yangi qiymatini yuboring:",
     };
@@ -231,7 +220,7 @@ function registerImageTextEditor(bot) {
           await sendEditedImage(bot, ctx, session);
         } else {
           await ctx.reply("O'zgartirish uchun quyidagi tugmalardan birini tanlang.", {
-            reply_markup: editMenu(),
+            reply_markup: editMenu(session),
           });
         }
       }

@@ -279,7 +279,14 @@ function registerFileEditor(bot) {
           await ctx.edit("Musiqaning yangi nomini yuboring.");
           return;
         case "file:send":
-          await sendEditedFile(bot, ctx, sessions, userId, session);
+          // Ikki marta bosish faylni ikki marta qayta ishlamasin.
+          if (session.sending) return;
+          session.sending = true;
+          try {
+            await sendEditedFile(bot, ctx, sessions, userId, session);
+          } finally {
+            session.sending = false;
+          }
           return;
         case "file:cancel":
           await cleanupSession(sessions, userId);
@@ -319,13 +326,20 @@ function registerFileEditor(bot) {
     }
 
     if (incoming) {
+      // Joy yuklab olishdan oldin band qilinadi: aks holda parallel yuklashlar
+      // MAX_ACTIVE_SESSIONS chegarasini chetlab o'tardi.
+      const reservation = {};
       try {
+        if (session?.sending) {
+          throw new Error("Oldingi fayl hali yuborilmoqda. Birozdan so'ng qayta yuboring.");
+        }
         await cleanupSession(sessions, userId);
         if (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
           throw new Error(
             "Hozir boshqa foydalanuvchilar fayllarni tahrirlayapti. Birozdan so'ng urinib ko'ring.",
           );
         }
+        activeSessions.add(reservation);
         const reportedFilename =
           incoming.file_name ||
           (incoming.mime_type === "audio/mpeg" ? "audio.mp3" :
@@ -371,6 +385,7 @@ function registerFileEditor(bot) {
           pending: null,
         };
         sessions.set(userId, newSession);
+        activeSessions.delete(reservation);
         activeSessions.add(newSession);
         refreshExpiry(sessions, userId, newSession);
         await ctx.reply(
@@ -382,6 +397,8 @@ function registerFileEditor(bot) {
         );
       } catch (error) {
         await ctx.reply(`❌ Faylni qabul qilib bo'lmadi: ${error.message}`);
+      } finally {
+        activeSessions.delete(reservation);
       }
       ctx.handled = true;
       return;
