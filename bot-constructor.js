@@ -1,7 +1,8 @@
 const { MongoClient } = require("mongodb");
+const { decoratePayload, stripPremium } = require("./bots/premium-emojis");
 
-const stripTgEmoji = (text) =>
-  text.replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, "$1");
+const PREMIUM_RETRY_AFTER_MS = 10 * 60 * 1000;
+const MAX_REPLY_LABELS = 500;
 
 const CHAT_UPDATE_TYPES = [
   ["chat_join_request", "chatJoinRequest"],
@@ -33,6 +34,9 @@ class BotConstructor {
     this.running = false;
     this.mongoClient = null;
     this.db = null;
+    // Ikonkaga aylangan pastki menyu tugmalari: Telegram qaytaradigan matn -> asl matn.
+    this.replyLabels = new Map();
+    this.premiumBlockedUntil = 0;
   }
 
   use(middleware) {
@@ -106,38 +110,46 @@ class BotConstructor {
   }
 
   async api(method, payload = {}) {
-    return this._apiRequest(method, this._plainPayload(payload));
+    return this._withPremium(method, payload, (body) => this._apiRequest(method, body));
   }
 
   /**
-   * Bot yuboradigan xabarlarda faqat oddiy emoji ishlatiladi: premium (custom)
-   * emoji belgilari va tugma ikonkalari olib tashlanadi.
+   * Bot yuboradigan emojilarni premium (custom) emojiga aylantiradi. Telegram
+   * rad etsa (masalan, bot egasida bunga ruxsat yo'q), xabar oddiy emoji bilan
+   * qayta yuboriladi va 10 daqiqa davomida premium urinilmaydi.
+   * keepCustomEmoji — foydalanuvchi kontenti (kanal posti) o'zgartirilmaydi.
    */
-  _plainPayload(payload) {
-    if (!payload || typeof payload !== "object") return payload;
-    const plain = { ...payload };
-    delete plain.disablePremiumEmoji;
-    // Foydalanuvchi kontenti (masalan, kanal postini tahrirlash) o'zgarmasdan qoladi.
-    if (plain.keepCustomEmoji) {
-      delete plain.keepCustomEmoji;
-      return plain;
+  async _withPremium(method, payload, send) {
+    if (!payload || typeof payload !== "object") return send(payload);
+    const original = { ...payload };
+    const keep = original.keepCustomEmoji === true || original.disablePremiumEmoji === true;
+    delete original.keepCustomEmoji;
+    delete original.disablePremiumEmoji;
+    if (keep || Date.now() < this.premiumBlockedUntil) {
+      return send(Date.now() < this.premiumBlockedUntil && !keep ? stripPremium(original) : original);
     }
-    delete plain.keepCustomEmoji;
-    if (plain.reply_markup) {
-      plain.reply_markup = this._stripPremiumEmojiMarkup(plain.reply_markup);
+    const decorated = decoratePayload(method, original, {
+      onReplyLabel: (label, text) => this._rememberReplyLabel(label, text),
+    });
+    try {
+      return await send(decorated);
+    } catch (error) {
+      if (decorated === original || error.error_code !== 400) throw error;
+      const result = await send(stripPremium(original));
+      // Oddiy variant o'tdi — demak sabab premium emoji edi.
+      this.premiumBlockedUntil = Date.now() + PREMIUM_RETRY_AFTER_MS;
+      console.warn(`Telegram premium emojini rad etdi (${error.message}); oddiy emoji ishlatildi.`);
+      return result;
     }
-    for (const field of ["entities", "caption_entities"]) {
-      if (Array.isArray(plain[field])) {
-        plain[field] = plain[field].filter((entity) => entity?.type !== "custom_emoji");
-      }
+  }
+
+  _rememberReplyLabel(label, text) {
+    if (label === text) return;
+    this.replyLabels.delete(label);
+    this.replyLabels.set(label, text);
+    if (this.replyLabels.size > MAX_REPLY_LABELS) {
+      this.replyLabels.delete(this.replyLabels.keys().next().value);
     }
-    if (typeof plain.text === "string" && plain.parse_mode === "HTML") {
-      plain.text = stripTgEmoji(plain.text);
-    }
-    if (typeof plain.caption === "string" && plain.parse_mode === "HTML") {
-      plain.caption = stripTgEmoji(plain.caption);
-    }
-    return plain;
   }
 
   async _apiRequest(method, payload) {
@@ -158,26 +170,6 @@ class BotConstructor {
     }
     return data.result;
   }
-
-  _stripPremiumEmojiMarkup(markup) {
-    if (!markup || typeof markup !== "object") return markup;
-    const result = { ...markup };
-    for (const field of ["inline_keyboard", "keyboard"]) {
-      if (!Array.isArray(result[field])) continue;
-      result[field] = result[field].map((row) =>
-        Array.isArray(row)
-          ? row.map((button) => {
-              if (!button || typeof button !== "object") return button;
-              const plain = { ...button };
-              delete plain.icon_custom_emoji_id;
-              return plain;
-            })
-          : row,
-      );
-    }
-    return result;
-  }
-
 
   async sendMessage(chatId, text, options = {}) {
     return this.api("sendMessage", { chat_id: chatId, text, ...options });
@@ -252,7 +244,7 @@ class BotConstructor {
       return data.result;
     };
 
-    return upload(this._plainPayload(options));
+    return this._withPremium(method, options, upload);
   }
 
   async downloadFile(filePath) {
@@ -524,6 +516,10 @@ class BotConstructor {
     const isChannelPost = Boolean(update.channel_post);
     const message = update.message || update.channel_post;
     if (!message) return;
+    // Ikonkali pastki menyu tugmasi bosildi: handlerlar asl matnni ko'rsin.
+    if (!isChannelPost && typeof message.text === "string" && this.replyLabels.has(message.text)) {
+      message.text = this.replyLabels.get(message.text);
+    }
 
     const context = {
       update,

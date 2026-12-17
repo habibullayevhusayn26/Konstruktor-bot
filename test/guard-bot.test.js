@@ -324,3 +324,32 @@ test("failed Telegram moderation calls are reported to the moderator", async () 
     h.runtime.cleanup();
   }
 });
+
+test("guard premium transformer decorates payloads and falls back on rejection", async () => {
+  const { createPremiumTransformer, EMOJI_IDS } = require("../bots/premium-emojis");
+  const sent = [];
+  let reject = false;
+  const previous = async (method, payload) => {
+    sent.push(payload);
+    return reject && payload.entities?.length
+      ? { ok: false, error_code: 400, description: "ENTITY_TEXT_INVALID" }
+      : { ok: true, result: true };
+  };
+  const transformer = createPremiumTransformer({ onFallback: () => {} });
+  const payload = {
+    chat_id: 1, text: "✅ Tasdiqlandi",
+    reply_markup: { inline_keyboard: [[{ text: "❌ Bekor", callback_data: "x" }]] },
+  };
+  await transformer(previous, "sendMessage", payload);
+  assert.equal(sent[0].entities[0].custom_emoji_id, EMOJI_IDS["✅"]);
+  assert.deepEqual(sent[0].reply_markup.inline_keyboard[0][0], {
+    text: "Bekor", callback_data: "x", icon_custom_emoji_id: EMOJI_IDS["❌"],
+  });
+
+  reject = true;
+  const fresh = createPremiumTransformer({ onFallback: () => {} });
+  const response = await fresh(previous, "sendMessage", payload);
+  assert.equal(response.ok, true);
+  assert.equal(sent.at(-1).entities, undefined);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].text, "❌ Bekor");
+});

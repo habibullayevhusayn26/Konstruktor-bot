@@ -416,26 +416,79 @@ test("file uploads support a document thumbnail and MP3 metadata", async () => {
   assert.equal(uploads[1].form.get("performer"), "New artist");
 });
 
-test("bot payloads never contain premium (custom) emoji", async () => {
+test("bot emojis become premium custom emojis in text and buttons", async () => {
+  const { EMOJI_IDS } = require("../bots/premium-emojis");
   const bot = new BotConstructor("test-token");
   const sent = [];
   bot._apiRequest = async (method, payload) => { sent.push({ method, payload }); return { message_id: 1 }; };
   await bot.api("sendMessage", {
     chat_id: 1,
-    text: '<tg-emoji emoji-id="5260726538302660868">✅</tg-emoji> Tayyor',
-    parse_mode: "HTML",
-    entities: [{ type: "bold", offset: 0, length: 1 }, { type: "custom_emoji", offset: 0, length: 1, custom_emoji_id: "1" }],
-    disablePremiumEmoji: true,
-    reply_markup: { inline_keyboard: [[{ text: "✅ Ha", callback_data: "x", icon_custom_emoji_id: "1" }]] },
+    text: "✅ Saqlandi",
+    entities: [{ type: "bold", offset: 2, length: 8 }],
+    reply_markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "x" }]] },
   });
   const payload = sent[0].payload;
-  assert.equal(payload.text, "✅ Tayyor");
-  assert.deepEqual(payload.entities.map((e) => e.type), ["bold"]);
-  assert.equal(payload.disablePremiumEmoji, undefined);
-  assert.deepEqual(payload.reply_markup.inline_keyboard[0][0], { text: "✅ Ha", callback_data: "x" });
-  await bot.api("sendMessage", { chat_id: 1, text: "👤 Profil" });
-  assert.equal(sent[1].payload.text, "👤 Profil");
-  assert.equal(sent[1].payload.entities, undefined);
+  assert.deepEqual(payload.entities, [
+    { type: "custom_emoji", offset: 0, length: 1, custom_emoji_id: EMOJI_IDS["✅"] },
+    { type: "bold", offset: 2, length: 8 },
+  ]);
+  assert.deepEqual(payload.reply_markup.inline_keyboard[0][0], {
+    text: "Orqaga", callback_data: "x", icon_custom_emoji_id: EMOJI_IDS["⬅"],
+  });
+
+  await bot.api("sendMessage", { chat_id: 1, text: "<b>⭐️ Premium</b>", parse_mode: "HTML" });
+  assert.equal(sent[1].payload.text, `<b><tg-emoji emoji-id="${EMOJI_IDS["⭐"]}">⭐️</tg-emoji> Premium</b>`);
+
+  // Ro'yxatda yo'q emoji va kanal posti kontenti o'zgarmaydi.
+  await bot.api("sendMessage", { chat_id: 1, text: "🌊 to'lqin" });
+  assert.equal(sent[2].payload.entities, undefined);
+  await bot.api("editMessageText", { chat_id: 1, message_id: 2, text: "✅ post", keepCustomEmoji: true });
+  assert.equal(sent[3].payload.entities, undefined);
+  assert.equal(sent[3].payload.keepCustomEmoji, undefined);
+});
+
+test("rejected premium emoji falls back to plain emoji and pauses premium", async () => {
+  const bot = new BotConstructor("test-token");
+  const sent = [];
+  bot._apiRequest = async (method, payload) => {
+    sent.push(payload);
+    if (payload.entities?.some((e) => e.type === "custom_emoji") || payload.reply_markup?.inline_keyboard?.[0]?.[0]?.icon_custom_emoji_id) {
+      const error = new Error("Bad Request: ENTITY_TEXT_INVALID");
+      error.error_code = 400;
+      throw error;
+    }
+    return { message_id: 1 };
+  };
+  const original = console.warn;
+  console.warn = () => {};
+  try {
+    await bot.api("sendMessage", {
+      chat_id: 1, text: "✅ Tayyor",
+      reply_markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "x" }]] },
+    });
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].text, "✅ Tayyor");
+  assert.deepEqual(sent[1].reply_markup.inline_keyboard[0][0], { text: "⬅️ Orqaga", callback_data: "x" });
+  await bot.api("sendMessage", { chat_id: 1, text: "✅ Yana" });
+  assert.equal(sent.length, 3, "premium paused: no second failing attempt");
+});
+
+test("reply keyboard icons keep handlers working with the original button text", async () => {
+  const bot = new BotConstructor("test-token", { disableLoading: true });
+  bot._apiRequest = async () => ({ message_id: 1 });
+  let received = null;
+  bot.onText(/[\s\S]+/, async (ctx) => { received = ctx.text; });
+  await bot.api("sendMessage", {
+    chat_id: 1, text: "Menyu",
+    reply_markup: { keyboard: [[{ text: "✍️ Matn o'rnatish" }]], resize_keyboard: true },
+  });
+  await bot.processUpdate({
+    message: { message_id: 5, chat: { id: 1, type: "private" }, from: { id: 1 }, text: "Matn o'rnatish" },
+  });
+  assert.equal(received, "✍️ Matn o'rnatish");
 });
 
 

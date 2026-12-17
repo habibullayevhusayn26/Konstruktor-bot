@@ -38,7 +38,8 @@ public HTTPS endpoint; local testing requires a tunnel or equivalent.
   selected group's settings.
 
 The keyboard uses grammY `InlineKeyboard` with Telegram button styles and
-ordinary emojis defined in `emojis.js` (no premium custom emojis).
+emojis defined in `emojis.js`; they are sent as premium custom emojis via
+`bots/premium-emojis.js` (plain emoji fallback if Telegram rejects them).
 
 ## Database
 

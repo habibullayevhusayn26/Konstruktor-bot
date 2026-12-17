@@ -2,6 +2,7 @@
 
 const { Bot, InlineKeyboard, session } = require("grammy");
 const { emojiButton, messageWithEmoji } = require("./guard/emojis");
+const { createPremiumTransformer } = require("./premium-emojis");
 
 const AD_TERMS = /\b(reklama|aksiya|chegirma|promo|bonus|obuna bo'ling|obuna boling|nakrutka|sotiladi|daromad toping)\b/i;
 const LINK_PATTERN = /(?:https?:\/\/|www\.|t\.me\/|telegram\.me\/)\S+/i;
@@ -190,6 +191,12 @@ function validateFloodSettings(value) {
 function createGuardBot(token, { botId, database }) {
   if (!database) throw new Error("Guard Bot uchun ma'lumotlar bazasi berilishi kerak.");
   const bot = new Bot(token);
+  // Premium (custom) emoji: oddiy emojilar Telegram'ga yuborishdan oldin
+  // almashtiriladi; rad etilsa oddiy variant yuboriladi va 10 daqiqa kutiladi.
+  bot.api.config.use(createPremiumTransformer({
+    onFallback: (reason) =>
+      console.warn(`Guard bot ${botId}: Telegram premium emojini rad etdi (${reason}), oddiy emoji ishlatildi.`),
+  }));
   const floodMessages = new Map();
   const adminCache = new Map();
   const groupCache = new Map();

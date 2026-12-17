@@ -1,6 +1,9 @@
 "use strict";
 
-/** Qorovul bot tugma va xabarlarida ishlatiladigan oddiy emojilar. */
+/**
+ * Qorovul bot tugma va xabarlarida ishlatiladigan emojilar. Ular yuborishdan
+ * oldin bots/premium-emojis.js orqali premium (custom) emojiga aylantiriladi.
+ */
 const EMOJIS = Object.freeze({
   captcha: "✅",
   cancel: "❌",
