@@ -554,13 +554,14 @@ test("Premium tariff menu sends valid inline keyboard button objects", async () 
     const premiumMessage = sent.find(({ method, payload }) =>
       method === "sendMessage" && payload.text.includes("PREMIUM TARIF"),
     ).payload;
-    assert.match(premiumMessage.text, /Telegram ID: 77/);
+    assert.match(premiumMessage.text, /Balans: 0/);
     const keyboard = premiumMessage.reply_markup.inline_keyboard;
     assert.ok(keyboard.every((row) =>
       Array.isArray(row) &&
       row.every((button) => button && typeof button === "object" && !Array.isArray(button)),
     ));
-    assert.equal(keyboard[2][0].callback_data, "premium:balance");
+    assert.equal(keyboard[1][0].callback_data, "premium:autopay");
+    assert.equal(keyboard[1][1].callback_data, "premium:balance");
   } finally {
     await runtime.stop();
   }
