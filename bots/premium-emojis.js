@@ -303,6 +303,18 @@ function stripPremium(payload) {
 }
 
 /**
+ * 400 xatosi premium emoji sababli bo'lishi mumkinmi? "message is not modified"
+ * kabi xatolarda oddiy variantni yuborish xabarni oddiy emojiga o'zgartirib
+ * yuborardi (matn farq qilgani uchun Telegram uni qabul qiladi) — bunday
+ * xatolar premium bilan bog'liq emas.
+ */
+function isPremiumRejection(errorCode, description) {
+  if (errorCode !== 400) return false;
+  return !/not modified|not found|too old|query is|MESSAGE_ID_INVALID|chat not found|blocked|deactivated|kicked|rights|not enough|retry after/i
+    .test(String(description || ""));
+}
+
+/**
  * grammY uchun API transformer: payloadni bezaydi, Telegram 400 bilan rad etsa
  * oddiy variantni yuboradi va premiumni pauseMs davomida to'xtatadi.
  */
@@ -314,7 +326,7 @@ function createPremiumTransformer({ pauseMs = 10 * 60 * 1000, onFallback } = {})
     const decorated = decoratePayload(method, payload);
     if (decorated === payload) return previous(method, payload, signal);
     const response = await previous(method, decorated, signal);
-    if (response.ok || response.error_code !== 400) return response;
+    if (response.ok || !isPremiumRejection(response.error_code, response.description)) return response;
     const plain = await previous(method, colorize(stripPremium(payload)), signal);
     if (plain.ok) {
       blockedUntil = Date.now() + pauseMs;
@@ -331,5 +343,6 @@ module.exports = {
   createPremiumTransformer,
   decoratePayload,
   emojiId,
+  isPremiumRejection,
   stripPremium,
 };

@@ -1,5 +1,5 @@
 const { MongoClient } = require("mongodb");
-const { colorize, decoratePayload, stripPremium } = require("./bots/premium-emojis");
+const { colorize, decoratePayload, isPremiumRejection, stripPremium } = require("./bots/premium-emojis");
 
 const PREMIUM_RETRY_AFTER_MS = 10 * 60 * 1000;
 const MAX_REPLY_LABELS = 500;
@@ -133,7 +133,7 @@ class BotConstructor {
     try {
       return await send(decorated);
     } catch (error) {
-      if (decorated === original || error.error_code !== 400) throw error;
+      if (decorated === original || !isPremiumRejection(error.error_code, error.message)) throw error;
       const result = await send(colorize(stripPremium(original)));
       // Oddiy variant o'tdi — demak sabab premium emoji edi.
       this.premiumBlockedUntil = Date.now() + PREMIUM_RETRY_AFTER_MS;

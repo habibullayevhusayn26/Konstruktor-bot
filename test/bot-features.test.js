@@ -2476,3 +2476,23 @@ test("buttons get a color matching their function", async () => {
   const styles = sent[0].reply_markup.inline_keyboard.flat().map((button) => button.style ?? null);
   assert.deepEqual(styles, ["success", "danger", "primary", null, null, "danger", "success"]);
 });
+
+test("'message is not modified' never downgrades premium emoji to plain", async () => {
+  const bot = new BotConstructor("test-token");
+  const sent = [];
+  bot._apiRequest = async (method, payload) => {
+    sent.push(payload);
+    const error = new Error("Bad Request: message is not modified: specified new message content and reply markup are exactly the same");
+    error.error_code = 400;
+    throw error;
+  };
+  await assert.rejects(
+    bot.api("editMessageText", { chat_id: 1, message_id: 2, text: "📊 Statistika" }),
+    /not modified/,
+  );
+  assert.equal(sent.length, 1, "no plain retry");
+  assert.equal(bot.premiumBlockedUntil, 0, "premium stays enabled");
+  bot._apiRequest = async (method, payload) => { sent.push(payload); return true; };
+  await bot.api("sendMessage", { chat_id: 1, text: "✅ Tayyor" });
+  assert.equal(sent.at(-1).entities[0].type, "custom_emoji");
+});
