@@ -1,0 +1,208 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const { BotConstructor } = require("../bot-constructor");
+const registerAiChat = require("../bots/ai-chat");
+const { BOT_TYPES } = require("../bots/generated-file");
+const { getBillingSettings } = require("../billing");
+
+function matches(doc, filter) {
+  return Object.entries(filter).every(([key, cond]) => {
+    const value = doc[key];
+    if (cond && typeof cond === "object" && !(cond instanceof Date)) return true;
+    return value === cond;
+  });
+}
+
+function fakeCollection() {
+  const docs = new Map();
+  const list = (filter) => [...docs.values()].filter((d) => matches(d, filter));
+  return {
+    docs,
+    async findOne(filter) {
+      const found = list(filter)[0];
+      return found ? structuredClone(found) : null;
+    },
+    async countDocuments(filter = {}) {
+      return list(filter).length;
+    },
+    async insertOne(doc) {
+      docs.set(doc._id, structuredClone(doc));
+    },
+    async deleteOne(filter) {
+      const found = list(filter)[0];
+      if (found) docs.delete(found._id);
+    },
+    find(filter = {}) {
+      let result = list(filter);
+      const cursor = {
+        sort(spec) {
+          const [[key, dir]] = Object.entries(spec);
+          result.sort((a, b) => (a[key] > b[key] ? dir : a[key] < b[key] ? -dir : 0));
+          return cursor;
+        },
+        limit(n) { result = result.slice(0, n); return cursor; },
+        async toArray() { return result.map((d) => structuredClone(d)); },
+      };
+      return cursor;
+    },
+    async updateOne(filter, update, options = {}) {
+      let doc = list(filter)[0];
+      if (!doc) {
+        if (!options.upsert) return { matchedCount: 0 };
+        doc = { _id: filter._id, ...(update.$setOnInsert || {}) };
+        docs.set(doc._id, doc);
+      }
+      Object.assign(doc, update.$set || {});
+      for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
+      return { matchedCount: 1 };
+    },
+  };
+}
+
+const OWNER = 10;
+const USER = 20;
+const GOOD_KEY = "AIzaGoodKey1234567890123456789012345";
+const SECOND_KEY = "AIzaSecondKey12345678901234567890123";
+const BAD_KEY = "AIzaBadKey123456789012345678901234567";
+
+function jsonResponse(status, body) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
+}
+
+function setup({ gemini } = {}) {
+  const bot = new BotConstructor("1:test", { disableLoading: true });
+  const calls = [];
+  bot.api = async (method, payload) => {
+    calls.push({ method, payload });
+    return { message_id: calls.length };
+  };
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    const key = init.headers["x-goog-api-key"];
+    requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
+    if (url.includes("/models?")) {
+      return key === BAD_KEY
+        ? jsonResponse(400, { error: { message: "API key not valid", details: [{ reason: "API_KEY_INVALID" }] } })
+        : jsonResponse(200, { models: [] });
+    }
+    return (gemini || (() => jsonResponse(200, {
+      candidates: [{ content: { parts: [{ text: "**Salom!** Qanday yordam bera olaman?" }] } }],
+      usageMetadata: { totalTokenCount: 12 },
+    })))(key, url);
+  };
+  const db = { AiKeys: fakeCollection(), AiUsers: fakeCollection(), AiSettings: fakeCollection() };
+  const controls = registerAiChat(bot, {
+    doc: { _id: 1, ownerId: OWNER, username: "ai_bot" },
+    ...db,
+    encryptSecret: (value) => `enc:${value}`,
+    decryptSecret: (value) => value.replace(/^enc:/, ""),
+    fetchImpl,
+  });
+  const say = (from, text) => bot.processUpdate({
+    message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
+  });
+  const press = (from, data) => bot.processUpdate({
+    callback_query: { id: "cb", from: { id: from }, message: { chat: { id: from, type: "private" }, message_id: 5 }, data },
+  });
+  return { bot, calls, requests, db, controls, say, press };
+}
+
+async function addKeys(h, text) {
+  await h.press(OWNER, "aik:add");
+  await h.say(OWNER, text);
+}
+
+test("ai-chat bot type is registered with a price", () => {
+  assert.equal(BOT_TYPES["ai-chat"].module, "ai-chat");
+  assert.equal(getBillingSettings({}).prices["ai-chat"].enabled, true);
+});
+
+test("owner adds unlimited Gemini keys from the admin panel; invalid ones are rejected", async () => {
+  const h = setup();
+  await addKeys(h, `${GOOD_KEY}\n${SECOND_KEY}\n${BAD_KEY}\n${GOOD_KEY}`);
+  const keys = [...h.db.AiKeys.docs.values()];
+  assert.equal(keys.length, 2);
+  assert.ok(keys.every((key) => key.keyEncrypted.startsWith("enc:")), "keys are stored encrypted");
+  assert.ok(keys.every((key) => !JSON.stringify(key).includes(`"${GOOD_KEY}"`)));
+  assert.ok(h.calls.some((c) => c.method === "deleteMessage"), "message with the key is deleted");
+  const report = h.calls.filter((c) => c.method === "sendMessage").pop().payload.text;
+  assert.match(report, /Qo'shildi: <b>2<\/b>/);
+  assert.match(report, /Yaroqsiz/);
+});
+
+test("non-owners cannot open the AI admin section", async () => {
+  const h = setup();
+  await h.press(USER, "aik:add");
+  await h.say(USER, GOOD_KEY);
+  assert.equal(h.db.AiKeys.docs.size, 0);
+  assert.ok(h.calls.some((c) => c.method === "answerCallbackQuery" && c.payload.show_alert));
+});
+
+test("users chat with Gemini and history is kept between messages", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Salom");
+  const answer = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).pop();
+  assert.match(answer.payload.text, /<b>Salom!<\/b>/);
+  assert.equal(answer.payload.parse_mode, "HTML");
+  await h.say(USER, "Ikkinchi savol");
+  const last = h.requests.filter((r) => r.url.includes("generateContent")).pop();
+  assert.deepEqual(last.body.contents.map((c) => c.role), ["user", "model", "user"]);
+  assert.equal(last.body.systemInstruction.parts[0].text.length > 0, true);
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.equal(user.total, 2);
+  await h.say(USER, "/new");
+  assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
+});
+
+test("rate-limited keys rotate to the next key and invalid keys are disabled", async () => {
+  const h = setup({
+    gemini: (key) => key === GOOD_KEY
+      ? jsonResponse(429, { error: { message: "Quota exceeded", status: "RESOURCE_EXHAUSTED" } })
+      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: "OK" }] } }] }),
+  });
+  await addKeys(h, `${GOOD_KEY}\n${SECOND_KEY}`);
+  await h.say(USER, "Savol");
+  const answer = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).pop();
+  assert.equal(answer.payload.text, "OK");
+  const keys = [...h.db.AiKeys.docs.values()];
+  const limited = keys.find((k) => k.mask.startsWith("AIzaGo"));
+  assert.ok(new Date(limited.cooldownUntil) > new Date(), "429 key is cooling down");
+
+  const h2 = setup({
+    gemini: () => jsonResponse(400, { error: { message: "API key expired", details: [{ reason: "API_KEY_INVALID" }] } }),
+  });
+  await addKeys(h2, GOOD_KEY);
+  await h2.say(USER, "Savol");
+  assert.equal([...h2.db.AiKeys.docs.values()][0].active, false);
+  assert.ok(h2.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER && /token o'chirildi/.test(c.payload.text)));
+});
+
+test("without keys users get a friendly message and the owner is alerted", async () => {
+  const h = setup();
+  await h.say(USER, "Salom");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /sozlanmagan/.test(c.payload.text)));
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER && /token qo'shilmagan/.test(c.payload.text)));
+});
+
+test("daily limit stops extra requests", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 1 } }, { upsert: true });
+  await h.say(USER, "Bir");
+  await h.say(USER, "Ikki");
+  assert.equal(h.requests.filter((r) => r.url.includes("generateContent")).length, 1);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").pop().payload.text, /limit tugadi/);
+});
+
+test("markdown answers become safe Telegram HTML and long answers are split", () => {
+  const { markdownToHtml, splitMessage, trimHistory } = registerAiChat;
+  assert.equal(markdownToHtml("**a** <b> `x<y` *i*"), "<b>a</b> &lt;b&gt; <code>x&lt;y</code> <i>i</i>");
+  assert.equal(markdownToHtml("```js\nif (a < b) {}\n```"), "<pre>if (a &lt; b) {}</pre>");
+  const parts = splitMessage("a".repeat(5000) + "\n\n" + "b".repeat(100));
+  assert.ok(parts.every((part) => part.length <= 3900));
+  assert.equal(parts.join("").replace(/\s/g, "").length, 5100);
+  const history = trimHistory([{ role: "model", text: "x" }, { role: "user", text: "y" }]);
+  assert.equal(history[0].role, "user");
+});

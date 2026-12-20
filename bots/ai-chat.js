@@ -1,0 +1,790 @@
+"use strict";
+
+/**
+ * AI Chat bot: foydalanuvchilar Google Gemini bilan suhbatlashadi.
+ *
+ * Gemini API tokenlari .env orqali emas, bot egasining admin paneli orqali
+ * qo'shiladi (cheksiz). Tokenlar shifrlangan holda saqlanadi va navbat bilan
+ * (round-robin) ishlatiladi: limiti tugagan token vaqtincha chetga olinadi,
+ * yaroqsiz token avtomatik o'chiriladi va bot egasiga xabar beriladi.
+ */
+
+const crypto = require("node:crypto");
+
+const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_MODEL = "gemini-2.5-flash";
+const MODEL_PRESETS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"];
+const DEFAULT_SYSTEM_PROMPT =
+  "Sen foydali, aniq va do'stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, " +
+  "o'sha tilda javob ber. Javoblarni qisqa va tushunarli qil.";
+const LIMIT_PRESETS = [0, 10, 20, 50, 100, 200];
+const HISTORY_MESSAGES = 20;
+const HISTORY_CHARS = 12_000;
+const MAX_INPUT_CHARS = 4000;
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 60_000;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
+const SERVER_ERROR_COOLDOWN_MS = 15_000;
+const MAX_KEY_ATTEMPTS = 5;
+const TELEGRAM_CHUNK = 3900;
+const KEYS_PAGE_SIZE = 8;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const esc = (value) =>
+  String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const keyHash = (key) => crypto.createHash("sha256").update(key).digest("hex");
+const maskKey = (key) => `${key.slice(0, 6)}…${key.slice(-4)}`;
+const tashkentDay = (date = new Date()) =>
+  new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(date);
+
+/** Gemini javobidagi Markdown'ni Telegram HTML'iga aylantiradi. */
+function markdownToHtml(markdown) {
+  const blocks = [];
+  let text = String(markdown || "").replace(/```[\w+-]*\n?([\s\S]*?)```/g, (_match, code) => {
+    blocks.push(`<pre>${esc(code.replace(/\n$/, ""))}</pre>`);
+    return `\u0000${blocks.length - 1}\u0000`;
+  });
+  text = esc(text)
+    .replace(/`([^`\n]+)`/g, (_match, code) => `<code>${code}</code>`)
+    .replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+    .replace(/__([^_\n]+)__/g, "<u>$1</u>")
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>")
+    .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
+    .replace(/^\s*[-*]\s+/gm, "• ");
+  return text.replace(/\u0000(\d+)\u0000/g, (_match, index) => blocks[Number(index)]);
+}
+
+/** Uzun javobni Telegram chegarasiga sig'adigan bo'laklarga ajratadi. */
+function splitMessage(text, size = TELEGRAM_CHUNK) {
+  const chunks = [];
+  let rest = String(text || "");
+  while (rest.length > size) {
+    let cut = rest.lastIndexOf("\n\n", size);
+    if (cut < size / 2) cut = rest.lastIndexOf("\n", size);
+    if (cut < size / 2) cut = rest.lastIndexOf(" ", size);
+    if (cut < size / 2) cut = size;
+    // Kod bloki o'rtasidan kesilmasin.
+    const fences = (rest.slice(0, cut).match(/```/g) || []).length;
+    if (fences % 2 === 1) {
+      const open = rest.lastIndexOf("```", cut);
+      if (open > 0) cut = open;
+    }
+    chunks.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.length ? chunks : [""];
+}
+
+/** Tarixni oxirgi xabarlar va belgi chegarasi bo'yicha qisqartiradi. */
+function trimHistory(history) {
+  let list = (Array.isArray(history) ? history : []).slice(-HISTORY_MESSAGES);
+  let total = list.reduce((sum, item) => sum + String(item.text || "").length, 0);
+  while (list.length > 2 && total > HISTORY_CHARS) {
+    total -= String(list[0].text || "").length;
+    list = list.slice(1);
+  }
+  // Gemini suhbati foydalanuvchi xabari bilan boshlanishi kerak.
+  while (list.length && list[0].role !== "user") list = list.slice(1);
+  return list;
+}
+
+class GeminiError extends Error {
+  constructor(message, { status = 0, reason = "", kind = "fatal" } = {}) {
+    super(message);
+    this.status = status;
+    this.reason = reason;
+    this.kind = kind; // rate | invalid | retry | model | fatal | blocked
+  }
+}
+
+function classifyGeminiError(status, body) {
+  const error = body?.error || {};
+  const message = String(error.message || `HTTP ${status}`);
+  const reason = String(
+    (error.details || []).find((detail) => detail?.reason)?.reason || error.status || "",
+  );
+  if (status === 429 || reason === "RESOURCE_EXHAUSTED") {
+    return new GeminiError(message, { status, reason, kind: "rate" });
+  }
+  if (
+    status === 401 || status === 403 ||
+    /API_KEY_INVALID|API key not valid|API_KEY_SERVICE_BLOCKED|PERMISSION_DENIED|expired/i.test(`${reason} ${message}`)
+  ) {
+    return new GeminiError(message, { status, reason, kind: "invalid" });
+  }
+  if (status === 404) return new GeminiError(message, { status, reason, kind: "model" });
+  if (status >= 500 || status === 408) return new GeminiError(message, { status, reason, kind: "retry" });
+  return new GeminiError(message, { status, reason, kind: "fatal" });
+}
+
+async function geminiRequest(fetchImpl, path, key, { method = "POST", body } = {}) {
+  let response;
+  try {
+    response = await fetchImpl(`${GEMINI_BASE_URL}/${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" });
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) throw classifyGeminiError(response.status, data);
+  return data;
+}
+
+function registerAiChat(bot, {
+  doc,
+  AiKeys,
+  AiUsers,
+  AiSettings,
+  encryptSecret = (value) => value,
+  decryptSecret = (value) => value,
+  fetchImpl = (...args) => fetch(...args),
+}) {
+  if (!AiKeys || !AiUsers || !AiSettings) {
+    throw new Error("AI Chat bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
+  }
+  const ownerId = Number(doc.ownerId);
+  const states = new Map();
+  const inFlight = new Set();
+  let lastOwnerAlert = 0;
+  let settingsCache = { at: 0, value: null };
+
+  const isOwner = (ctx) => Number(ctx.from?.id) === ownerId;
+  const html = (reply_markup) => ({
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    ...(reply_markup ? { reply_markup } : {}),
+  });
+
+  async function getSettings() {
+    if (settingsCache.value && Date.now() - settingsCache.at < 15_000) return settingsCache.value;
+    const stored = (await AiSettings.findOne({ _id: "main" })) || {};
+    settingsCache = {
+      at: Date.now(),
+      value: {
+        model: stored.model || DEFAULT_MODEL,
+        systemPrompt: typeof stored.systemPrompt === "string" ? stored.systemPrompt : DEFAULT_SYSTEM_PROMPT,
+        dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
+      },
+    };
+    return settingsCache.value;
+  }
+  async function saveSettings(changes) {
+    await AiSettings.updateOne({ _id: "main" }, { $set: changes }, { upsert: true });
+    settingsCache.at = 0;
+  }
+
+  async function alertOwner(text) {
+    if (Date.now() - lastOwnerAlert < 10 * 60_000) return;
+    lastOwnerAlert = Date.now();
+    await bot.sendMessage(ownerId, text, html({
+      inline_keyboard: [[{ text: "🔑 API tokenlar", callback_data: "aik:keys:0" }]],
+    })).catch(() => {});
+  }
+
+  /* ---------- Tokenlar ---------- */
+  async function addKey(raw) {
+    const key = String(raw || "").trim();
+    if (!/^[A-Za-z0-9_.\-]{20,200}$/.test(key)) return { status: "format" };
+    const hash = keyHash(key);
+    if (await AiKeys.findOne({ hash })) return { status: "duplicate", mask: maskKey(key) };
+    try {
+      await geminiRequest(fetchImpl, "models?pageSize=1", key, { method: "GET" });
+    } catch (error) {
+      if (error.kind === "invalid" || error.status === 400) {
+        return { status: "invalid", mask: maskKey(key), error: error.message };
+      }
+      // Limit yoki tarmoq xatosi tokenning o'zi yaroqsizligini anglatmaydi.
+    }
+    await AiKeys.insertOne({
+      _id: crypto.randomBytes(6).toString("hex"),
+      hash,
+      keyEncrypted: encryptSecret(key),
+      mask: maskKey(key),
+      active: true,
+      uses: 0,
+      fails: 0,
+      lastUsedAt: new Date(0),
+      cooldownUntil: null,
+      disabledReason: null,
+      addedAt: new Date(),
+    });
+    return { status: "added", mask: maskKey(key) };
+  }
+
+  async function usableKeys() {
+    const now = Date.now();
+    const keys = await AiKeys.find({ active: true }).toArray();
+    return keys
+      .filter((key) => !key.cooldownUntil || new Date(key.cooldownUntil).getTime() <= now)
+      .sort((left, right) => new Date(left.lastUsedAt || 0) - new Date(right.lastUsedAt || 0));
+  }
+
+  /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
+  async function generate(contents) {
+    const settings = await getSettings();
+    const keys = await usableKeys();
+    if (!keys.length) {
+      const total = await AiKeys.countDocuments({});
+      throw new GeminiError("Ishlaydigan API token yo'q.", { kind: total ? "busy" : "nokeys" });
+    }
+    const body = {
+      contents,
+      ...(settings.systemPrompt ? { systemInstruction: { parts: [{ text: settings.systemPrompt }] } } : {}),
+    };
+    let lastError = null;
+    for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {
+      let key;
+      try {
+        key = decryptSecret(keyDoc.keyEncrypted);
+      } catch {
+        await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { active: false, disabledReason: "Shifrni ochib bo'lmadi" } });
+        continue;
+      }
+      await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } });
+      try {
+        const data = await geminiRequest(
+          fetchImpl,
+          `models/${encodeURIComponent(settings.model)}:generateContent`,
+          key,
+          { body },
+        );
+        await AiKeys.updateOne({ _id: keyDoc._id }, { $inc: { uses: 1 }, $set: { lastError: null } });
+        const candidate = data?.candidates?.[0];
+        const text = (candidate?.content?.parts || [])
+          .filter((part) => typeof part.text === "string" && !part.thought)
+          .map((part) => part.text)
+          .join("")
+          .trim();
+        if (!text) {
+          const reason = data?.promptFeedback?.blockReason || candidate?.finishReason || "";
+          throw new GeminiError(`Bo'sh javob (${reason})`, { kind: "blocked", reason });
+        }
+        return { text, tokens: Number(data?.usageMetadata?.totalTokenCount) || 0 };
+      } catch (error) {
+        if (!(error instanceof GeminiError)) throw error;
+        lastError = error;
+        if (error.kind === "rate") {
+          await AiKeys.updateOne({ _id: keyDoc._id }, {
+            $set: { cooldownUntil: new Date(Date.now() + RATE_LIMIT_COOLDOWN_MS), lastError: "Limit tugadi" },
+            $inc: { fails: 1 },
+          });
+          continue;
+        }
+        if (error.kind === "invalid") {
+          await AiKeys.updateOne({ _id: keyDoc._id }, {
+            $set: { active: false, disabledReason: error.message.slice(0, 200), lastError: "Yaroqsiz" },
+            $inc: { fails: 1 },
+          });
+          await alertOwner(
+            `⚠️ <b>Gemini API token o'chirildi</b>\n<code>${esc(keyDoc.mask)}</code> yaroqsiz: ${esc(error.message.slice(0, 200))}`,
+          );
+          continue;
+        }
+        if (error.kind === "retry") {
+          await AiKeys.updateOne({ _id: keyDoc._id }, {
+            $set: { cooldownUntil: new Date(Date.now() + SERVER_ERROR_COOLDOWN_MS), lastError: error.message.slice(0, 200) },
+            $inc: { fails: 1 },
+          });
+          continue;
+        }
+        throw error; // model / blocked / fatal — boshqa token bilan ham natija bir xil.
+      }
+    }
+    throw lastError || new GeminiError("Barcha tokenlar band.", { kind: "busy" });
+  }
+
+  /* ---------- Foydalanuvchi suhbati ---------- */
+  async function typingLoop(chatId, stopSignal) {
+    while (!stopSignal.stopped) {
+      await bot.api("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+      for (let waited = 0; waited < 4500 && !stopSignal.stopped; waited += 250) await sleep(250);
+    }
+  }
+
+  async function sendAnswer(chatId, text) {
+    for (const chunk of splitMessage(text)) {
+      try {
+        await bot.sendMessage(chatId, markdownToHtml(chunk), html());
+      } catch (error) {
+        if (error.error_code !== 400) throw error;
+        await bot.sendMessage(chatId, chunk, { link_preview_options: { is_disabled: true } });
+      }
+    }
+  }
+
+  async function handleChat(ctx, { text, image }) {
+    const userId = ctx.from.id;
+    if (inFlight.has(userId)) {
+      await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
+      return;
+    }
+    const settings = await getSettings();
+    const today = tashkentDay();
+    const user = (await AiUsers.findOne({ _id: userId })) || {};
+    const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
+    if (settings.dailyLimit > 0 && usedToday >= settings.dailyLimit && userId !== ownerId) {
+      await ctx.reply(`🚫 Bugungi limit tugadi (${settings.dailyLimit} ta so'rov). Ertaga yana yozing.`);
+      return;
+    }
+
+    inFlight.add(userId);
+    const typing = { stopped: false };
+    const typingDone = typingLoop(ctx.chat.id, typing);
+    try {
+      const history = trimHistory(user.history);
+      const parts = [];
+      if (image) parts.push({ inline_data: { mime_type: image.mimeType, data: image.data } });
+      parts.push({ text: text || "Bu rasmda nima bor? Batafsil tushuntir." });
+      const contents = [
+        ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
+        { role: "user", parts },
+      ];
+      let result;
+      try {
+        result = await generate(contents);
+      } catch (error) {
+        typing.stopped = true;
+        await ctx.reply(userErrorText(error));
+        if (error.kind === "nokeys" || error.kind === "busy" || error.kind === "model") {
+          await alertOwner(ownerErrorText(error, settings));
+        }
+        return;
+      }
+      typing.stopped = true;
+      await sendAnswer(ctx.chat.id, result.text);
+      const stored = image ? `[rasm] ${text || ""}`.trim() : text;
+      await AiUsers.updateOne(
+        { _id: userId },
+        {
+          $set: {
+            history: trimHistory([...history, { role: "user", text: stored }, { role: "model", text: result.text }]),
+            day: today,
+            todayCount: usedToday + 1,
+            firstName: ctx.from.first_name || "",
+            username: ctx.from.username || null,
+            lastAt: new Date(),
+          },
+          $inc: { total: 1, tokens: result.tokens },
+          $setOnInsert: { firstAt: new Date() },
+        },
+        { upsert: true },
+      );
+      await AiSettings.updateOne(
+        { _id: `day:${today}` },
+        { $inc: { requests: 1, tokens: result.tokens } },
+        { upsert: true },
+      );
+    } finally {
+      typing.stopped = true;
+      inFlight.delete(userId);
+      await typingDone;
+    }
+  }
+
+  function userErrorText(error) {
+    if (error.kind === "nokeys") return "⚠️ Bot hali sozlanmagan. Birozdan so'ng qayta urinib ko'ring.";
+    if (error.kind === "busy" || error.kind === "rate" || error.kind === "retry") {
+      return "⏳ Hozir so'rovlar juda ko'p. Bir daqiqadan so'ng qayta yozing.";
+    }
+    if (error.kind === "blocked") return "🚫 Bu so'rovga javob berib bo'lmadi. Savolni boshqacha yozib ko'ring.";
+    return "❌ Javob olishda xatolik yuz berdi. Keyinroq qayta urinib ko'ring.";
+  }
+
+  function ownerErrorText(error, settings) {
+    if (error.kind === "nokeys") return "⚠️ <b>AI Chat</b>: hech qanday Gemini API token qo'shilmagan. Foydalanuvchilar javob ololmayapti.";
+    if (error.kind === "model") return `⚠️ <b>AI Chat</b>: <code>${esc(settings.model)}</code> modeli topilmadi. Admin paneldan modelni o'zgartiring.`;
+    return "⚠️ <b>AI Chat</b>: barcha Gemini API tokenlarning limiti tugadi yoki ular o'chirilgan. Yangi token qo'shing.";
+  }
+
+  async function downloadPhoto(fileId) {
+    const file = await bot.api("getFile", { file_id: fileId });
+    if (file.file_size && file.file_size > MAX_PHOTO_BYTES) return null;
+    const buffer = await bot.downloadFile(file.file_path);
+    if (buffer.length > MAX_PHOTO_BYTES) return null;
+    const mimeType = /\.png$/i.test(file.file_path) ? "image/png" : /\.webp$/i.test(file.file_path) ? "image/webp" : "image/jpeg";
+    return { mimeType, data: Buffer.from(buffer).toString("base64") };
+  }
+
+  /* ---------- Admin: AI sozlamalari ---------- */
+  async function aiPanel() {
+    const settings = await getSettings();
+    const keys = await AiKeys.find({}).toArray();
+    const now = Date.now();
+    const active = keys.filter((key) => key.active).length;
+    const cooling = keys.filter((key) => key.active && key.cooldownUntil && new Date(key.cooldownUntil).getTime() > now).length;
+    const day = (await AiSettings.findOne({ _id: `day:${tashkentDay()}` })) || {};
+    const text =
+      "🤖 <b>AI Chat sozlamalari</b>\n\n" +
+      `🔑 API tokenlar: <b>${keys.length}</b> (faol ${active}${cooling ? `, kutishda ${cooling}` : ""}, o'chgan ${keys.length - active})\n` +
+      `🧠 Model: <code>${esc(settings.model)}</code>\n` +
+      `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
+      `📝 Tizim ko'rsatmasi: <b>${settings.systemPrompt ? (settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? "standart" : "maxsus") : "o'chirilgan"}</b>\n` +
+      `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
+      (keys.length ? "" : "\n\n⚠️ Bot ishlashi uchun kamida bitta Gemini API token qo'shing.");
+    return {
+      text,
+      markup: {
+        inline_keyboard: [
+          [
+            { text: `🔑 API tokenlar (${keys.length})`, callback_data: "aik:keys:0" },
+            { text: "➕ Token qo'shish", callback_data: "aik:add" },
+          ],
+          [
+            { text: "🧠 Model", callback_data: "aik:model" },
+            { text: "📏 Kunlik limit", callback_data: "aik:limit" },
+          ],
+          [
+            { text: "📝 Tizim ko'rsatmasi", callback_data: "aik:prompt" },
+            { text: "📊 AI statistika", callback_data: "aik:stats" },
+          ],
+          [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
+        ],
+      },
+    };
+  }
+
+  function keyStatus(key) {
+    if (!key.active) return "🔴";
+    if (key.cooldownUntil && new Date(key.cooldownUntil).getTime() > Date.now()) return "⏳";
+    return "🟢";
+  }
+
+  async function keysPanel(page) {
+    const keys = await AiKeys.find({}).sort({ addedAt: 1 }).toArray();
+    const pages = Math.max(1, Math.ceil(keys.length / KEYS_PAGE_SIZE));
+    page = Math.min(Math.max(0, page), pages - 1);
+    const list = keys.slice(page * KEYS_PAGE_SIZE, (page + 1) * KEYS_PAGE_SIZE);
+    const rows = list.map((key) => [{
+      text: `${keyStatus(key)} ${key.mask} · ${key.uses || 0} so'rov`,
+      callback_data: `aik:k:${key._id}`,
+    }]);
+    if (pages > 1) {
+      rows.push([
+        ...(page > 0 ? [{ text: "◀️", callback_data: `aik:keys:${page - 1}` }] : []),
+        { text: `${page + 1}/${pages}`, callback_data: `aik:keys:${page}` },
+        ...(page < pages - 1 ? [{ text: "▶️", callback_data: `aik:keys:${page + 1}` }] : []),
+      ]);
+    }
+    rows.push([{ text: "➕ Token qo'shish", callback_data: "aik:add" }]);
+    rows.push([{ text: "⬅️ Orqaga", callback_data: "aik:home" }]);
+    return {
+      text: keys.length
+        ? `🔑 <b>Gemini API tokenlar: ${keys.length}</b>\n\n🟢 faol · ⏳ limit tugagan, kutishda · 🔴 o'chirilgan\n\nBoshqarish uchun tokenni tanlang.`
+        : "🔑 Hali API token qo'shilmagan.\n\nGemini API tokenini https://aistudio.google.com/apikey sahifasidan oling.",
+      markup: { inline_keyboard: rows },
+    };
+  }
+
+  async function keyPanel(id) {
+    const key = await AiKeys.findOne({ _id: id });
+    if (!key) return keysPanel(0);
+    const cooling = key.cooldownUntil && new Date(key.cooldownUntil).getTime() > Date.now();
+    return {
+      text:
+        `🔑 <b>Token</b> <code>${esc(key.mask)}</code>\n\n` +
+        `Holat: <b>${key.active ? (cooling ? "limit tugagan, kutishda" : "faol") : "o'chirilgan"}</b>\n` +
+        `So'rovlar: <b>${key.uses || 0}</b> · Xatolar: <b>${key.fails || 0}</b>\n` +
+        (key.disabledReason ? `Sabab: ${esc(key.disabledReason)}\n` : "") +
+        (key.lastError ? `Oxirgi xato: ${esc(key.lastError)}\n` : "") +
+        `Qo'shilgan: ${new Date(key.addedAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })}`,
+      markup: {
+        inline_keyboard: [
+          [
+            key.active
+              ? { text: "⏸ O'chirish", callback_data: `aik:off:${key._id}` }
+              : { text: "✅ Yoqish", callback_data: `aik:on:${key._id}` },
+            { text: "🗑 Tokenni o'chirish", callback_data: `aik:del:${key._id}` },
+          ],
+          [{ text: "⬅️ Orqaga", callback_data: "aik:keys:0" }],
+        ],
+      },
+    };
+  }
+
+  async function statsPanel() {
+    const days = [];
+    for (let index = 0; index < 7; index++) {
+      const day = tashkentDay(new Date(Date.now() - index * 86_400_000));
+      const record = (await AiSettings.findOne({ _id: `day:${day}` })) || {};
+      days.push({ day, requests: record.requests || 0, tokens: record.tokens || 0 });
+    }
+    const today = tashkentDay();
+    const users = await AiUsers.countDocuments({});
+    const activeToday = await AiUsers.countDocuments({ day: today });
+    const top = await AiUsers.find({}).sort({ total: -1 }).limit(5).toArray();
+    const week = days.reduce((sum, item) => sum + item.requests, 0);
+    return {
+      text:
+        "📊 <b>AI statistika</b>\n\n" +
+        `👥 AI'dan foydalanganlar: <b>${users}</b> (bugun ${activeToday})\n` +
+        `💬 Bugun: <b>${days[0].requests}</b> so'rov · ${days[0].tokens.toLocaleString("uz-UZ")} token\n` +
+        `📅 7 kun: <b>${week}</b> so'rov\n\n` +
+        days.map((item) => `${item.day.slice(5)} — ${item.requests}`).join("\n") +
+        (top.length
+          ? "\n\n🏆 <b>Eng faollar:</b>\n" +
+            top.map((user, index) =>
+              `${index + 1}. ${esc(user.firstName || user.username || user._id)} — ${user.total || 0}`).join("\n")
+          : ""),
+      markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "aik:home" }]] },
+    };
+  }
+
+  /* ---------- Buyruqlar ---------- */
+  bot.command("start", async (ctx) => {
+    if (ctx.chat?.type !== "private") return;
+    await ctx.reply(
+      bot.config?.welcome ||
+        "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
+          "Istalgan savolingizni yozing yoki rasm yuboring — javob beraman.\n" +
+          "🆕 Yangi suhbat: /new",
+    );
+  });
+
+  bot.command("new", async (ctx) => {
+    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
+    await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
+  });
+
+  bot.command("help", async (ctx) => {
+    await ctx.reply(
+      "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
+        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new bosing.",
+    );
+  });
+
+  /* ---------- Admin tugmalari ---------- */
+  bot.onCallbackData(/^aik:/, async (ctx) => {
+    if (!isOwner(ctx)) {
+      await ctx.answer({ text: "Bu bo'lim faqat bot egasi uchun.", show_alert: true });
+      return;
+    }
+    const [, action, arg] = ctx.text.split(":");
+    const show = async (panel) => {
+      try {
+        await ctx.edit(panel.text, html(panel.markup));
+      } catch (error) {
+        if (!/not modified/i.test(error.message)) await ctx.reply(panel.text, html(panel.markup));
+      }
+    };
+    switch (action) {
+      case "home":
+        states.delete(ctx.from.id);
+        await ctx.answer();
+        await show(await aiPanel());
+        return;
+      case "keys":
+        await ctx.answer();
+        await show(await keysPanel(Number(arg) || 0));
+        return;
+      case "k":
+        await ctx.answer();
+        await show(await keyPanel(arg));
+        return;
+      case "on":
+      case "off":
+        await AiKeys.updateOne({ _id: arg }, {
+          $set: action === "on"
+            ? { active: true, disabledReason: null, cooldownUntil: null }
+            : { active: false, disabledReason: "Admin tomonidan o'chirildi" },
+        });
+        await ctx.answer({ text: action === "on" ? "Token yoqildi" : "Token o'chirildi" });
+        await show(await keyPanel(arg));
+        return;
+      case "del":
+        await ctx.answer();
+        await show({
+          text: "❗ Bu token butunlay o'chirilsinmi?",
+          markup: {
+            inline_keyboard: [[
+              { text: "🗑 Ha, o'chirish", callback_data: `aik:delok:${arg}` },
+              { text: "⬅️ Yo'q", callback_data: `aik:k:${arg}` },
+            ]],
+          },
+        });
+        return;
+      case "delok":
+        await AiKeys.deleteOne({ _id: arg });
+        await ctx.answer({ text: "Token o'chirildi" });
+        await show(await keysPanel(0));
+        return;
+      case "add":
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "keys" });
+        await ctx.reply(
+          "🔑 <b>Gemini API token qo'shish</b>\n\n" +
+            "Tokenni https://aistudio.google.com/apikey sahifasidan oling va shu yerga yuboring.\n" +
+            "Bir xabarda bir nechta tokenni (har birini yangi qatorda) yuborish mumkin — soni cheklanmagan.\n\n" +
+            "Xavfsizlik uchun token yuborilgan xabar o'chiriladi.\nBekor qilish: /cancel",
+          html(),
+        );
+        return;
+      case "model": {
+        await ctx.answer();
+        const settings = await getSettings();
+        await show({
+          text: `🧠 <b>Model</b>\n\nHozirgi: <code>${esc(settings.model)}</code>\n\nRo'yxatdan tanlang yoki «✏️ Boshqa model» orqali nomini yozing.`,
+          markup: {
+            inline_keyboard: [
+              ...MODEL_PRESETS.map((model) => [{
+                text: `${model === settings.model ? "• " : ""}${model}`,
+                callback_data: `aik:m:${model}`,
+              }]),
+              [{ text: "✏️ Boshqa model", callback_data: "aik:mcustom" }],
+              [{ text: "⬅️ Orqaga", callback_data: "aik:home" }],
+            ],
+          },
+        });
+        return;
+      }
+      case "m":
+        if (!MODEL_PRESETS.includes(arg)) return ctx.answer();
+        await saveSettings({ model: arg });
+        await ctx.answer({ text: `Model: ${arg}` });
+        await show(await aiPanel());
+        return;
+      case "mcustom":
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "model" });
+        await ctx.reply("Model nomini yuboring (masalan: <code>gemini-2.5-flash</code>).\nBekor qilish: /cancel", html());
+        return;
+      case "limit": {
+        const settings = await getSettings();
+        const next = LIMIT_PRESETS[(LIMIT_PRESETS.indexOf(settings.dailyLimit) + 1) % LIMIT_PRESETS.length];
+        await saveSettings({ dailyLimit: next });
+        await ctx.answer({ text: `Kunlik limit: ${next || "cheksiz"}` });
+        await show(await aiPanel());
+        return;
+      }
+      case "prompt": {
+        await ctx.answer();
+        const settings = await getSettings();
+        states.set(ctx.from.id, { type: "prompt" });
+        await ctx.reply(
+          "📝 <b>Tizim ko'rsatmasi</b> — AI'ning xulq-atvori (masalan: «Sen matematika o'qituvchisisan»).\n\n" +
+            `Hozirgi:\n<blockquote>${esc(settings.systemPrompt || "o'chirilgan")}</blockquote>\n\n` +
+            "Yangi matnni yuboring (4000 belgigacha).\nBekor qilish: /cancel",
+          html({
+            inline_keyboard: [[
+              { text: "♻️ Standart", callback_data: "aik:pdefault" },
+              { text: "⛔ O'chirish", callback_data: "aik:poff" },
+            ]],
+          }),
+        );
+        return;
+      }
+      case "pdefault":
+      case "poff":
+        states.delete(ctx.from.id);
+        await saveSettings({ systemPrompt: action === "pdefault" ? DEFAULT_SYSTEM_PROMPT : "" });
+        await ctx.answer({ text: "Saqlandi" });
+        await show(await aiPanel());
+        return;
+      case "stats":
+        await ctx.answer();
+        await show(await statsPanel());
+        return;
+      default:
+        await ctx.answer();
+    }
+  });
+
+  /* ---------- Xabarlar ---------- */
+  bot.onUpdate("message", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
+    if (!state) return;
+    const text = (ctx.message.text || "").trim();
+    if (!text || text.startsWith("/")) return;
+    ctx.handled = true;
+
+    if (state.type === "keys") {
+      states.delete(ctx.from.id);
+      await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: ctx.message.message_id }).catch(() => {});
+      const candidates = [...new Set(text.split(/[\s,;]+/).filter(Boolean))].slice(0, 100);
+      const results = [];
+      for (const candidate of candidates) results.push(await addKey(candidate));
+      const count = (status) => results.filter((result) => result.status === status).length;
+      const lines = [
+        `✅ Qo'shildi: <b>${count("added")}</b>`,
+        ...(count("duplicate") ? [`♻️ Avval qo'shilgan: ${count("duplicate")}`] : []),
+        ...(count("invalid") ? [`❌ Yaroqsiz: ${results.filter((r) => r.status === "invalid").map((r) => `<code>${esc(r.mask)}</code>`).join(", ")}`] : []),
+        ...(count("format") ? [`⚠️ Token emas: ${count("format")}`] : []),
+      ];
+      const panel = await keysPanel(0);
+      await ctx.reply(`🔑 <b>Natija</b>\n\n${lines.join("\n")}`, html(panel.markup));
+      return;
+    }
+    if (state.type === "model") {
+      if (!/^[\w.\-]{3,80}$/.test(text)) {
+        await ctx.reply("Model nomi noto'g'ri. Masalan: gemini-2.5-flash");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await saveSettings({ model: text.replace(/^models\//, "") });
+      const panel = await aiPanel();
+      await ctx.reply(`✅ Model saqlandi.\n\n${panel.text}`, html(panel.markup));
+      return;
+    }
+    if (state.type === "prompt") {
+      if (text.length > 4000) {
+        await ctx.reply("Matn 4000 belgidan oshmasin.");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await saveSettings({ systemPrompt: text });
+      const panel = await aiPanel();
+      await ctx.reply(`✅ Tizim ko'rsatmasi saqlandi.\n\n${panel.text}`, html(panel.markup));
+    }
+  });
+
+  bot.onText(/[\s\S]+/, async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    const text = ctx.text.trim();
+    if (!text || text.startsWith("/")) return;
+    if (text.length > MAX_INPUT_CHARS) {
+      await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    await handleChat(ctx, { text });
+  });
+
+  bot.onPhoto(async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    const photo = ctx.message.photo[ctx.message.photo.length - 1];
+    let image;
+    try {
+      image = await downloadPhoto(photo.file_id);
+    } catch (error) {
+      console.error(`@${doc.username} rasmni yuklab bo'lmadi:`, error.message);
+    }
+    if (!image) {
+      await ctx.reply("Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring).");
+      return;
+    }
+    await handleChat(ctx, { text: (ctx.message.caption || "").slice(0, MAX_INPUT_CHARS), image });
+  });
+
+  return {
+    async cancelPending(ctx) {
+      return states.delete(ctx?.from?.id);
+    },
+  };
+}
+
+module.exports = registerAiChat;
+module.exports.markdownToHtml = markdownToHtml;
+module.exports.splitMessage = splitMessage;
+module.exports.trimHistory = trimHistory;
+module.exports.classifyGeminiError = classifyGeminiError;
+module.exports.DEFAULT_MODEL = DEFAULT_MODEL;

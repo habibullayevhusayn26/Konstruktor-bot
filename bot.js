@@ -171,7 +171,7 @@ async function buildChild(doc) {
 
   const child = new BotConstructor(
     decrypt(doc.token),
-    { disableLoading: doc.type === "user-scheduler" },
+    { disableLoading: doc.type === "user-scheduler" || doc.type === "ai-chat" },
   );
   child.config = doc;
   const templateControls = generated.register(child, {
@@ -186,6 +186,9 @@ async function buildChild(doc) {
     JoinChats: ConstructorDb.collection(`join_chats_${doc._id}`),
     JoinRequests: ConstructorDb.collection(`join_requests_${doc._id}`),
     JoinSettings: ConstructorDb.collection(`join_settings_${doc._id}`),
+    AiKeys: ConstructorDb.collection(`ai_keys_${doc._id}`),
+    AiUsers: ConstructorDb.collection(`ai_users_${doc._id}`),
+    AiSettings: ConstructorDb.collection(`ai_settings_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
     decryptSecret: decrypt,
@@ -344,6 +347,8 @@ async function createBot(ownerId, botType, token) {
                   ? "Telegram akkauntingizni ulang va a'zo bo'lgan guruh/kanallarga postlarni jadval bilan yuboring."
                   : botType === "join-request"
                     ? "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi."
+                  : botType === "ai-chat"
+                    ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🆕 Yangi suhbat: /new"
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
     requiredChannel: null,
     banned: false,
@@ -786,6 +791,8 @@ const botPanel = (b) => [
           ? "Fayl yuborib nomi yoki rasmini o'zgartiring. MP3 uchun ijrochi va musiqa nomi ham tahrirlanadi."
           : b.type === "image-text"
             ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
+          : b.type === "ai-chat"
+            ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini API tokenlarini qo'shing (cheksiz). Foydalanuvchilar botga yozib AI bilan suhbatlashadi."
           : b.type === "join-request"
             ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
@@ -2619,6 +2626,8 @@ async function main() {
                         ? "✅ Telegram Qorovul Bot yaratildi. 3 kunlik bepul sinov boshlandi. Botni guruhga qo'shib administrator qiling va guruh egasi /claim buyrug'ini yuborsin."
                         : doc.type === "user-scheduler"
                           ? "✅ User Bot yaratildi. 3 kunlik bepul sinov boshlandi. Har bir foydalanuvchi /start yuborib, Mini App orqali o'z Telegram akkauntini ulashi mumkin."
+                        : doc.type === "ai-chat"
+                          ? "✅ AI Chat bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /admin → «🤖 AI sozlamalari» bo'limidan Gemini API tokenini qo'shing — shundan so'ng bot javob bera boshlaydi."
                         : doc.type === "join-request"
                           ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",

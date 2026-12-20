@@ -52,6 +52,11 @@ const BOT_TYPES = Object.freeze({
     description: "Maxfiy va ommaviy kanal/guruhlarga kelgan qo'shilish so'rovlarini avtomatik yoki qo'lda qabul qiling.",
     module: "join-request",
   },
+  "ai-chat": {
+    label: "AI Chat bot — Gemini sun'iy intellekt",
+    description: "Foydalanuvchilar Google Gemini bilan suhbatlashadi. API tokenlar admin panel orqali cheksiz qo'shiladi.",
+    module: "ai-chat",
+  },
 });
 
 const generatedDirectory = path.join(__dirname, "generated");

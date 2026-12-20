@@ -11,6 +11,7 @@ const BOT_TYPES = [
   "guard",
   "user-scheduler",
   "join-request",
+  "ai-chat",
 ];
 
 const DEFAULT_BILLING_SETTINGS = Object.freeze({

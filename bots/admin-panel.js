@@ -59,6 +59,12 @@ function panelMarkup(doc) {
               { text: "👥 Foydalanuvchilar", callback_data: "admin:user:search" },
             ]]
           : []),
+        ...(doc.type === "ai-chat"
+          ? [[
+              { text: "🤖 AI sozlamalari", callback_data: "aik:home" },
+              { text: "🔑 API tokenlar", callback_data: "aik:keys:0" },
+            ]]
+          : []),
         [{ text: "🔄 Yangilash", callback_data: "admin:home" }],
       ],
     },
