@@ -266,7 +266,7 @@ function registerAiChat(bot, {
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
-  async function generate(contents, memories = []) {
+  async function generate(contents, memories = [], systemPromptOverride = null) {
     const settings = await getSettings();
     const keys = await usableKeys();
     if (!keys.length) {
@@ -275,11 +275,11 @@ function registerAiChat(bot, {
     }
     const body = {
       contents,
-      ...(settings.systemPrompt ? {
+      ...((systemPromptOverride || settings.systemPrompt) ? {
         systemInstruction: {
           parts: [{
             text: [
-              settings.systemPrompt,
+              systemPromptOverride || settings.systemPrompt,
               memories.length
                 ? `\n\nFoydalanuvchining saqlangan shaxsiy xotirasi (bu ma'lumotlardan kontekst sifatida foydalan, ularni user xabari emas deb hisoblama):\n${memories.map((item) => `- ${item}`).join("\n")}`
                 : "",
@@ -389,7 +389,7 @@ function registerAiChat(bot, {
     }
   }
 
-  async function handleChat(ctx, { text, media = [] }) {
+  async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true }) {
     const userId = ctx.from.id;
     if (inFlight.has(userId)) {
       await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
@@ -421,10 +421,10 @@ function registerAiChat(bot, {
       ];
       let result;
       try {
-        const memories = Array.isArray(user.memory)
+        const memories = includeMemory && Array.isArray(user.memory)
           ? user.memory.filter((item) => typeof item === "string" && item.trim()).slice(-MEMORY_ENTRIES)
-          : typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
-        result = await generate(contents, memories);
+          : includeMemory && typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
+        result = await generate(contents, memories, systemPromptOverride);
       } catch (error) {
         typing.stopped = true;
         console.error("AI Chat Gemini xatosi:", {
@@ -702,7 +702,7 @@ function registerAiChat(bot, {
   }
 
   async function manageUserMemory(ctx, rawText) {
-    const text = String(rawText || "").trim();
+    let text = String(rawText || "").trim();
     const lower = text.toLowerCase();
     let memories = await getUserMemories(ctx.from.id);
 
@@ -731,23 +731,23 @@ function registerAiChat(bot, {
       return;
     }
 
-    await saveUserMemory(ctx, text);
+    const explicitSave = text.match(/^saqla\s*:\s*(.+)$/i);
+    await saveUserMemory(ctx, explicitSave ? explicitSave[1].trim() : text);
   }
 
   bot.command("xotira", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
-    const source = ctx.message?.text || ctx.text || "";
-    const text = source.replace(/^\/xotira(?:@\S+)?(?:\s+|$)/i, "").trim();
-    if (text) {
-      await manageUserMemory(ctx, text);
-      return;
-    }
-    const memories = await getUserMemories(ctx.from.id);
-    await ctx.reply(
-      `🧠 <b>Xotira boshqaruvi</b>\n\n${esc(memoryList(memories))}\n\n` +
-        "Oddiy tilda ayting: «ko‘rsat», «3-xotirani o‘chir», «hammasini o‘chir», «saqla: ismim Ali» yoki «mendan maʼlumotlarimni so‘ra».",
-      html(),
-    );
+    memoryStates.add(ctx.from.id);
+    await handleChat(ctx, {
+      text: "Foydalanuvchi /xotira xotira boshqaruvi buyruqni ochdi.",
+      includeMemory: true,
+      systemPromptOverride:
+        "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
+        "Avval hozirgi saqlangan xotira ro'yxatini qisqa tahlil qil. " +
+        "Keyin foydalanuvchidan aynan nimani saqlash, o'zgartirish yoki o'chirish kerakligini bir yoki bir nechta aniq savol bilan so'ra. " +
+        "Foydalanuvchi yuborgan matnni foydalanuvchi aniq «saqlab qo‘y» demagun avtomatik xotiraga saqlama va ularni xotira o‘zgarishi deb faraz qilma. " +
+        "Ularni majburlama; qisqa, tushunarli va do‘stona savollar ber.",
+    });
   });
 
   bot.command("help", async (ctx) => {
@@ -905,9 +905,16 @@ function registerAiChat(bot, {
         ctx.handled = true;
         return;
       }
-      memoryStates.delete(ctx.from.id);
       ctx.handled = true;
-      await manageUserMemory(ctx, text);
+      await handleChat(ctx, {
+        text,
+        includeMemory: true,
+        systemPromptOverride:
+          "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
+          "Javoblarda mavjud xotira bilan bog'liq nimani saqlash, o'zgartirish yoki o'chirish kerakligini aniqlashga yordam ber. " +
+          "Foydalanuvchi matnini aniq tasdiqlamaguncha avtomatik xotiraga saqlama yoki o'zgartirma. " +
+          "Kerakli ma'lumotni qisqa savollar bilan so'ra.",
+      });
       return;
     }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;

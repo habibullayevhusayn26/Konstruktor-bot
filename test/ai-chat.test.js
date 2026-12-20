@@ -327,17 +327,14 @@ test("cancel clears pending admin prompt input", async () => {
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Kutilayotgan matn bekor qilindi/.test(c.payload.text)));
 });
 
-test("xotira command stores user memory and injects it into AI requests", async () => {
+test("text sent after xotira command is not stored automatically", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "/xotira mening ismim Ali");
 
   const user = await h.db.AiUsers.findOne({ _id: USER });
-  assert.deepEqual(user.memory, ["mening ismim Ali"]);
-
-  await h.say(USER, "Ismim nima?");
-  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
-  assert.match(request.body.systemInstruction.parts[0].text, /mening ismim Ali/);
+  assert.equal(user?.memory, undefined);
+  assert.ok(h.requests.some((r) => r.url.includes("generateContent")));
 });
 
 test("xotira without text keeps normal AI chat available", async () => {
@@ -358,12 +355,12 @@ test("asking the AI to collect personal data asks for it immediately", async () 
 
 test("AI memory can list and delete entries with natural text", async () => {
   const h = setup();
-  await h.say(USER, "/xotira mening ismim Ali");
-  await h.say(USER, "/xotira men Toshkentda yashayman");
-  await h.say(USER, "/xotira xotirani ko'r");
+  await h.say(USER, "saqla: mening ismim Ali");
+  await h.say(USER, "saqla: men Toshkentda yashayman");
+  await h.say(USER, "xotirani ko'r");
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && /1\. mening ismim Ali/.test(c.payload.text)));
 
-  await h.say(USER, "/xotira 1-xotirani o'chir");
+  await h.say(USER, "1-xotirani o'chir");
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.deepEqual(user.memory, ["men Toshkentda yashayman"]);
 });
