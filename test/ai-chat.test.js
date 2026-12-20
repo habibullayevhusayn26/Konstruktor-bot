@@ -373,6 +373,18 @@ test("normal chat saves text prefixed by saqlab qoy", async () => {
   assert.deepEqual(user.memory, ["mening sevimli rangim ko'k"]);
 });
 
+test("natural Uzbek image request with yasab ber is detected", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "Menga mushukcha rasm yasab ber");
+  assert.ok(h.requests.some((r) => r.url.includes("api.cloudflare.com/client/v4/accounts/")));
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+});
+
 test("owner configures Cloudflare and bot generates an image", async () => {
   const h = setup();
   await h.press(OWNER, "aik:cf");

@@ -1186,11 +1186,15 @@ function registerAiChat(bot, {
       await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
       return;
     }
-    if (/(?:rasm|surat|rasmini|suratini|picture|image).*(?:yarat|chiz|hosil qil)|(?:yarat|chiz|hosil qil).*(?:rasm|surat)|generate\s+(?:an?\s+)?image|image\s*:/i.test(text)) {
+    const imageIntent =
+      /(?:rasm|surat|tasvir|picture|image).*(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat)/i.test(text) ||
+      /(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat).*(?:rasm|surat|tasvir|picture|image)/i.test(text) ||
+      /generate\s+(?:an?\s+)?image|image\s*:/i.test(text);
+    if (imageIntent) {
       const prompt = text
-        .replace(/^(?:menga\s+)?(?:rasm|surat|rasmini|suratini|picture|image)\s+(?:yarat|chiz|hosil qil)\s*[:,-]?\s*/i, "")
-        .replace(/^(?:menga\s+)?(?:yarat|chiz|hosil qil)\s+(?:menga\s+)?(?:rasm|surat)\s*[:,-]?\s*/i, "")
-        .replace(/\s*(?:rasmini|suratini)\s*(?:yarat|chiz|hosil qil)\s*$/i, "")
+        .replace(/^(?:menga\s+)?/i, "")
+        .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?)[,:;-]?\s*/i, "")
+        .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
         .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
         .replace(/^image\s*:\s*/i, "")
         .trim();
