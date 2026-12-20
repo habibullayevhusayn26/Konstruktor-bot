@@ -10,6 +10,7 @@
  */
 
 const crypto = require("node:crypto");
+const sharp = require("sharp");
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
@@ -48,6 +49,8 @@ const SERVER_ERROR_COOLDOWN_MS = 15_000;
 const MAX_KEY_ATTEMPTS = 5;
 const TELEGRAM_CHUNK = 3900;
 const KEYS_PAGE_SIZE = 8;
+const MIN_IMAGE_SIZE = 64;
+const MAX_IMAGE_SIZE = 4096;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const esc = (value) =>
@@ -597,6 +600,41 @@ function registerAiChat(bot, {
       return Buffer.from(encoded, typeof encoded === "string" && /^[A-Za-z0-9+/=\r\n]+$/.test(encoded) ? "base64" : "utf8");
     }
     throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
+  }
+
+  function parseRequestedImageSize(text) {
+    const source = String(text || "");
+    let match = source.match(/(\d{2,4})\s*(?:px\s*)?[x×*]\s*(\d{2,4})(?:\s*px)?/i);
+    if (!match) match = source.match(/\b(?:o['’]?lcham(?:i)?|size|dimensions?|width)\s*[:=]?\s*(\d{2,4})\s*(?:x|×|\*)\s*(\d{2,4})/i);
+    if (!match) match = source.match(/\b(?:width|eni)\s*[:=]?\s*(\d{2,4})[,\s]+(?:height|bo['’]?yi)\s*[:=]?\s*(\d{2,4})/i);
+    if (!match) return null;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    if (
+      !Number.isInteger(width) || !Number.isInteger(height) ||
+      width < MIN_IMAGE_SIZE || height < MIN_IMAGE_SIZE ||
+      width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE
+    ) return null;
+    return { width, height, matchedText: match[0] };
+  }
+
+  function removeImageSizeFromPrompt(text, size) {
+    if (!size) return text;
+    return String(text || "")
+      .replace(size.matchedText, "")
+      .replace(/\b(?:o['’]?lcham(?:i)?|size|dimensions?|width|eni)\s*[:=]?\s*[,\s]*(?:height|bo['’]?yi)?\s*[:=]?\s*/gi, "")
+      .replace(/[,\s;:-]{2,}/g, " ")
+      .replace(/^[,\s:;-]+|[,\s:;-]+$/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  async function resizeGeneratedImage(image, size) {
+    if (!size) return image;
+    return sharp(image, { limitInputPixels: 40_000_000 })
+      .resize(size.width, size.height, { fit: "fill" })
+      .png()
+      .toBuffer();
   }
 
   /* ---------- Admin: AI sozlamalari ---------- */
@@ -1219,6 +1257,8 @@ function registerAiChat(bot, {
         await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
         return;
       }
+      const requestedSize = parseRequestedImageSize(prompt);
+      const imagePrompt = removeImageSizeFromPrompt(prompt, requestedSize) || prompt;
       const settings = await getSettings();
       const today = tashkentDay();
       const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
@@ -1239,14 +1279,18 @@ function registerAiChat(bot, {
       }, 900);
       const generationStartedAt = Date.now();
       try {
-        const image = await generateCloudflareImage(prompt);
+        let image = await generateCloudflareImage(imagePrompt);
+        image = await resizeGeneratedImage(image, requestedSize);
         clearInterval(progressTimer);
         await bot.api("editMessageText", {
           chat_id: ctx.chat.id,
           message_id: progressMessage.message_id,
           text: "✅ Rasm tayyor! Yuborilmoqda...",
         }).catch(() => {});
-        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", { caption: `🎨 <b>Rasm tayyor</b>\n${esc(prompt.slice(0, 500))}`, parse_mode: "HTML" });
+        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", {
+          caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(imagePrompt.slice(0, 500))}`,
+          parse_mode: "HTML",
+        });
         await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
         await AiUsers.updateOne(
           { _id: ctx.from.id },

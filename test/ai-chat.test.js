@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const sharp = require("sharp");
 
 const { BotConstructor } = require("../bot-constructor");
 const registerAiChat = require("../bots/ai-chat");
@@ -396,6 +397,31 @@ test("English app icon and avatar logo prompts are sent to image generation", as
   await h.say(USER, 'A modern, minimalist 3D app icon and avatar logo for "ASTRA AI", centered composition.');
   assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+});
+
+test("image request dimensions are removed from prompt and applied to output", async () => {
+  const h = setup({
+    cloudflare: async () => {
+      const png = await sharp({
+        create: { width: 32, height: 32, channels: 3, background: "#336699" },
+      }).png().toBuffer();
+      return jsonResponse(200, { result: { image: png.toString("base64") } });
+    },
+  });
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "Menga mushukcha rasm yasab ber, o'lchami 120x80");
+  const sent = h.calls.find((c) => c.method === "sendPhoto");
+  assert.ok(sent);
+  const metadata = await sharp(sent.payload.photo).metadata();
+  assert.equal(metadata.width, 120);
+  assert.equal(metadata.height, 80);
+  assert.match(sent.payload.caption, /120×80/);
+  const cloudflareRequest = h.requests.find((r) => r.url.includes("api.cloudflare.com"));
+  assert.doesNotMatch(JSON.stringify(cloudflareRequest?.body || {}), /120\s*[x×]\s*80|o['’]?lcham/i);
 });
 
 test("Cloudflare image generation uses the available FLUX model", async () => {
