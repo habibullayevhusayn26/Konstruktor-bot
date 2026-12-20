@@ -271,6 +271,8 @@ test("new admin prompt replaces the old prompt and adds emoji/help policy", asyn
   assert.doesNotMatch(instruction, /Eski ko'rsatkich/);
   assert.match(instruction, /emojilar ishlat/);
   assert.match(instruction, /Doimiy qoidalar/);
+  assert.match(instruction, /LaTeX/);
+  assert.match(instruction, /Oddiy, inson o'qiydigan matn/);
 });
 
 test("slash commands and ordinary text do not become pending admin prompt", async () => {

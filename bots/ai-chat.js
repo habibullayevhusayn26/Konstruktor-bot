@@ -23,7 +23,10 @@ const ALWAYS_HELPFUL_POLICY =
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
   "- Iloji bo'lsa javoblarda mos va o'rinli emojilar ishlat, lekin matnni professional va o'qilishi oson saqlab qol.\n" +
   "- Rasm, ovozli xabar, audio va videoni ko'rgan/tinglagan ma'lumot asosida tahlil qil; tasdiqlanmagan narsani taxmin qilma.\n" +
-  "- Agar topshiriq yetarli darajada aniq bo'lmasa, bir qisqa aniqlovchi savol ber.";
+  "- Agar topshiriq yetarli darajada aniq bo'lmasa, bir qisqa aniqlovchi savol ber.\n" +
+  "- Fizika yoki boshqa ilmiy masalalarni tartibli yech: berilganlar, izlanayotgan kattalik, qo'llaniladigan qonun/formula, o'rniga qo'yish, hisob, yakuniy javob va birliklarni alohida ko'rsat.\n" +
+  "- Formula va belgilarni LaTeX, dollor belgilari, orqaga burilishlar yoki kod bloklari ko'rinishida yozma. Oddiy, inson o'qiydigan matn va Unicode belgilaridan foydalan (masalan: θ, λ, Δ, Ω, π, ², ³). Kerak bo'lganda oddiy chiziqli yozuv ishlat: sin i / sin r = v1 / v2 yoki n1 sin θ1 = n2 sin θ2.\n" +
+  "- Simvollarni bir xilda saqlashga, indexlarni tushunarli yozishga (masalan: v₁, v₂, R₁, R₂) va yakuniy javobni qalin yoki emoji bilan ajratishga e'tibor qil. Telegram HTML kodlaridan emas, oddiy matndan foydalan.";
 const LIMIT_PRESETS = [0, 10, 20, 50, 100, 200];
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
