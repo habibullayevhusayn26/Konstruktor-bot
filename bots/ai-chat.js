@@ -18,6 +18,12 @@ const MODEL_PRESETS = [GEMINI_MODEL];
 const DEFAULT_SYSTEM_PROMPT =
   "Sen foydali, aniq va do'stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, " +
   "o'sha tilda javob ber. Javoblarni qisqa va tushunarli qil.";
+const ALWAYS_HELPFUL_POLICY =
+  "\n\nDoimiy qoidalar:\n" +
+  "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
+  "- Iloji bo'lsa javoblarda mos va o'rinli emojilar ishlat, lekin matnni professional va o'qilishi oson saqlab qol.\n" +
+  "- Rasm, ovozli xabar, audio va videoni ko'rgan/tinglagan ma'lumot asosida tahlil qil; tasdiqlanmagan narsani taxmin qilma.\n" +
+  "- Agar topshiriq yetarli darajada aniq bo'lmasa, bir qisqa aniqlovchi savol ber.";
 const LIMIT_PRESETS = [0, 10, 20, 50, 100, 200];
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
@@ -174,11 +180,13 @@ function registerAiChat(bot, {
   async function getSettings() {
     if (settingsCache.value && Date.now() - settingsCache.at < 15_000) return settingsCache.value;
     const stored = (await AiSettings.findOne({ _id: "main" })) || {};
+    const customPrompt = typeof stored.systemPrompt === "string" ? stored.systemPrompt.trim() : "";
+    const basePrompt = customPrompt || DEFAULT_SYSTEM_PROMPT;
     settingsCache = {
       at: Date.now(),
       value: {
         model: GEMINI_MODEL,
-        systemPrompt: typeof stored.systemPrompt === "string" ? stored.systemPrompt : DEFAULT_SYSTEM_PROMPT,
+        systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`,
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
       },
     };

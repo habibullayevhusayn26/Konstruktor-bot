@@ -250,3 +250,25 @@ test("AI chat accepts photos, voice messages, and videos", async () => {
   assert.equal(mediaRequests[1].body.contents.at(-1).parts[0].inline_data.mime_type, "audio/ogg");
   assert.equal(mediaRequests[2].body.contents.at(-1).parts[0].inline_data.mime_type, "video/mp4");
 });
+
+test("new admin prompt replaces the old prompt and adds emoji/help policy", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { systemPrompt: "Eski ko'rsatkich: faqat rasmga javob ber." } },
+    { upsert: true },
+  );
+
+  await h.press(OWNER, "aik:prompt");
+  await h.say(OWNER, "Yangi ko'rsatkich: foydalanuvchiga barcha mavzularda professional yordam ber.");
+  await h.say(USER, "Qanday yordam olsam bo'ladi?");
+
+  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  const instruction = request.body.systemInstruction.parts[0].text;
+  assert.match(instruction, /Yangi ko'rsatkich/);
+  assert.doesNotMatch(instruction, /Eski ko'rsatkich/);
+  assert.match(instruction, /emojilar ishlat/);
+  assert.match(instruction, /Doimiy qoidalar/);
+});
