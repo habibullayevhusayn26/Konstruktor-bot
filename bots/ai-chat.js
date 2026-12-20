@@ -726,6 +726,26 @@ function registerAiChat(bot, {
     await ctx.reply("🧠 Xotiraga saqlandi. Bu ma'lumot keyingi javoblarda inobatga olinadi.");
   }
 
+  function explicitMemorySaveText(text) {
+    const source = String(text || "").trim();
+    if (!/(?:xotira(?:ga)?\s*)?(?:saqlab\s*qo['’]?y(?:ing)?|saql[a]?b\s*qoy(?:ing)?|saqla(?:b)?)/i.test(source)) return null;
+    const phrase = /(?:xotira(?:ga)?\s*)?(?:saqlab\s*qo['’]?y(?:ing)?|saql[a]?b\s*qoy(?:ing)?|saqla(?:b)?)/i;
+    const match = phrase.exec(source);
+    if (!match) return null;
+    let before = source.slice(0, match.index).trim();
+    let after = source.slice(match.index + match[0].length).trim();
+    before = before
+      .replace(/^[,\s:;-]+|[,\s:;-]+$/g, "")
+      .replace(/(?:^|\s)(?:buni|shu(?:ni)?|bularni)[,\s]*$/i, "")
+      .replace(/[,\s:;-]+$/g, "")
+      .trim();
+    after = after.replace(/^[,\s:;-]+|[,\s:;-]+$/g, "").trim();
+    if (/^[:=-]/.test(after)) after = after.replace(/^[:=-]\s*/, "").trim();
+    if (after && (!before || /^(?:buni|shu(?:ni)?|bularni)$/i.test(before))) return after;
+    if (before) return before.replace(/,\s*(?:buni|shu(?:ni)?|bularni)\s*$/i, "").trim();
+    return after || null;
+  }
+
   function memoryList(memories) {
     return memories.length
       ? memories.map((item, index) => `${index + 1}. ${item}`).join("\n")
@@ -946,6 +966,11 @@ function registerAiChat(bot, {
         return;
       }
       ctx.handled = true;
+      const explicitSave = explicitMemorySaveText(text);
+      if (explicitSave) {
+        await saveUserMemory(ctx, explicitSave);
+        return;
+      }
       await handleChat(ctx, {
         text,
         includeMemory: true,
@@ -1053,6 +1078,11 @@ function registerAiChat(bot, {
     if (!text || text.startsWith("/")) return;
     if (text.length > MAX_INPUT_CHARS) {
       await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    const explicitSave = explicitMemorySaveText(text);
+    if (explicitSave) {
+      await saveUserMemory(ctx, explicitSave);
       return;
     }
     const memoryIntent =

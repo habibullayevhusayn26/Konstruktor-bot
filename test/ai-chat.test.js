@@ -352,6 +352,20 @@ test("AI memory assistant does not ask permission and applies marked save", asyn
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && !/saqlaysizmi|ruxsat|rozimisiz/i.test(c.payload.text)));
 });
 
+test("normal chat saves text after explicit saqlab qoy request", async () => {
+  const h = setup();
+  await h.say(USER, "Mening ismim Ali, buni xotiraga saqlab qo'y");
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["Mening ismim Ali"]);
+});
+
+test("normal chat saves text prefixed by saqlab qoy", async () => {
+  const h = setup();
+  await h.say(USER, "saqlab qo'y mening sevimli rangim ko'k");
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["mening sevimli rangim ko'k"]);
+});
+
 test("xotira without text keeps normal AI chat available", async () => {
   const h = setup();
   await h.say(USER, "/xotira");
