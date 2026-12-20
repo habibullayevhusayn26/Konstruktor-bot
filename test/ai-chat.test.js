@@ -337,7 +337,8 @@ test("cancel clears pending admin prompt input", async () => {
 test("text sent after xotira command is not stored automatically", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
-  await h.say(USER, "/xotira mening ismim Ali");
+  await h.say(USER, "/xotira");
+  await h.say(USER, "Mening ismim Ali");
 
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.equal(user?.memory, undefined);
@@ -422,9 +423,22 @@ test("image limit is separate and blocks image requests independently", async ()
 test("xotira without text keeps normal AI chat available", async () => {
   const h = setup();
   await h.say(USER, "/xotira");
-  await h.say(USER, "Salom, yordam bera olasanmi?");
+  const panel = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1);
+  assert.match(panel.payload.text, /Siz haqingizda saqlab qolganlarim/);
+});
 
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER));
+test("xotira panel shows memories and forget-all button", async () => {
+  const h = setup();
+  await h.db.AiUsers.updateOne(
+    { _id: USER },
+    { $set: { memory: ["Ismim Husayn", "Sevimli rangim ko'k"] } },
+    { upsert: true },
+  );
+  await h.say(USER, "/xotira");
+  const panel = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1);
+  assert.match(panel.payload.text, /Ismim Husayn/);
+  assert.match(panel.payload.text, /Sevimli rangim ko'k/);
+  assert.ok(panel.payload.reply_markup.inline_keyboard.flat().some((b) => b.text.includes("Hammasini unutish")));
 });
 
 test("asking the AI to collect personal data asks for it immediately", async () => {

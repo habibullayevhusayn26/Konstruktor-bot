@@ -839,19 +839,28 @@ function registerAiChat(bot, {
   bot.command("xotira", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
     memoryStates.add(ctx.from.id);
-    await handleChat(ctx, {
-      text: "Foydalanuvchi /xotira xotira boshqaruvi buyruqni ochdi.",
-      includeMemory: true,
-      systemPromptOverride:
-        "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
-        "Avval hozirgi saqlangan xotira ro'yxatini qisqa tahlil qil. " +
-        "Keyin foydalanuvchidan aynan nimani saqlash, o'zgartirish yoki o'chirish kerakligini bir yoki bir nechta aniq savol bilan so'ra. " +
-        "Hech qanday holatda «saqlaysizmi?», «rozimisiz?», «ruxsat bering» yoki tasdiqlash uchun ruxsat so'rama. " +
-        "Foydalanuvchi yetarli ma'lumot berganda, xotira o'zgarishini o'zing bajar; saqlashdan oldin tasdiq so'rama. " +
-        "Saqlash kerak bo'lsa javobning oxiriga [[MEMORY_SAVE:saqlanadigan matn]] qo'y. O'chirish uchun [[MEMORY_DELETE:raqam]], hammasini tozalash uchun [[MEMORY_CLEAR]]. " +
-        "Bu maxsus belgilar foydalanuvchiga ko'rsatilmasin. Ularni majburlama; qisqa, tushunarli va do‘stona savollar ber.",
-      memoryAssistant: true,
-    });
+    const memories = await getUserMemories(ctx.from.id);
+    await ctx.reply(
+      "🧠 <b>Siz haqingizda saqlab qolganlarim:</b>\n\n" +
+        (memories.length
+          ? memories.map((item, index) => `• ${esc(item)}${index < memories.length - 1 ? "\n" : ""}`).join("")
+          : "• Hali saqlangan ma'lumot yo'q.") +
+        "\n\nO'zgartirish uchun AIga, masalan: «ismlarni unutch» yoki «ismimni Ali deb o'zgartir» deb yozing.",
+      html(memories.length
+        ? { inline_keyboard: [[{ text: "🗑 Hammasini unutish", callback_data: "xmem:clear" }]] }
+        : undefined),
+    );
+  });
+
+  bot.onCallbackData(/^xmem:/, async (ctx) => {
+    const [, action] = ctx.text.split(":");
+    if (action !== "clear") return ctx.answer();
+    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
+    await ctx.answer({ text: "Xotira tozalandi" });
+    await ctx.edit(
+      "🧠 <b>Siz haqingizda saqlab qolganlarim:</b>\n\n• Hali saqlangan ma'lumot yo'q.\n\nO'zgartirish uchun AIga istalgan matnni yuboring.",
+      html(),
+    ).catch(() => {});
   });
 
   bot.command("help", async (ctx) => {
