@@ -742,11 +742,10 @@ function registerAiChat(bot, {
       await manageUserMemory(ctx, text);
       return;
     }
-    memoryStates.add(ctx.from.id);
     const memories = await getUserMemories(ctx.from.id);
     await ctx.reply(
       `🧠 <b>Xotira boshqaruvi</b>\n\n${esc(memoryList(memories))}\n\n` +
-        "Matn yuboring yoki oddiy tilda ayting: «ko‘rsat», «3-xotirani o‘chir», «hammasini o‘chir» yoki yangi ma'lumotni saqlang.\nBekor qilish: /cancel",
+        "Oddiy tilda ayting: «ko‘rsat», «3-xotirani o‘chir», «hammasini o‘chir», «saqla: ismim Ali» yoki «mendan maʼlumotlarimni so‘ra».",
       html(),
     );
   });
@@ -1005,6 +1004,24 @@ function registerAiChat(bot, {
     if (!text || text.startsWith("/")) return;
     if (text.length > MAX_INPUT_CHARS) {
       await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    const memoryIntent =
+      /(?:xotira|xotiram|memory).*(?:ko'?rsat|ko'?r|ro'yxat|o'chir|ochir|tozal|saqla|delete|clear|show|remove)/i.test(text) ||
+      /(?:ko'?rsat|ko'?r|ro'yxat).*(?:xotira|xotiram|memory)/i.test(text) ||
+      /(?:o'chir|ochir|tozal|delete|clear|remove).*(?:xotira|xotiram|memory)/i.test(text) ||
+      /^saqla\s*:/i.test(text) ||
+      /\b(?:1|2|3|4|5|6|7|8|9|10)[^\d]*(?:xotira|memory).*(?:o'chir|ochir|delete|remove)/i.test(text);
+    if (memoryIntent) {
+      await manageUserMemory(ctx, text);
+      return;
+    }
+    if (/mendan\s+(?:ma'?lumotlarimni|malumotlarimni|ma'?lumot so'?ra)|ma'?lumotlarimni\s+so'?ra|men\s+haqimda\s+so'?ra/i.test(text)) {
+      await ctx.reply(
+        "🧠 Ma'lumotlaringizni aniqroq saqlay olaman. Iltimos, qisqa qilib yuboring:\n" +
+          "1) Ismingiz va familiyangiz\n2) Yoshingiz, kasbingiz yoki o'quvchi bo'lsangiz sinfingiz\n3) Siz uchun muhim boshqa ma'lumotlar\n\n" +
+          "Masalan: «Ismim Ali, 17 yoshdaman, 11-sinf o'quvchisiman».",
+      );
       return;
     }
     await handleChat(ctx, { text });

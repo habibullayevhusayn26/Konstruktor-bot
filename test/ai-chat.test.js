@@ -340,13 +340,20 @@ test("xotira command stores user memory and injects it into AI requests", async 
   assert.match(request.body.systemInstruction.parts[0].text, /mening ismim Ali/);
 });
 
-test("xotira without text enters memory input mode", async () => {
+test("xotira without text keeps normal AI chat available", async () => {
   const h = setup();
   await h.say(USER, "/xotira");
-  await h.say(USER, "Men vegetarianman");
+  await h.say(USER, "Salom, yordam bera olasanmi?");
 
-  const user = await h.db.AiUsers.findOne({ _id: USER });
-  assert.deepEqual(user.memory, ["Men vegetarianman"]);
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER));
+});
+
+test("asking the AI to collect personal data asks for it immediately", async () => {
+  const h = setup();
+  await h.say(USER, "Mendan ma'lumotlarimni so'ra");
+  const reply = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1);
+  assert.match(reply.payload.text, /Ismingiz va familiyangiz/);
+  assert.match(reply.payload.text, /Yoshingiz/);
 });
 
 test("AI memory can list and delete entries with natural text", async () => {

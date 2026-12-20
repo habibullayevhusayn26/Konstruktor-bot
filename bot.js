@@ -265,13 +265,21 @@ async function startChild(doc) {
       console.error(`Bot ${doc.username} to'xtadi:`, error.message);
     },
   );
-  await child.api("setMyCommands", {
-    commands: [
-      { command: "start", description: "Boshlash" },
-      { command: "admin", description: "Admin panel" },
-      { command: "cancel", description: "Amalni bekor qilish" },
-    ],
-  }).catch((error) => {
+  const childCommands = doc.type === "ai-chat"
+    ? [
+        { command: "start", description: "Boshlash" },
+        { command: "new", description: "Yangi suhbat" },
+        { command: "xotira", description: "AI xotirasi" },
+        { command: "help", description: "Yordam" },
+        { command: "cancel", description: "Amalni bekor qilish" },
+        { command: "admin", description: "Admin panel" },
+      ]
+    : [
+        { command: "start", description: "Boshlash" },
+        { command: "admin", description: "Admin panel" },
+        { command: "cancel", description: "Amalni bekor qilish" },
+      ];
+  await child.api("setMyCommands", { commands: childCommands }).catch((error) => {
     console.error(`@${doc.username} komandalarini sozlab bo'lmadi:`, error.message);
   });
 }
