@@ -246,7 +246,7 @@ function registerAiChat(bot, {
       ...(settings.systemPrompt ? { systemInstruction: { parts: [{ text: settings.systemPrompt }] } } : {}),
     };
     let lastError = null;
-    const modelCandidates = [settings.model, ...MODEL_PRESETS].filter(
+    const modelCandidates = [DEFAULT_MODEL, settings.model, ...MODEL_PRESETS].filter(
       (model, index, models) => models.indexOf(model) === index,
     );
     for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {

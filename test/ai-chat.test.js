@@ -217,3 +217,16 @@ test("unavailable configured Gemini model falls back to another preset", async (
   await h.say(USER, "Salom");
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Zaxira model javobi/.test(c.payload.text)));
 });
+
+test("retired configured Gemini model uses the default flash model first", async () => {
+  const h = setup({
+    gemini: (key, url) => url.includes("gemini-2.5-flash:generateContent")
+      ? jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Flash javobi" }] } }] })
+      : jsonResponse(404, { error: { message: "Model is no longer available" } }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { model: "gemini-2.5-pro" } }, { upsert: true });
+  await h.say(USER, "Salom");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Flash javobi/.test(c.payload.text)));
+  assert.ok(h.requests.some((r) => r.url.includes("gemini-2.5-flash:generateContent")));
+});
