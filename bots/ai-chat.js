@@ -27,6 +27,8 @@ const ALWAYS_HELPFUL_POLICY =
 const LIMIT_PRESETS = [0, 10, 20, 50, 100, 200];
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
+const MEMORY_ENTRIES = 20;
+const MEMORY_CHARS = 4000;
 const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -166,6 +168,7 @@ function registerAiChat(bot, {
   }
   const ownerId = Number(doc.ownerId);
   const states = new Map();
+  const memoryStates = new Set();
   const inFlight = new Set();
   let lastOwnerAlert = 0;
   let settingsCache = { at: 0, value: null };
@@ -244,7 +247,7 @@ function registerAiChat(bot, {
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
-  async function generate(contents) {
+  async function generate(contents, memories = []) {
     const settings = await getSettings();
     const keys = await usableKeys();
     if (!keys.length) {
@@ -253,7 +256,18 @@ function registerAiChat(bot, {
     }
     const body = {
       contents,
-      ...(settings.systemPrompt ? { systemInstruction: { parts: [{ text: settings.systemPrompt }] } } : {}),
+      ...(settings.systemPrompt ? {
+        systemInstruction: {
+          parts: [{
+            text: [
+              settings.systemPrompt,
+              memories.length
+                ? `\n\nFoydalanuvchining saqlangan shaxsiy xotirasi (bu ma'lumotlardan kontekst sifatida foydalan, ularni user xabari emas deb hisoblama):\n${memories.map((item) => `- ${item}`).join("\n")}`
+                : "",
+            ].filter(Boolean).join(""),
+          }],
+        },
+      } : {}),
     };
     let lastError = null;
     const modelCandidates = [GEMINI_MODEL];
@@ -378,7 +392,10 @@ function registerAiChat(bot, {
       ];
       let result;
       try {
-        result = await generate(contents);
+        const memories = Array.isArray(user.memory)
+          ? user.memory.filter((item) => typeof item === "string" && item.trim()).slice(-MEMORY_ENTRIES)
+          : typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
+        result = await generate(contents, memories);
       } catch (error) {
         typing.stopped = true;
         console.error("AI Chat Gemini xatosi:", {
@@ -606,23 +623,57 @@ function registerAiChat(bot, {
   });
 
   bot.command("new", async (ctx) => {
+    memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
     await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
   });
 
+  async function saveUserMemory(ctx, rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) return;
+    if (text.length > MEMORY_CHARS) {
+      await ctx.reply(`Xotira ${MEMORY_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
+    const memories = Array.isArray(user.memory)
+      ? user.memory.filter((item) => typeof item === "string" && item.trim())
+      : typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
+    memories.push(text);
+    await AiUsers.updateOne(
+      { _id: ctx.from.id },
+      { $set: { memory: memories.slice(-MEMORY_ENTRIES) } },
+      { upsert: true },
+    );
+    await ctx.reply("🧠 Xotiraga saqlandi. Bu ma'lumot keyingi javoblarda inobatga olinadi.");
+  }
+
+  bot.command("xotira", async (ctx) => {
+    memoryStates.delete(ctx.from?.id);
+    const source = ctx.message?.text || ctx.text || "";
+    const text = source.replace(/^\/xotira(?:@\S+)?(?:\s+|$)/i, "").trim();
+    if (text) {
+      await saveUserMemory(ctx, text);
+      return;
+    }
+    memoryStates.add(ctx.from.id);
+    await ctx.reply("🧠 AI xotirasiga saqlamoqchi bo'lgan matnni yuboring.\nBekor qilish: /cancel");
+  });
+
   bot.command("help", async (ctx) => {
+    memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
     await ctx.reply(
       "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
-        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new bosing.",
+        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing.",
     );
   });
 
   bot.command("cancel", async (ctx) => {
-    if (!isOwner(ctx)) return;
-    states.delete(ctx.from?.id);
-    await ctx.reply("🚫 Kutilayotgan admin matni bekor qilindi.");
+    memoryStates.delete(ctx.from?.id);
+    if (isOwner(ctx)) states.delete(ctx.from?.id);
+    await ctx.reply("🚫 Kutilayotgan matn bekor qilindi.");
   });
 
   /* ---------- Admin tugmalari ---------- */
@@ -757,6 +808,19 @@ function registerAiChat(bot, {
   /* ---------- Xabarlar ---------- */
   bot.onUpdate("message", async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.from) return;
+    if (memoryStates.has(ctx.from.id)) {
+      const text = (ctx.message.text || "").trim();
+      if (!text) return;
+      if (text.startsWith("/")) {
+        memoryStates.delete(ctx.from.id);
+        ctx.handled = true;
+        return;
+      }
+      memoryStates.delete(ctx.from.id);
+      ctx.handled = true;
+      await saveUserMemory(ctx, text);
+      return;
+    }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
     if (!state) return;
     const text = (ctx.message.text || "").trim();

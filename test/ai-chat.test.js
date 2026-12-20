@@ -298,5 +298,27 @@ test("cancel clears pending admin prompt input", async () => {
 
   const prompt = await h.db.AiSettings.findOne({ _id: "main" });
   assert.equal(prompt, null);
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /admin matni bekor qilindi/.test(c.payload.text)));
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Kutilayotgan matn bekor qilindi/.test(c.payload.text)));
+});
+
+test("xotira command stores user memory and injects it into AI requests", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "/xotira mening ismim Ali");
+
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["mening ismim Ali"]);
+
+  await h.say(USER, "Ismim nima?");
+  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  assert.match(request.body.systemInstruction.parts[0].text, /mening ismim Ali/);
+});
+
+test("xotira without text enters memory input mode", async () => {
+  const h = setup();
+  await h.say(USER, "/xotira");
+  await h.say(USER, "Men vegetarianman");
+
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["Men vegetarianman"]);
 });
