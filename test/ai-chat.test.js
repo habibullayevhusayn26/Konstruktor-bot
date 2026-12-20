@@ -337,6 +337,21 @@ test("text sent after xotira command is not stored automatically", async () => {
   assert.ok(h.requests.some((r) => r.url.includes("generateContent")));
 });
 
+test("AI memory assistant does not ask permission and applies marked save", async () => {
+  const h = setup({
+    gemini: () => jsonResponse(200, {
+      candidates: [{ content: { parts: [{ text: "Xotiraga saqladim. [[MEMORY_SAVE:Husayn]]" }] } }],
+    }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "/xotira");
+  await h.say(USER, "Ismim Husayn");
+
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["Husayn"]);
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && !/saqlaysizmi|ruxsat|rozimisiz/i.test(c.payload.text)));
+});
+
 test("xotira without text keeps normal AI chat available", async () => {
   const h = setup();
   await h.say(USER, "/xotira");

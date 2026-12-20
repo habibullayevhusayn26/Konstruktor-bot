@@ -389,7 +389,7 @@ function registerAiChat(bot, {
     }
   }
 
-  async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true }) {
+  async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
     const userId = ctx.from.id;
     if (inFlight.has(userId)) {
       await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
@@ -443,14 +443,51 @@ function registerAiChat(bot, {
         return;
       }
       typing.stopped = true;
-      await sendAnswer(ctx.chat.id, result.text);
+      let answerText = result.text;
+      if (memoryAssistant) {
+        const saveMatch = answerText.match(/\[\[MEMORY_SAVE:([\s\S]*?)\]\]/);
+        const deleteMatch = answerText.match(/\[\[MEMORY_DELETE:(\d+)\]\]/);
+        const clearMatch = /\[\[MEMORY_CLEAR\]\]/.test(answerText);
+        if (saveMatch) {
+          const value = saveMatch[1].trim().slice(0, MEMORY_CHARS);
+          if (value) {
+            const storedUser = (await AiUsers.findOne({ _id: userId })) || {};
+            const memories = Array.isArray(storedUser.memory)
+              ? storedUser.memory.filter((item) => typeof item === "string" && item.trim())
+              : typeof storedUser.memory === "string" && storedUser.memory.trim() ? [storedUser.memory.trim()] : [];
+            if (!memories.includes(value)) {
+              await AiUsers.updateOne({ _id: userId }, { $set: { memory: [...memories, value].slice(-MEMORY_ENTRIES) } }, { upsert: true });
+            }
+          }
+        }
+        if (deleteMatch) {
+          const index = Number(deleteMatch[1]) - 1;
+          const storedUser = (await AiUsers.findOne({ _id: userId })) || {};
+          const memories = Array.isArray(storedUser.memory)
+            ? [...storedUser.memory.filter((item) => typeof item === "string" && item.trim())]
+            : [];
+          if (Number.isInteger(index) && index >= 0 && index < memories.length) {
+            memories.splice(index, 1);
+            await AiUsers.updateOne({ _id: userId }, { $set: { memory: memories } }, { upsert: true });
+          }
+        }
+        if (clearMatch) {
+          await AiUsers.updateOne({ _id: userId }, { $set: { memory: [] } }, { upsert: true });
+        }
+        answerText = answerText
+          .replace(/\[\[MEMORY_SAVE:[\s\S]*?\]\]/g, "")
+          .replace(/\[\[MEMORY_DELETE:\d+\]\]/g, "")
+          .replace(/\[\[MEMORY_CLEAR\]\]/g, "")
+          .trim();
+      }
+      await sendAnswer(ctx.chat.id, answerText);
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
       await AiUsers.updateOne(
         { _id: userId },
         {
           $set: {
-            history: trimHistory([...history, { role: "user", text: stored }, { role: "model", text: result.text }]),
+            history: trimHistory([...history, { role: "user", text: stored }, { role: "model", text: answerText }]),
             day: today,
             todayCount: usedToday + 1,
             firstName: ctx.from.first_name || "",
@@ -745,8 +782,11 @@ function registerAiChat(bot, {
         "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
         "Avval hozirgi saqlangan xotira ro'yxatini qisqa tahlil qil. " +
         "Keyin foydalanuvchidan aynan nimani saqlash, o'zgartirish yoki o'chirish kerakligini bir yoki bir nechta aniq savol bilan so'ra. " +
-        "Foydalanuvchi yuborgan matnni foydalanuvchi aniq «saqlab qo‘y» demagun avtomatik xotiraga saqlama va ularni xotira o‘zgarishi deb faraz qilma. " +
-        "Ularni majburlama; qisqa, tushunarli va do‘stona savollar ber.",
+        "Hech qanday holatda «saqlaysizmi?», «rozimisiz?», «ruxsat bering» yoki tasdiqlash uchun ruxsat so'rama. " +
+        "Foydalanuvchi yetarli ma'lumot berganda, xotira o'zgarishini o'zing bajar; saqlashdan oldin tasdiq so'rama. " +
+        "Saqlash kerak bo'lsa javobning oxiriga [[MEMORY_SAVE:saqlanadigan matn]] qo'y. O'chirish uchun [[MEMORY_DELETE:raqam]], hammasini tozalash uchun [[MEMORY_CLEAR]]. " +
+        "Bu maxsus belgilar foydalanuvchiga ko'rsatilmasin. Ularni majburlama; qisqa, tushunarli va do‘stona savollar ber.",
+      memoryAssistant: true,
     });
   });
 
@@ -912,8 +952,10 @@ function registerAiChat(bot, {
         systemPromptOverride:
           "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
           "Javoblarda mavjud xotira bilan bog'liq nimani saqlash, o'zgartirish yoki o'chirish kerakligini aniqlashga yordam ber. " +
-          "Foydalanuvchi matnini aniq tasdiqlamaguncha avtomatik xotiraga saqlama yoki o'zgartirma. " +
-          "Kerakli ma'lumotni qisqa savollar bilan so'ra.",
+          "Hech qanday tasdiqlash yoki ruxsat so'rama. Yetarli ma'lumot bo'lsa o'zgartirishni bajaring. " +
+          "Saqlash uchun [[MEMORY_SAVE:matn]], o'chirish uchun [[MEMORY_DELETE:raqam]], hammasini tozalash uchun [[MEMORY_CLEAR]]. " +
+          "Bu belgilardan foydalanuvchiga ko'rsatiladigan javobda foydalanma.",
+        memoryAssistant: true,
       });
       return;
     }
