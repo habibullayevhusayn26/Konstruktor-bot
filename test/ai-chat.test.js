@@ -322,3 +322,32 @@ test("xotira without text enters memory input mode", async () => {
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.deepEqual(user.memory, ["Men vegetarianman"]);
 });
+
+test("AI memory can list and delete entries with natural text", async () => {
+  const h = setup();
+  await h.say(USER, "/xotira mening ismim Ali");
+  await h.say(USER, "/xotira men Toshkentda yashayman");
+  await h.say(USER, "/xotira xotirani ko'r");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /1\. mening ismim Ali/.test(c.payload.text)));
+
+  await h.say(USER, "/xotira 1-xotirani o'chir");
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.deepEqual(user.memory, ["men Toshkentda yashayman"]);
+});
+
+test("token panel shows bot-limit usage percent and cooldown countdown", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 10 } }, { upsert: true });
+  const key = [...h.db.AiKeys.docs.values()][0];
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(new Date());
+  await h.db.AiKeys.updateOne(
+    { _id: key._id },
+    { $set: { usesToday: 4, usesDay: today, cooldownUntil: new Date(Date.now() + 65_000) } },
+  );
+  await h.press(OWNER, `aik:k:${key._id}`);
+  const panelText = h.calls.filter((c) => c.method === "editMessageText").at(-1)?.payload.text
+    || h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text;
+  assert.match(panelText || "", /40%/);
+  assert.match(panelText || "", /Limit ochilishi/);
+});

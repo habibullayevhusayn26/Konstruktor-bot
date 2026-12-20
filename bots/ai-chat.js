@@ -150,7 +150,13 @@ async function geminiRequest(fetchImpl, path, key, { method = "POST", body } = {
   } catch {
     data = null;
   }
-  if (!response.ok) throw classifyGeminiError(response.status, data);
+  if (!response.ok) {
+    const error = classifyGeminiError(response.status, data);
+    const retryAfter = response.headers?.get?.("retry-after");
+    const retrySeconds = Number(retryAfter);
+    if (Number.isFinite(retrySeconds) && retrySeconds > 0) error.retryAfterMs = retrySeconds * 1000;
+    throw error;
+  }
   return data;
 }
 
@@ -229,6 +235,8 @@ function registerAiChat(bot, {
       mask: maskKey(key),
       active: true,
       uses: 0,
+      usesToday: 0,
+      usesDay: null,
       fails: 0,
       lastUsedAt: new Date(0),
       cooldownUntil: null,
@@ -296,7 +304,7 @@ function registerAiChat(bot, {
           if (error.kind === "model") continue;
           if (error.kind === "rate") {
             await AiKeys.updateOne({ _id: keyDoc._id }, {
-              $set: { cooldownUntil: new Date(Date.now() + RATE_LIMIT_COOLDOWN_MS), lastError: "Limit tugadi" },
+              $set: { cooldownUntil: new Date(Date.now() + (error.retryAfterMs || RATE_LIMIT_COOLDOWN_MS)), lastError: "Limit tugadi" },
               $inc: { fails: 1 },
             });
             keyFinished = true;
@@ -323,7 +331,17 @@ function registerAiChat(bot, {
           }
           throw error;
         }
-        await AiKeys.updateOne({ _id: keyDoc._id }, { $inc: { uses: 1 }, $set: { lastError: null } });
+        const today = tashkentDay();
+        await AiKeys.updateOne({
+          _id: keyDoc._id,
+        }, {
+          $inc: { uses: 1 },
+          $set: {
+            usesToday: keyDoc.usesDay === today ? (Number(keyDoc.usesToday) || 0) + 1 : 1,
+            usesDay: today,
+            lastError: null,
+          },
+        });
         const candidate = data?.candidates?.[0];
         const text = (candidate?.content?.parts || [])
           .filter((part) => typeof part.text === "string" && !part.thought)
@@ -560,11 +578,22 @@ function registerAiChat(bot, {
     const key = await AiKeys.findOne({ _id: id });
     if (!key) return keysPanel(0);
     const cooling = key.cooldownUntil && new Date(key.cooldownUntil).getTime() > Date.now();
+    const settings = await getSettings();
+    const todayUses = key.usesDay === tashkentDay() ? (Number(key.usesToday) || 0) : 0;
+    const usagePercent = settings.dailyLimit > 0
+      ? Math.min(100, Math.round(todayUses / settings.dailyLimit * 100))
+      : null;
+    const cooldownLeft = cooling ? Math.max(0, Math.ceil((new Date(key.cooldownUntil).getTime() - Date.now()) / 1000)) : 0;
+    const cooldownText = cooling
+      ? `${Math.floor(cooldownLeft / 60)} daqiqa ${cooldownLeft % 60} soniya`
+      : "limitda emas";
     return {
       text:
         `🔑 <b>Token</b> <code>${esc(key.mask)}</code>\n\n` +
         `Holat: <b>${key.active ? (cooling ? "limit tugagan, kutishda" : "faol") : "o'chirilgan"}</b>\n` +
-        `So'rovlar: <b>${key.uses || 0}</b> · Xatolar: <b>${key.fails || 0}</b>\n` +
+        `So'rovlar: <b>${key.uses || 0}</b> (bugun ${todayUses}) · Xatolar: <b>${key.fails || 0}</b>\n` +
+        `Foydalanish: <b>${usagePercent === null ? "noma'lum (kunlik bot limiti o'rnatilmagan)" : `${usagePercent}% (${todayUses}/${settings.dailyLimit})`}</b>\n` +
+        `Limit ochilishi: <b>${cooldownText}</b>\n` +
         (key.disabledReason ? `Sabab: ${esc(key.disabledReason)}\n` : "") +
         (key.lastError ? `Oxirgi xato: ${esc(key.lastError)}\n` : "") +
         `Qo'shilgan: ${new Date(key.addedAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })}`,
@@ -649,16 +678,66 @@ function registerAiChat(bot, {
     await ctx.reply("🧠 Xotiraga saqlandi. Bu ma'lumot keyingi javoblarda inobatga olinadi.");
   }
 
+  function memoryList(memories) {
+    return memories.length
+      ? memories.map((item, index) => `${index + 1}. ${item}`).join("\n")
+      : "Hali saqlangan xotira yo'q.";
+  }
+
+  async function getUserMemories(userId) {
+    const user = (await AiUsers.findOne({ _id: userId })) || {};
+    if (Array.isArray(user.memory)) return user.memory.filter((item) => typeof item === "string" && item.trim());
+    return typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
+  }
+
+  async function manageUserMemory(ctx, rawText) {
+    const text = String(rawText || "").trim();
+    const lower = text.toLowerCase();
+    let memories = await getUserMemories(ctx.from.id);
+
+    if (/^(xotira(ni)?\s*)?(ko'?r|kur|ro'?yxat|list|show)|nimani saqlagan|xotiramni ko'?r/.test(lower)) {
+      await ctx.reply(`🧠 <b>Saqlangan xotira</b>\n\n${esc(memoryList(memories))}`, html());
+      return;
+    }
+
+    if (/^(xotira(ni)?\s*)?(hamma(sin)?|barcha(sini)?|all).*(o'chir|tozal|delete|clear)|^(o'chir|tozal|delete|clear)\s+(hamma|barcha|all)/.test(lower)) {
+      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
+      await ctx.reply("🧠 Barcha saqlangan xotira o'chirildi.");
+      return;
+    }
+
+    const deleteMatch = lower.match(/(?:o'chir|ochir|delete|remove)\s*(?:raqam|nomer|#)?\s*(\d+)/)
+      || lower.match(/(\d+)[^\d]*(?:xotira|memory)[^\d]*(?:o'chir|ochir|delete|remove)/);
+    if (deleteMatch) {
+      const index = Number(deleteMatch[1]) - 1;
+      if (!Number.isInteger(index) || index < 0 || index >= memories.length) {
+        await ctx.reply("🧠 Bunday raqamdagi xotira topilmadi.");
+        return;
+      }
+      const removed = memories.splice(index, 1)[0];
+      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: memories } });
+      await ctx.reply(`🧠 O'chirildi: ${removed}`);
+      return;
+    }
+
+    await saveUserMemory(ctx, text);
+  }
+
   bot.command("xotira", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
     const source = ctx.message?.text || ctx.text || "";
     const text = source.replace(/^\/xotira(?:@\S+)?(?:\s+|$)/i, "").trim();
     if (text) {
-      await saveUserMemory(ctx, text);
+      await manageUserMemory(ctx, text);
       return;
     }
     memoryStates.add(ctx.from.id);
-    await ctx.reply("🧠 AI xotirasiga saqlamoqchi bo'lgan matnni yuboring.\nBekor qilish: /cancel");
+    const memories = await getUserMemories(ctx.from.id);
+    await ctx.reply(
+      `🧠 <b>Xotira boshqaruvi</b>\n\n${esc(memoryList(memories))}\n\n` +
+        "Matn yuboring yoki oddiy tilda ayting: «ko‘rsat», «3-xotirani o‘chir», «hammasini o‘chir» yoki yangi ma'lumotni saqlang.\nBekor qilish: /cancel",
+      html(),
+    );
   });
 
   bot.command("help", async (ctx) => {
@@ -818,7 +897,7 @@ function registerAiChat(bot, {
       }
       memoryStates.delete(ctx.from.id);
       ctx.handled = true;
-      await saveUserMemory(ctx, text);
+      await manageUserMemory(ctx, text);
       return;
     }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
