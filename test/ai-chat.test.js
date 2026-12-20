@@ -383,6 +383,30 @@ test("owner configures Cloudflare and bot generates an image", async () => {
   assert.ok(h.calls.some((c) => c.method === "sendPhoto" && c.payload.chat_id === USER));
 });
 
+test("admin manually sets separate request and image limits", async () => {
+  const h = setup();
+  await h.press(OWNER, "aik:limit");
+  await h.say(OWNER, "37");
+  assert.equal((await h.db.AiSettings.findOne({ _id: "main" })).dailyLimit, 37);
+
+  await h.press(OWNER, "aik:imagelimit");
+  await h.say(OWNER, "4");
+  assert.equal((await h.db.AiSettings.findOne({ _id: "main" })).imageDailyLimit, 4);
+});
+
+test("image limit is separate and blocks image requests independently", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { imageDailyLimit: 1, cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "Menga rasmni yarat: quyoshli bog'");
+  await h.say(USER, "Menga rasmni yarat: tungi shahar");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text || "", /rasm limiti tugadi/);
+});
+
 test("xotira without text keeps normal AI chat available", async () => {
   const h = setup();
   await h.say(USER, "/xotira");

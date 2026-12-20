@@ -27,7 +27,6 @@ const ALWAYS_HELPFUL_POLICY =
   "- Fizika yoki boshqa ilmiy masalalarni tartibli yech: berilganlar, izlanayotgan kattalik, qo'llaniladigan qonun/formula, o'rniga qo'yish, hisob, yakuniy javob va birliklarni alohida ko'rsat.\n" +
   "- Formula va belgilarni LaTeX, dollor belgilari, orqaga burilishlar yoki kod bloklari ko'rinishida yozma. Oddiy, inson o'qiydigan matn va Unicode belgilaridan foydalan (masalan: θ, λ, Δ, Ω, π, ², ³). Kerak bo'lganda oddiy chiziqli yozuv ishlat: sin i / sin r = v1 / v2 yoki n1 sin θ1 = n2 sin θ2.\n" +
   "- Simvollarni bir xilda saqlashga, indexlarni tushunarli yozishga (masalan: v₁, v₂, R₁, R₂) va yakuniy javobni qalin yoki emoji bilan ajratishga e'tibor qil. Telegram HTML kodlaridan emas, oddiy matndan foydalan.";
-const LIMIT_PRESETS = [0, 10, 20, 50, 100, 200];
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
 const MEMORY_ENTRIES = 20;
@@ -201,6 +200,7 @@ function registerAiChat(bot, {
         model: GEMINI_MODEL,
         systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`,
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
+        imageDailyLimit: Number.isSafeInteger(stored.imageDailyLimit) ? stored.imageDailyLimit : 0,
         cloudflareAccountId: typeof stored.cloudflareAccountId === "string" ? stored.cloudflareAccountId.trim() : "",
         cloudflareApiToken: (() => {
           if (!stored.cloudflareApiTokenEncrypted) return "";
@@ -605,6 +605,7 @@ function registerAiChat(bot, {
       `🔑 API tokenlar: <b>${keys.length}</b> (faol ${active}${cooling ? `, kutishda ${cooling}` : ""}, o'chgan ${keys.length - active})\n` +
       `🧠 Model: <code>${esc(settings.model)}</code>\n` +
       `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
+      `🎨 Rasm kunlik limiti: <b>${settings.imageDailyLimit ? `${settings.imageDailyLimit} ta rasm` : "cheksiz"}</b>\n` +
       `📝 Tizim ko'rsatmasi: <b>${settings.systemPrompt ? (settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? "standart" : "maxsus") : "o'chirilgan"}</b>\n` +
       `☁️ Cloudflare rasm generatsiyasi: <b>${settings.cloudflareAccountId && settings.cloudflareApiToken ? "sozlangan" : "sozlanmagan"}</b>\n` +
       `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
@@ -621,6 +622,7 @@ function registerAiChat(bot, {
             { text: "🧠 Model", callback_data: "aik:model" },
             { text: "📏 Kunlik limit", callback_data: "aik:limit" },
           ],
+          [{ text: "🎨 Rasm kunlik limiti", callback_data: "aik:imagelimit" }],
           [
             { text: "📝 Tizim ko'rsatmasi", callback_data: "aik:prompt" },
             { text: "📊 AI statistika", callback_data: "aik:stats" },
@@ -956,11 +958,21 @@ function registerAiChat(bot, {
         await ctx.answer({ text: "Modelni o‘zgartirish taqiqlangan", show_alert: true });
         return;
       case "limit": {
-        const settings = await getSettings();
-        const next = LIMIT_PRESETS[(LIMIT_PRESETS.indexOf(settings.dailyLimit) + 1) % LIMIT_PRESETS.length];
-        await saveSettings({ dailyLimit: next });
-        await ctx.answer({ text: `Kunlik limit: ${next || "cheksiz"}` });
-        await show(await aiPanel());
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "request-limit" });
+        await ctx.reply(
+          "📏 <b>Kunlik so'rov limiti</b>\n\nHar bir foydalanuvchi uchun 0 yoki musbat butun son yuboring.\n0 — cheksiz.\nBekor qilish: /cancel",
+          html(),
+        );
+        return;
+      }
+      case "imagelimit": {
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "image-limit" });
+        await ctx.reply(
+          "🎨 <b>Kunlik rasm limiti</b>\n\nHar bir foydalanuvchi uchun 0 yoki musbat butun son yuboring.\n0 — cheksiz.\nBekor qilish: /cancel",
+          html(),
+        );
         return;
       }
       case "prompt": {
@@ -1086,6 +1098,20 @@ function registerAiChat(bot, {
       await ctx.reply(`✅ Tizim ko'rsatmasi saqlandi.\n\n${panel.text}`, html(panel.markup));
       return;
     }
+    if (state.type === "request-limit" || state.type === "image-limit") {
+      if (!/^\d{1,6}$/.test(text)) {
+        await ctx.reply("Faqat 0 yoki musbat butun son yuboring.");
+        return;
+      }
+      const limit = Number(text);
+      states.delete(ctx.from.id);
+      if (state.type === "request-limit") await saveSettings({ dailyLimit: limit });
+      else await saveSettings({ imageDailyLimit: limit });
+      if (typeof ctx.answer === "function") await ctx.answer();
+      const panel = await aiPanel();
+      await ctx.reply(`✅ ${state.type === "request-limit" ? "Kunlik so'rov" : "Kunlik rasm"} limiti saqlandi: <b>${limit || "cheksiz"}</b>\n\n${panel.text}`, html(panel.markup));
+      return;
+    }
     if (state.type === "cf-account") {
       if (!/^[A-Za-z0-9_-]{20,80}$/.test(text)) {
         await ctx.reply("Account/User ID noto'g'ri ko'rinadi. Iltimos, Cloudflare Account ID ni qayta yuboring.");
@@ -1172,9 +1198,22 @@ function registerAiChat(bot, {
         await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
         return;
       }
+      const settings = await getSettings();
+      const today = tashkentDay();
+      const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
+      const imageDay = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
+      if (settings.imageDailyLimit > 0 && imageDay >= settings.imageDailyLimit && ctx.from.id !== ownerId) {
+        await ctx.reply(`🚫 Bugungi rasm limiti tugadi (${settings.imageDailyLimit} ta rasm). Ertaga yana urinib ko'ring.`);
+        return;
+      }
       try {
         const image = await generateCloudflareImage(prompt);
         await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", { caption: `🎨 <b>Cloudflare bilan yaratildi</b>\n${esc(prompt.slice(0, 500))}`, parse_mode: "HTML" });
+        await AiUsers.updateOne(
+          { _id: ctx.from.id },
+          { $set: { imageDay: today, imageCount: imageDay + 1 } },
+          { upsert: true },
+        );
       } catch (error) {
         console.error("Cloudflare rasm xatosi:", error.message);
         await ctx.reply(`🎨 Rasm yaratib bo'lmadi: ${esc(error.message.slice(0, 300))}`);
