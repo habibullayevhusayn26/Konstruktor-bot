@@ -618,6 +618,21 @@ function registerAiChat(bot, {
     return { width, height, matchedText: match[0] };
   }
 
+  function parseRequestedAspectRatio(text) {
+    const source = String(text || "");
+    const match = source.match(/(?:\b|\s)(16\s*[:\/]\s*9|9\s*[:\/]\s*16|4\s*[:\/]\s*3|3\s*[:\/]\s*4|1\s*[:\/]\s*1)(?:\b|\s)/i);
+    if (!match) return null;
+    const normalized = match[1].replace(/\s/g, "").replace("/", ":");
+    const presets = {
+      "16:9": { width: 1280, height: 720 },
+      "9:16": { width: 720, height: 1280 },
+      "4:3": { width: 1024, height: 768 },
+      "3:4": { width: 768, height: 1024 },
+      "1:1": { width: 1024, height: 1024 },
+    };
+    return { ...(presets[normalized] || {}), matchedText: match[0].trim(), ratio: normalized };
+  }
+
   function removeImageSizeFromPrompt(text, size) {
     if (!size) return text;
     return String(text || "")
@@ -1259,15 +1274,15 @@ function registerAiChat(bot, {
       return;
     }
     const imageIntent =
-      /(?:rasm|surat|tasvir|picture|image).*(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat)/i.test(text) ||
-      /(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat).*(?:rasm|surat|tasvir|picture|image)/i.test(text) ||
+      /(?:rasm|surat|tasvir|picture|image).*(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat|yubor)/i.test(text) ||
+      /(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat|yubor).*(?:rasm|surat|tasvir|picture|image)/i.test(text) ||
       /\b(?:app\s*icon|avatar\s*logo|logo|illustration|render)\b/i.test(text) ||
       /generate\s+(?:an?\s+)?image|image\s*:/i.test(text);
     if (imageIntent) {
       const prompt = text
         .replace(/^(?:menga\s+)?/i, "")
-        .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?)[,:;-]?\s*/i, "")
-        .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
+        .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*/i, "")
+        .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
         .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
         .replace(/^image\s*:\s*/i, "")
         .trim();
@@ -1275,7 +1290,7 @@ function registerAiChat(bot, {
         await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
         return;
       }
-      const requestedSize = parseRequestedImageSize(prompt);
+      const requestedSize = parseRequestedImageSize(prompt) || parseRequestedAspectRatio(prompt);
       const imagePrompt = removeImageSizeFromPrompt(prompt, requestedSize) || prompt;
       const settings = await getSettings();
       const today = tashkentDay();

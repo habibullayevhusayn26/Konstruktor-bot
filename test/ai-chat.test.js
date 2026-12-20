@@ -387,6 +387,26 @@ test("natural Uzbek image request with yasab ber is detected", async () => {
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
+test("16:9 image request is routed and uses landscape dimensions", async () => {
+  const h = setup({
+    cloudflare: async () => {
+      const png = await sharp({
+        create: { width: 32, height: 32, channels: 3, background: "#336699" },
+      }).png().toBuffer();
+      return jsonResponse(200, { result: { image: png.toString("base64") } });
+    },
+  });
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "16:9 o'lchamda tabiat rasmini yubor");
+  const sent = h.calls.find((c) => c.method === "sendPhoto");
+  assert.ok(sent);
+  assert.match(sent.payload.caption, /1280×720/);
+});
+
 test("English app icon and avatar logo prompts are sent to image generation", async () => {
   const h = setup();
   await h.db.AiSettings.updateOne(
