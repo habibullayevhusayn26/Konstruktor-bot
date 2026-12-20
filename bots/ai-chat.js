@@ -44,7 +44,9 @@ const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const CLOUDFLARE_IMAGE_FALLBACK_MODEL = "@cf/stabilityai/stable-diffusion-xl-base-1.0";
+const CLOUDFLARE_TTS_MODEL = "@cf/deepgram/aura-1";
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
+const CLOUDFLARE_TTS_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
@@ -499,6 +501,15 @@ function registerAiChat(bot, {
           .trim();
       }
       await sendAnswer(ctx.chat.id, answerText);
+      try {
+        const settings = await getSettings();
+        if (settings.cloudflareAccountId && settings.cloudflareApiToken) {
+          const voice = await generateCloudflareSpeech(answerText);
+          await bot.sendVoice(ctx.chat.id, voice, "ai-javob.mp3");
+        }
+      } catch (error) {
+        console.error("AI ovozli javob xatosi:", error.message);
+      }
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
       await AiUsers.updateOne(
@@ -608,6 +619,34 @@ function registerAiChat(bot, {
       runModel(CLOUDFLARE_IMAGE_MODEL),
       runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL),
     ]);
+  }
+
+  async function generateCloudflareSpeech(text) {
+    const settings = await getSettings();
+    if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
+      throw new Error("Cloudflare ovoz sozlamalari mavjud emas.");
+    }
+    const response = await fetchImpl(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/${CLOUDFLARE_TTS_MODEL}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${settings.cloudflareApiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text: String(text || "").slice(0, 2000) }),
+        signal: AbortSignal.timeout(CLOUDFLARE_TTS_TIMEOUT_MS),
+      },
+    );
+    const contentType = response.headers?.get?.("content-type") || "";
+    if (!response.ok) throw new Error(`Ovoz yaratish xatosi (${response.status})`);
+    if (/^audio\//i.test(contentType) && typeof response.arrayBuffer === "function") {
+      return Buffer.from(await response.arrayBuffer());
+    }
+    const data = await response.json();
+    const encoded = data?.result?.audio || data?.result?.data || data?.audio;
+    if (typeof encoded !== "string") throw new Error("Ovoz qaytmadi.");
+    return Buffer.from(encoded, /^[A-Za-z0-9+/=\r\n]+$/.test(encoded) ? "base64" : "utf8");
   }
 
   function parseRequestedImageSize(text) {
