@@ -596,6 +596,7 @@ function registerAiChat(bot, {
   /* ---------- Buyruqlar ---------- */
   bot.command("start", async (ctx) => {
     if (ctx.chat?.type !== "private") return;
+    states.delete(ctx.from?.id);
     await ctx.reply(
       bot.config?.welcome ||
         "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
@@ -605,15 +606,23 @@ function registerAiChat(bot, {
   });
 
   bot.command("new", async (ctx) => {
+    states.delete(ctx.from?.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
     await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
   });
 
   bot.command("help", async (ctx) => {
+    states.delete(ctx.from?.id);
     await ctx.reply(
       "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
         "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new bosing.",
     );
+  });
+
+  bot.command("cancel", async (ctx) => {
+    if (!isOwner(ctx)) return;
+    states.delete(ctx.from?.id);
+    await ctx.reply("🚫 Kutilayotgan admin matni bekor qilindi.");
   });
 
   /* ---------- Admin tugmalari ---------- */
@@ -751,7 +760,12 @@ function registerAiChat(bot, {
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
     if (!state) return;
     const text = (ctx.message.text || "").trim();
-    if (!text || text.startsWith("/")) return;
+    if (!text) return;
+    if (text.startsWith("/")) {
+      ctx.handled = true;
+      states.delete(ctx.from.id);
+      return;
+    }
     ctx.handled = true;
 
     if (state.type === "keys") {

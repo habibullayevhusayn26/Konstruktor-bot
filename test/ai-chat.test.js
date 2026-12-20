@@ -272,3 +272,31 @@ test("new admin prompt replaces the old prompt and adds emoji/help policy", asyn
   assert.match(instruction, /emojilar ishlat/);
   assert.match(instruction, /Doimiy qoidalar/);
 });
+
+test("slash commands and ordinary text do not become pending admin prompt", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { systemPrompt: "Mavjud ko'rsatkich." } },
+    { upsert: true },
+  );
+
+  await h.press(OWNER, "aik:prompt");
+  await h.say(OWNER, "/new");
+  await h.say(OWNER, "Oddiy matn");
+
+  const prompt = await h.db.AiSettings.findOne({ _id: "main" });
+  assert.equal(prompt.systemPrompt, "Mavjud ko'rsatkich.");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Yangi suhbat boshlandi/.test(c.payload.text)));
+});
+
+test("cancel clears pending admin prompt input", async () => {
+  const h = setup();
+  await h.press(OWNER, "aik:prompt");
+  await h.say(OWNER, "/cancel");
+  await h.say(OWNER, "Bu matn prompt bo'lmasligi kerak.");
+
+  const prompt = await h.db.AiSettings.findOne({ _id: "main" });
+  assert.equal(prompt, null);
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /admin matni bekor qilindi/.test(c.payload.text)));
+});
