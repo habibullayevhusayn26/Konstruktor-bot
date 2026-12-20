@@ -399,6 +399,22 @@ test("English app icon and avatar logo prompts are sent to image generation", as
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
+test("image prompt preserves named objects and adds accuracy constraints", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "menga cS2 aloqasi bor rasm yasab ber");
+  const cfRequest = h.requests.find((r) => r.url.includes("api.cloudflare.com"));
+  assert.ok(cfRequest);
+  const sentPrompt = cfRequest.body.prompt;
+  assert.match(sentPrompt, /cS2/i);
+  assert.match(sentPrompt, /Preserve exact named characters, objects, brands and abbreviations/);
+  assert.match(sentPrompt, /Do not invent or replace them/);
+});
+
 test("image request dimensions are removed from prompt and applied to output", async () => {
   const h = setup({
     cloudflare: async () => {

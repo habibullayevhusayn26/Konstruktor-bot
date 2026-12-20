@@ -637,6 +637,24 @@ function registerAiChat(bot, {
       .toBuffer();
   }
 
+  async function refineImagePrompt(rawPrompt) {
+    const source = String(rawPrompt || "").trim();
+    if (!source) return source;
+    if (!process.env.GEMINI_IMAGE_PROMPT_REWRITE) {
+      // Cloudflare uchun qisqa, texnik va aniq ingliz prompti; foydalanuvchi
+      // matnidagi o‘ziga xos nomlar va so'zlarni saqlab qolish kerak.
+      return [
+        "Create an accurate image matching this user request:",
+        source,
+        "No text unless explicitly requested.",
+        "Preserve exact named characters, objects, brands and abbreviations.",
+        "Do not invent or replace them with similar objects.",
+        "High detail, coherent anatomy, correct spelling, single main scene.",
+      ].join("\n");
+    }
+    return source;
+  }
+
   /* ---------- Admin: AI sozlamalari ---------- */
   async function aiPanel() {
     const settings = await getSettings();
@@ -1279,7 +1297,7 @@ function registerAiChat(bot, {
       }, 900);
       const generationStartedAt = Date.now();
       try {
-        let image = await generateCloudflareImage(imagePrompt);
+        let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
         image = await resizeGeneratedImage(image, requestedSize);
         clearInterval(progressTimer);
         await bot.api("editMessageText", {
