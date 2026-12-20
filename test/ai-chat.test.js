@@ -386,6 +386,28 @@ test("natural Uzbek image request with yasab ber is detected", async () => {
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
+test("Cloudflare image generation uses the available FLUX model", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "Menga mushukcha rasm yasab ber");
+  assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
+});
+
+test("AI prompt adapts tone and avoids robotic answers", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Nima deysan?");
+  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  const prompt = request.body.systemInstruction.parts[0].text;
+  assert.match(prompt, /insonona/);
+  assert.match(prompt, /ohangiga moslash/);
+  assert.match(prompt, /jahl/i);
+});
+
 test("owner configures Cloudflare and bot generates an image", async () => {
   const h = setup();
   await h.press(OWNER, "aik:cf");

@@ -21,6 +21,11 @@ const DEFAULT_SYSTEM_PROMPT =
 const ALWAYS_HELPFUL_POLICY =
   "\n\nDoimiy qoidalar:\n" +
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
+  "- Robot yoki mexanik yordamchi kabi sovuq javob qaytarma: tabiiy, samimiy va o'ziga xos insonona gapir.\n" +
+  "- Foydalanuvchi ohangiga moslash: jiddiy/rasmiy savolda qisqa, aniq va jiddiy javob ber; quvnoq yoki hazil-mutoyiba ohangida zarur joylarda yumshoq hazil, kulgili emoji yoki ifodani ishlat.\n" +
+  "- Jahldor, keskin yoki qattiq yozgan foydalanuvchini yanada qizdirma; tinchlantiruvchi, qisqa, loyqa qilmasdan amaliy javob ber; istagani bo'yicha energiaga moslashib, lekin hurmatli qol.\n" +
+  "- Javobni uzun kirish so'zlari bilan cho'zma; 3-5 jumladan uzun bo'lsa ham ma'noga ega qismlarga bo'l; takrorlamaslikka harakat qil.\n" +
+  "- Har bir javobda emoji majburiy emas; matnga o'rinli bo'lsa 1-3 ta emoji yoki bitta mos ifoda ishlat.\n" +
   "- Iloji bo'lsa javoblarda mos va o'rinli emojilar ishlat, lekin matnni professional va o'qilishi oson saqlab qol.\n" +
   "- Rasm, ovozli xabar, audio va videoni ko'rgan/tinglagan ma'lumot asosida tahlil qil; tasdiqlanmagan narsani taxmin qilma.\n" +
   "- Agar topshiriq yetarli darajada aniq bo'lmasa, bir qisqa aniqlovchi savol ber.\n" +
@@ -34,7 +39,7 @@ const MEMORY_CHARS = 4000;
 const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
-const CLOUDFLARE_IMAGE_MODEL = "@cf/bytedance/stable-diffusion-xl-lightning";
+const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const REQUEST_TIMEOUT_MS = 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
