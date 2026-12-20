@@ -186,18 +186,6 @@ class BotConstructor {
     );
   }
 
-  async sendVoice(chatId, voice, filename = "voice.mp3", options = {}) {
-    return this._sendFileUpload(
-      "sendVoice",
-      "voice",
-      "audio/mpeg",
-      chatId,
-      voice,
-      filename,
-      options,
-    );
-  }
-
   async sendDocument(chatId, document, filename, options = {}) {
     return this._sendFileUpload(
       "sendDocument",

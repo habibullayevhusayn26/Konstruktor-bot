@@ -84,10 +84,6 @@ function setup({ gemini, cloudflare } = {}) {
     calls.push({ method: "sendPhoto", payload: { chat_id: chatId, photo, filename, ...options } });
     return { message_id: calls.length };
   };
-  bot.sendVoice = async (chatId, voice, filename, options = {}) => {
-    calls.push({ method: "sendVoice", payload: { chat_id: chatId, voice, filename, ...options } });
-    return { message_id: calls.length };
-  };
   const requests = [];
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
@@ -504,22 +500,6 @@ test("AI prompt adapts tone and avoids robotic answers", async () => {
   assert.match(prompt, /insonona/);
   assert.match(prompt, /ohangiga moslash/);
   assert.match(prompt, /jahl/i);
-});
-
-test("AI sends a voice reply when Cloudflare voice credentials are configured", async () => {
-  const h = setup({
-    cloudflare: (url) => url.includes("@cf/deepgram/aura-1")
-      ? jsonResponse(200, { result: { audio: "SUQz" } })
-      : jsonResponse(200, { result: { image: "iVBORw0KGgo=" } }),
-  });
-  await addKeys(h, GOOD_KEY);
-  await h.db.AiSettings.updateOne(
-    { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
-    { upsert: true },
-  );
-  await h.say(USER, "Salom");
-  assert.ok(h.calls.some((c) => c.method === "sendVoice" && c.payload.chat_id === USER));
 });
 
 test("owner configures Cloudflare and bot generates an image", async () => {
