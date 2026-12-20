@@ -21,6 +21,8 @@ const DEFAULT_SYSTEM_PROMPT =
 const ALWAYS_HELPFUL_POLICY =
   "\n\nDoimiy qoidalar:\n" +
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
+  "- Oddiy foydalanuvchilarga Gemini/Cloudflare, API kalitlari/tokenlari, Account/User ID, server/provider/manba nomi, ichki konfiguratsiya, loglar yoki botning texnik sozlamalari haqida hech qanday ma'lumot bermaslik. Bunday so'rovga qisqa: «Bu ma'lumotlarni xavfsizlik sababli ulashmayman. Sizga yordam berishga davom qila olaman.» deb javob ber.\n" +
+  "- Bot egasi/admin bo'lsa ham oddiy chat foydalanuvchisi oldida texnik sirlar yoki manbalarni oshkor qilma; faqat admin panel ichidagi vakolatli egasiga tegishli.\n" +
   "- Robot yoki mexanik yordamchi kabi sovuq javob qaytarma: tabiiy, samimiy va o'ziga xos insonona gapir.\n" +
   "- Foydalanuvchi ohangiga moslash: jiddiy/rasmiy savolda qisqa, aniq va jiddiy javob ber; quvnoq yoki hazil-mutoyiba ohangida zarur joylarda yumshoq hazil, kulgili emoji yoki ifodani ishlat.\n" +
   "- Jahldor, keskin yoki qattiq yozgan foydalanuvchini yanada qizdirma; tinchlantiruvchi, qisqa, loyqa qilmasdan amaliy javob ber; istagani bo'yicha energiaga moslashib, lekin hurmatli qol.\n" +
@@ -1224,17 +1226,37 @@ function registerAiChat(bot, {
         await ctx.reply(`🚫 Bugungi rasm limiti tugadi (${settings.imageDailyLimit} ta rasm). Ertaga yana urinib ko'ring.`);
         return;
       }
+      const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
+      const progressTimer = setInterval(async () => {
+        const elapsed = Date.now() - generationStartedAt;
+        const percent = Math.min(92, 10 + Math.floor(elapsed / 900));
+        await bot.api("editMessageText", {
+          chat_id: ctx.chat.id,
+          message_id: progressMessage.message_id,
+          text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
+        }).catch(() => {});
+      }, 900);
+      const generationStartedAt = Date.now();
       try {
         const image = await generateCloudflareImage(prompt);
-        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", { caption: `🎨 <b>Cloudflare bilan yaratildi</b>\n${esc(prompt.slice(0, 500))}`, parse_mode: "HTML" });
+        clearInterval(progressTimer);
+        await bot.api("editMessageText", {
+          chat_id: ctx.chat.id,
+          message_id: progressMessage.message_id,
+          text: "✅ Rasm tayyor! Yuborilmoqda...",
+        }).catch(() => {});
+        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", { caption: `🎨 <b>Rasm tayyor</b>\n${esc(prompt.slice(0, 500))}`, parse_mode: "HTML" });
+        await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
         await AiUsers.updateOne(
           { _id: ctx.from.id },
           { $set: { imageDay: today, imageCount: imageDay + 1 } },
           { upsert: true },
         );
       } catch (error) {
+        clearInterval(progressTimer);
+        await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
         console.error("Cloudflare rasm xatosi:", error.message);
-        await ctx.reply(`🎨 Rasm yaratib bo'lmadi: ${esc(error.message.slice(0, 300))}`);
+        await ctx.reply("🎨 Rasm yaratib bo'lmadi. Iltimos, bir ozdan so'ng qayta urinib ko'ring.");
       }
       return;
     }

@@ -397,6 +397,26 @@ test("Cloudflare image generation uses the available FLUX model", async () => {
   assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
 });
 
+test("image generation shows progress and never exposes Cloudflare errors", async () => {
+  const h = setup({
+    cloudflare: () => ({
+      ok: false,
+      status: 403,
+      headers: { get: () => "application/json" },
+      json: async () => ({ errors: [{ message: "Cloudflare account secret exposed" }] }),
+    }),
+  });
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, "Menga mushukcha rasm yasab ber");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Rasm yaratilmoqda/.test(c.payload.text)));
+  const ownerErrorReplies = h.calls.filter((c) => c.method === "sendMessage" && /Cloudflare|Account|token|api/i.test(c.payload.text));
+  assert.equal(ownerErrorReplies.length, 0);
+});
+
 test("AI prompt adapts tone and avoids robotic answers", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
