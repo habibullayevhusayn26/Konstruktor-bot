@@ -555,6 +555,9 @@ class BotConstructor {
       const command = commandText.split("@")[0].toLowerCase();
       const handler = this.commands.get(command);
       if (handler) {
+        if (typeof this.templateControls?.cancelPending === "function") {
+          await Promise.resolve(this.templateControls.cancelPending(context)).catch(() => {});
+        }
         await this._runWithLoading(handler, context);
         return;
       }

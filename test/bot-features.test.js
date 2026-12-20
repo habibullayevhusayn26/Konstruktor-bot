@@ -327,6 +327,28 @@ test("bot constructor dispatches messages, photos, callbacks and middleware", as
   assert.deepEqual(seen, ["command", "text", "photo", "callback:42", "channel:new post"]);
 });
 
+test("a new slash command cancels template pending input before running", async () => {
+  const bot = new BotConstructor("test-token");
+  const seen = [];
+  bot.templateControls = {
+    cancelPending: async (ctx) => {
+      seen.push(`cancel:${ctx.from.id}`);
+      return true;
+    },
+  };
+  bot.command("start", async (ctx) => seen.push(`start:${ctx.from.id}`));
+  bot.command("xotira", async (ctx) => seen.push(`xotira:${ctx.from.id}`));
+
+  await bot.processUpdate({
+    message: { chat: { id: 1, type: "private" }, from: { id: 7 }, text: "/xotira" },
+  });
+  await bot.processUpdate({
+    message: { chat: { id: 1, type: "private" }, from: { id: 7 }, text: "/start" },
+  });
+
+  assert.deepEqual(seen, ["cancel:7", "xotira:7", "cancel:7", "start:7"]);
+});
+
 test("polling subscribes to channel post updates", async () => {
   const bot = new BotConstructor("test-token");
   let pollingPayload;

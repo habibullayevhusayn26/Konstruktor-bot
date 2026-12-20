@@ -1029,7 +1029,10 @@ function registerAiChat(bot, {
 
   return {
     async cancelPending(ctx) {
-      return states.delete(ctx?.from?.id);
+      const userId = ctx?.from?.id;
+      const deletedState = states.delete(userId);
+      const deletedMemoryState = memoryStates.delete(userId);
+      return deletedState || deletedMemoryState;
     },
   };
 }
