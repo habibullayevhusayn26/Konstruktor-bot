@@ -70,7 +70,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini } = {}) {
+function setup({ gemini, cloudflare } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -79,10 +79,17 @@ function setup({ gemini } = {}) {
     return { message_id: calls.length };
   };
   bot.downloadFile = async (filePath) => Buffer.from(`media:${filePath}`);
+  bot.sendPhoto = async (chatId, photo, filename, options = {}) => {
+    calls.push({ method: "sendPhoto", payload: { chat_id: chatId, photo, filename, ...options } });
+    return { message_id: calls.length };
+  };
   const requests = [];
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
     requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
+    if (url.includes("api.cloudflare.com/client/v4/accounts/")) {
+      return (cloudflare || (() => jsonResponse(200, { result: { image: "iVBORw0KGgo=" } })))(url, init);
+    }
     if (url.includes("/models?")) {
       return key === BAD_KEY
         ? jsonResponse(400, { error: { message: "API key not valid", details: [{ reason: "API_KEY_INVALID" }] } })
@@ -364,6 +371,16 @@ test("normal chat saves text prefixed by saqlab qoy", async () => {
   await h.say(USER, "saqlab qo'y mening sevimli rangim ko'k");
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.deepEqual(user.memory, ["mening sevimli rangim ko'k"]);
+});
+
+test("owner configures Cloudflare and bot generates an image", async () => {
+  const h = setup();
+  await h.press(OWNER, "aik:cf");
+  await h.say(OWNER, "1234567890abcdefghijkl");
+  await h.say(OWNER, "cloudflare-token-1234567890");
+  await h.say(USER, "Menga quyosh bot qo'rg'oni rasmini yarat");
+  assert.ok(h.requests.some((r) => r.url.includes("api.cloudflare.com/client/v4/accounts/")));
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto" && c.payload.chat_id === USER));
 });
 
 test("xotira without text keeps normal AI chat available", async () => {

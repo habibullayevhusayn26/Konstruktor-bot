@@ -35,6 +35,7 @@ const MEMORY_CHARS = 4000;
 const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const CLOUDFLARE_IMAGE_MODEL = "@cf/bytedance/stable-diffusion-xl-lightning";
 const REQUEST_TIMEOUT_MS = 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
@@ -200,6 +201,11 @@ function registerAiChat(bot, {
         model: GEMINI_MODEL,
         systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`,
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
+        cloudflareAccountId: typeof stored.cloudflareAccountId === "string" ? stored.cloudflareAccountId.trim() : "",
+        cloudflareApiToken: (() => {
+          if (!stored.cloudflareApiTokenEncrypted) return "";
+          try { return decryptSecret(stored.cloudflareApiTokenEncrypted); } catch { return ""; }
+        })(),
       },
     };
     return settingsCache.value;
@@ -552,6 +558,40 @@ function registerAiChat(bot, {
     return downloadMedia(fileId, "image/jpeg", "rasm", MAX_PHOTO_BYTES);
   }
 
+  async function generateCloudflareImage(prompt) {
+    const settings = await getSettings();
+    if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
+      throw new Error("Cloudflare Account ID yoki API token sozlanmagan.");
+    }
+    const response = await fetchImpl(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/${CLOUDFLARE_IMAGE_MODEL}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${settings.cloudflareApiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ prompt }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+    );
+    const contentType = response.headers?.get?.("content-type") || "";
+    if (!response.ok) {
+      let detail = "";
+      try { detail = JSON.stringify(await response.json()); } catch {}
+      throw new Error(`Cloudflare rasm xatosi (${response.status}) ${detail}`.slice(0, 500));
+    }
+    if (/^image\//i.test(contentType) && typeof response.arrayBuffer === "function") {
+      return Buffer.from(await response.arrayBuffer());
+    }
+    const data = await response.json();
+    if (data?.result?.image) {
+      const encoded = data.result.image;
+      return Buffer.from(encoded, typeof encoded === "string" && /^[A-Za-z0-9+/=\r\n]+$/.test(encoded) ? "base64" : "utf8");
+    }
+    throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
+  }
+
   /* ---------- Admin: AI sozlamalari ---------- */
   async function aiPanel() {
     const settings = await getSettings();
@@ -566,6 +606,7 @@ function registerAiChat(bot, {
       `🧠 Model: <code>${esc(settings.model)}</code>\n` +
       `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
       `📝 Tizim ko'rsatmasi: <b>${settings.systemPrompt ? (settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? "standart" : "maxsus") : "o'chirilgan"}</b>\n` +
+      `☁️ Cloudflare rasm generatsiyasi: <b>${settings.cloudflareAccountId && settings.cloudflareApiToken ? "sozlangan" : "sozlanmagan"}</b>\n` +
       `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
       (keys.length ? "" : "\n\n⚠️ Bot ishlashi uchun kamida bitta Gemini API token qo'shing.");
     return {
@@ -584,6 +625,7 @@ function registerAiChat(bot, {
             { text: "📝 Tizim ko'rsatmasi", callback_data: "aik:prompt" },
             { text: "📊 AI statistika", callback_data: "aik:stats" },
           ],
+          [{ text: "🎨 Cloudflare rasm so'lamlari", callback_data: "aik:cf" }],
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
       },
@@ -938,6 +980,16 @@ function registerAiChat(bot, {
         );
         return;
       }
+      case "cf": {
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "cf-account" });
+        await ctx.reply(
+          "☁️ <b>Cloudflare Account/User ID</b>\n\n" +
+            "Cloudflare dashboard → Account/Home yoki Workers AI sahifasidagi Account ID ni yuboring.\nBekor qilish: /cancel",
+          html(),
+        );
+        return;
+      }
       case "pdefault":
       case "poff":
         states.delete(ctx.from.id);
@@ -1032,6 +1084,34 @@ function registerAiChat(bot, {
       await saveSettings({ systemPrompt: text });
       const panel = await aiPanel();
       await ctx.reply(`✅ Tizim ko'rsatmasi saqlandi.\n\n${panel.text}`, html(panel.markup));
+      return;
+    }
+    if (state.type === "cf-account") {
+      if (!/^[A-Za-z0-9_-]{20,80}$/.test(text)) {
+        await ctx.reply("Account/User ID noto'g'ri ko'rinadi. Iltimos, Cloudflare Account ID ni qayta yuboring.");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await saveSettings({ cloudflareAccountId: text });
+      states.set(ctx.from.id, { type: "cf-token", cfAccountId: text });
+      await ctx.reply(
+        "🔐 Endi <b>Cloudflare API token</b>ni yuboring.\n" +
+          "Workers AI Run Access huquqi bor API token kerak.\n" +
+          "Xavfsizlik uchun yuborilgan token xabari o'chiriladi.\nBekor qilish: /cancel",
+        html(),
+      );
+      return;
+    }
+    if (state.type === "cf-token") {
+      states.delete(ctx.from.id);
+      await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: ctx.message.message_id }).catch(() => {});
+      if (text.length < 20 || text.length > 300) {
+        await ctx.reply("API token noto'g'ri ko'rinadi.");
+        return;
+      }
+      await saveSettings({ cloudflareApiTokenEncrypted: encryptSecret(text) });
+      const panel = await aiPanel();
+      await ctx.reply(`✅ Cloudflare rasm sozlamalari saqlandi.\n\n${panel.text}`, html(panel.markup));
     }
   });
 
@@ -1078,6 +1158,27 @@ function registerAiChat(bot, {
     if (!text || text.startsWith("/")) return;
     if (text.length > MAX_INPUT_CHARS) {
       await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    if (/(?:rasm|surat|rasmini|suratini|picture|image).*(?:yarat|chiz|hosil qil)|(?:yarat|chiz|hosil qil).*(?:rasm|surat)|generate\s+(?:an?\s+)?image|image\s*:/i.test(text)) {
+      const prompt = text
+        .replace(/^(?:menga\s+)?(?:rasm|surat|rasmini|suratini|picture|image)\s+(?:yarat|chiz|hosil qil)\s*[:,-]?\s*/i, "")
+        .replace(/^(?:menga\s+)?(?:yarat|chiz|hosil qil)\s+(?:menga\s+)?(?:rasm|surat)\s*[:,-]?\s*/i, "")
+        .replace(/\s*(?:rasmini|suratini)\s*(?:yarat|chiz|hosil qil)\s*$/i, "")
+        .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
+        .replace(/^image\s*:\s*/i, "")
+        .trim();
+      if (!prompt) {
+        await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
+        return;
+      }
+      try {
+        const image = await generateCloudflareImage(prompt);
+        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", { caption: `🎨 <b>Cloudflare bilan yaratildi</b>\n${esc(prompt.slice(0, 500))}`, parse_mode: "HTML" });
+      } catch (error) {
+        console.error("Cloudflare rasm xatosi:", error.message);
+        await ctx.reply(`🎨 Rasm yaratib bo'lmadi: ${esc(error.message.slice(0, 300))}`);
+      }
       return;
     }
     const explicitSave = explicitMemorySaveText(text);
