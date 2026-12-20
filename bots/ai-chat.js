@@ -114,7 +114,10 @@ function classifyGeminiError(status, body) {
   ) {
     return new GeminiError(message, { status, reason, kind: "invalid" });
   }
-  if (status === 404) return new GeminiError(message, { status, reason, kind: "model" });
+  if (
+    status === 404 ||
+    (status === 400 && /model.*(not found|not exist|not supported)|unknown model/i.test(message))
+  ) return new GeminiError(message, { status, reason, kind: "model" });
   if (status >= 500 || status === 408) return new GeminiError(message, { status, reason, kind: "retry" });
   return new GeminiError(message, { status, reason, kind: "fatal" });
 }
@@ -243,6 +246,9 @@ function registerAiChat(bot, {
       ...(settings.systemPrompt ? { systemInstruction: { parts: [{ text: settings.systemPrompt }] } } : {}),
     };
     let lastError = null;
+    const modelCandidates = [settings.model, ...MODEL_PRESETS].filter(
+      (model, index, models) => models.indexOf(model) === index,
+    );
     for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {
       let key;
       try {
@@ -252,13 +258,49 @@ function registerAiChat(bot, {
         continue;
       }
       await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } });
-      try {
-        const data = await geminiRequest(
-          fetchImpl,
-          `models/${encodeURIComponent(settings.model)}:generateContent`,
-          key,
-          { body },
-        );
+      let keyFinished = false;
+      for (const model of modelCandidates) {
+        let data;
+        try {
+          data = await geminiRequest(
+            fetchImpl,
+            `models/${encodeURIComponent(model)}:generateContent`,
+            key,
+            { body },
+          );
+        } catch (error) {
+          if (!(error instanceof GeminiError)) throw error;
+          lastError = error;
+          if (error.kind === "model") continue;
+          if (error.kind === "rate") {
+            await AiKeys.updateOne({ _id: keyDoc._id }, {
+              $set: { cooldownUntil: new Date(Date.now() + RATE_LIMIT_COOLDOWN_MS), lastError: "Limit tugadi" },
+              $inc: { fails: 1 },
+            });
+            keyFinished = true;
+            break;
+          }
+          if (error.kind === "invalid") {
+            await AiKeys.updateOne({ _id: keyDoc._id }, {
+              $set: { active: false, disabledReason: error.message.slice(0, 200), lastError: "Yaroqsiz" },
+              $inc: { fails: 1 },
+            });
+            await alertOwner(
+              `⚠️ <b>Gemini API token o'chirildi</b>\n<code>${esc(keyDoc.mask)}</code> yaroqsiz: ${esc(error.message.slice(0, 200))}`,
+            );
+            keyFinished = true;
+            break;
+          }
+          if (error.kind === "retry") {
+            await AiKeys.updateOne({ _id: keyDoc._id }, {
+              $set: { cooldownUntil: new Date(Date.now() + SERVER_ERROR_COOLDOWN_MS), lastError: error.message.slice(0, 200) },
+              $inc: { fails: 1 },
+            });
+            keyFinished = true;
+            break;
+          }
+          throw error;
+        }
         await AiKeys.updateOne({ _id: keyDoc._id }, { $inc: { uses: 1 }, $set: { lastError: null } });
         const candidate = data?.candidates?.[0];
         const text = (candidate?.content?.parts || [])
@@ -271,35 +313,8 @@ function registerAiChat(bot, {
           throw new GeminiError(`Bo'sh javob (${reason})`, { kind: "blocked", reason });
         }
         return { text, tokens: Number(data?.usageMetadata?.totalTokenCount) || 0 };
-      } catch (error) {
-        if (!(error instanceof GeminiError)) throw error;
-        lastError = error;
-        if (error.kind === "rate") {
-          await AiKeys.updateOne({ _id: keyDoc._id }, {
-            $set: { cooldownUntil: new Date(Date.now() + RATE_LIMIT_COOLDOWN_MS), lastError: "Limit tugadi" },
-            $inc: { fails: 1 },
-          });
-          continue;
-        }
-        if (error.kind === "invalid") {
-          await AiKeys.updateOne({ _id: keyDoc._id }, {
-            $set: { active: false, disabledReason: error.message.slice(0, 200), lastError: "Yaroqsiz" },
-            $inc: { fails: 1 },
-          });
-          await alertOwner(
-            `⚠️ <b>Gemini API token o'chirildi</b>\n<code>${esc(keyDoc.mask)}</code> yaroqsiz: ${esc(error.message.slice(0, 200))}`,
-          );
-          continue;
-        }
-        if (error.kind === "retry") {
-          await AiKeys.updateOne({ _id: keyDoc._id }, {
-            $set: { cooldownUntil: new Date(Date.now() + SERVER_ERROR_COOLDOWN_MS), lastError: error.message.slice(0, 200) },
-            $inc: { fails: 1 },
-          });
-          continue;
-        }
-        throw error; // model / blocked / fatal — boshqa token bilan ham natija bir xil.
       }
+      if (keyFinished) continue;
     }
     throw lastError || new GeminiError("Barcha tokenlar band.", { kind: "busy" });
   }
@@ -355,9 +370,18 @@ function registerAiChat(bot, {
         result = await generate(contents);
       } catch (error) {
         typing.stopped = true;
+        console.error("AI Chat Gemini xatosi:", {
+          kind: error.kind,
+          status: error.status,
+          message: error.message,
+        });
         await ctx.reply(userErrorText(error));
         if (error.kind === "nokeys" || error.kind === "busy" || error.kind === "model") {
           await alertOwner(ownerErrorText(error, settings));
+        } else if (error.kind === "fatal" || error.kind === "blocked") {
+          await alertOwner(
+            `⚠️ <b>AI Chat API xatosi</b>\n${esc(error.message || "Noma'lum xato").slice(0, 500)}`,
+          );
         }
         return;
       }
@@ -404,6 +428,7 @@ function registerAiChat(bot, {
   function ownerErrorText(error, settings) {
     if (error.kind === "nokeys") return "⚠️ <b>AI Chat</b>: hech qanday Gemini API token qo'shilmagan. Foydalanuvchilar javob ololmayapti.";
     if (error.kind === "model") return `⚠️ <b>AI Chat</b>: <code>${esc(settings.model)}</code> modeli topilmadi. Admin paneldan modelni o'zgartiring.`;
+    if (error.kind === "fatal") return `⚠️ <b>AI Chat API xatosi</b>\n${esc(error.message).slice(0, 500)}`;
     return "⚠️ <b>AI Chat</b>: barcha Gemini API tokenlarning limiti tugadi yoki ular o'chirilgan. Yangi token qo'shing.";
   }
 

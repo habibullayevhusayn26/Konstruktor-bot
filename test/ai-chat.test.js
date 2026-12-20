@@ -206,3 +206,14 @@ test("markdown answers become safe Telegram HTML and long answers are split", ()
   const history = trimHistory([{ role: "model", text: "x" }, { role: "user", text: "y" }]);
   assert.equal(history[0].role, "user");
 });
+
+test("unavailable configured Gemini model falls back to another preset", async () => {
+  const h = setup({
+    gemini: (key, url) => url.includes("gemini-2.5-flash:generateContent")
+      ? jsonResponse(404, { error: { message: "Model gemini-2.5-flash was not found" } })
+      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Zaxira model javobi" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Salom");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Zaxira model javobi/.test(c.payload.text)));
+});
