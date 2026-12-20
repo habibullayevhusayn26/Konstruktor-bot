@@ -12,8 +12,9 @@
 const crypto = require("node:crypto");
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-const DEFAULT_MODEL = "gemini-2.5-flash";
-const MODEL_PRESETS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"];
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_MODEL = GEMINI_MODEL;
+const MODEL_PRESETS = [GEMINI_MODEL];
 const DEFAULT_SYSTEM_PROMPT =
   "Sen foydali, aniq va do'stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, " +
   "o'sha tilda javob ber. Javoblarni qisqa va tushunarli qil.";
@@ -175,7 +176,7 @@ function registerAiChat(bot, {
     settingsCache = {
       at: Date.now(),
       value: {
-        model: stored.model || DEFAULT_MODEL,
+        model: GEMINI_MODEL,
         systemPrompt: typeof stored.systemPrompt === "string" ? stored.systemPrompt : DEFAULT_SYSTEM_PROMPT,
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
       },
@@ -246,9 +247,7 @@ function registerAiChat(bot, {
       ...(settings.systemPrompt ? { systemInstruction: { parts: [{ text: settings.systemPrompt }] } } : {}),
     };
     let lastError = null;
-    const modelCandidates = [DEFAULT_MODEL, settings.model, ...MODEL_PRESETS].filter(
-      (model, index, models) => models.indexOf(model) === index,
-    );
+    const modelCandidates = [GEMINI_MODEL];
     for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {
       let key;
       try {
@@ -658,14 +657,10 @@ function registerAiChat(bot, {
         await ctx.answer();
         const settings = await getSettings();
         await show({
-          text: `🧠 <b>Model</b>\n\nHozirgi: <code>${esc(settings.model)}</code>\n\nRo'yxatdan tanlang yoki «✏️ Boshqa model» orqali nomini yozing.`,
+          text: `🧠 <b>Model</b>\n\nHozirgi: <code>${esc(settings.model)}</code>\n\nModel majburiy ravishda o‘zgartirilmasdan <b>${esc(GEMINI_MODEL)}</b> ishlatiladi.`,
           markup: {
             inline_keyboard: [
-              ...MODEL_PRESETS.map((model) => [{
-                text: `${model === settings.model ? "• " : ""}${model}`,
-                callback_data: `aik:m:${model}`,
-              }]),
-              [{ text: "✏️ Boshqa model", callback_data: "aik:mcustom" }],
+              [{ text: `• ${GEMINI_MODEL}`, callback_data: "aik:model-fixed" }],
               [{ text: "⬅️ Orqaga", callback_data: "aik:home" }],
             ],
           },
@@ -673,15 +668,12 @@ function registerAiChat(bot, {
         return;
       }
       case "m":
-        if (!MODEL_PRESETS.includes(arg)) return ctx.answer();
-        await saveSettings({ model: arg });
-        await ctx.answer({ text: `Model: ${arg}` });
+        if (arg !== GEMINI_MODEL) return ctx.answer();
+        await ctx.answer({ text: `Model majburiy: ${GEMINI_MODEL}` });
         await show(await aiPanel());
         return;
       case "mcustom":
-        await ctx.answer();
-        states.set(ctx.from.id, { type: "model" });
-        await ctx.reply("Model nomini yuboring (masalan: <code>gemini-2.5-flash</code>).\nBekor qilish: /cancel", html());
+        await ctx.answer({ text: "Modelni o‘zgartirish taqiqlangan", show_alert: true });
         return;
       case "limit": {
         const settings = await getSettings();

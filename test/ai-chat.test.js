@@ -207,26 +207,26 @@ test("markdown answers become safe Telegram HTML and long answers are split", ()
   assert.equal(history[0].role, "user");
 });
 
-test("unavailable configured Gemini model falls back to another preset", async () => {
-  const h = setup({
-    gemini: (key, url) => url.includes("gemini-2.5-flash:generateContent")
-      ? jsonResponse(404, { error: { message: "Model gemini-2.5-flash was not found" } })
-      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Zaxira model javobi" }] } }] }),
-  });
-  await addKeys(h, GOOD_KEY);
-  await h.say(USER, "Salom");
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Zaxira model javobi/.test(c.payload.text)));
-});
-
-test("retired configured Gemini model uses the default flash model first", async () => {
-  const h = setup({
-    gemini: (key, url) => url.includes("gemini-2.5-flash:generateContent")
-      ? jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Flash javobi" }] } }] })
-      : jsonResponse(404, { error: { message: "Model is no longer available" } }),
-  });
+test("AI chat strictly uses Gemini 3.5 Flash Lite", async () => {
+  const h = setup();
   await addKeys(h, GOOD_KEY);
   await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { model: "gemini-2.5-pro" } }, { upsert: true });
   await h.say(USER, "Salom");
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Flash javobi/.test(c.payload.text)));
-  assert.ok(h.requests.some((r) => r.url.includes("gemini-2.5-flash:generateContent")));
+  const generationRequests = h.requests.filter((r) => r.url.includes("generateContent"));
+  assert.equal(generationRequests.length, 1);
+  assert.ok(generationRequests[0].url.includes("gemini-3.5-flash-lite:generateContent"));
+});
+
+test("AI chat does not fall back when Gemini 3.5 Flash Lite is unavailable", async () => {
+  const h = setup({
+    gemini: (key, url) => url.includes("gemini-3.5-flash-lite:generateContent")
+      ? jsonResponse(404, { error: { message: "Model is not available" } })
+      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Noto'g'ri fallback" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Salom");
+  const generationRequests = h.requests.filter((r) => r.url.includes("generateContent"));
+  assert.equal(generationRequests.length, 1);
+  assert.ok(generationRequests[0].url.includes("gemini-3.5-flash-lite:generateContent"));
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /xatolik/.test(c.payload.text)));
 });
