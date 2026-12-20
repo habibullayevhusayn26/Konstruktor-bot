@@ -23,6 +23,7 @@ const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
 const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
@@ -337,7 +338,7 @@ function registerAiChat(bot, {
     }
   }
 
-  async function handleChat(ctx, { text, image }) {
+  async function handleChat(ctx, { text, media = [] }) {
     const userId = ctx.from.id;
     if (inFlight.has(userId)) {
       await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
@@ -358,8 +359,11 @@ function registerAiChat(bot, {
     try {
       const history = trimHistory(user.history);
       const parts = [];
-      if (image) parts.push({ inline_data: { mime_type: image.mimeType, data: image.data } });
-      parts.push({ text: text || "Bu rasmda nima bor? Batafsil tushuntir." });
+      for (const item of media) parts.push({ inline_data: { mime_type: item.mimeType, data: item.data } });
+      const defaultPrompt = media.length
+        ? "Bu media faylda nima bor? Mavjud bo'lsa ovoz mazmunini tinglab, rasm va videoni ko'rib batafsil tushuntir."
+        : "Salom.";
+      parts.push({ text: text || defaultPrompt });
       const contents = [
         ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
         { role: "user", parts },
@@ -386,7 +390,8 @@ function registerAiChat(bot, {
       }
       typing.stopped = true;
       await sendAnswer(ctx.chat.id, result.text);
-      const stored = image ? `[rasm] ${text || ""}`.trim() : text;
+      const mediaLabel = media.length ? `[${media[0].kind}]` : "";
+      const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
       await AiUsers.updateOne(
         { _id: userId },
         {
@@ -431,13 +436,29 @@ function registerAiChat(bot, {
     return "⚠️ <b>AI Chat</b>: barcha Gemini API tokenlarning limiti tugadi yoki ular o'chirilgan. Yangi token qo'shing.";
   }
 
-  async function downloadPhoto(fileId) {
+  async function downloadMedia(fileId, mimeHint, kind, maxBytes = MAX_MEDIA_BYTES) {
     const file = await bot.api("getFile", { file_id: fileId });
-    if (file.file_size && file.file_size > MAX_PHOTO_BYTES) return null;
+    if (file.file_size && file.file_size > maxBytes) return null;
     const buffer = await bot.downloadFile(file.file_path);
-    if (buffer.length > MAX_PHOTO_BYTES) return null;
-    const mimeType = /\.png$/i.test(file.file_path) ? "image/png" : /\.webp$/i.test(file.file_path) ? "image/webp" : "image/jpeg";
-    return { mimeType, data: Buffer.from(buffer).toString("base64") };
+    if (buffer.length > maxBytes) return null;
+    const path = String(file.file_path || "").toLowerCase();
+    let mimeType = mimeHint;
+    if (/\.png$/i.test(path)) mimeType = "image/png";
+    else if (/\.webp$/i.test(path)) mimeType = "image/webp";
+    else if (/\.gif$/i.test(path)) mimeType = "image/gif";
+    else if (/\.jpe?g$/i.test(path)) mimeType = "image/jpeg";
+    else if (/\.mp4$/i.test(path)) mimeType = "video/mp4";
+    else if (/\.webm$/i.test(path)) mimeType = "video/webm";
+    else if (/\.ogg$/i.test(path)) mimeType = kind === "voice" ? "audio/ogg" : "audio/ogg";
+    else if (/\.oga$/i.test(path)) mimeType = "audio/ogg";
+    else if (/\.mp3$/i.test(path)) mimeType = "audio/mpeg";
+    else if (/\.m4a$/i.test(path)) mimeType = "audio/mp4";
+    else if (/\.wav$/i.test(path)) mimeType = "audio/wav";
+    return { kind, mimeType: mimeType || "application/octet-stream", data: Buffer.from(buffer).toString("base64") };
+  }
+
+  async function downloadPhoto(fileId) {
+    return downloadMedia(fileId, "image/jpeg", "rasm", MAX_PHOTO_BYTES);
   }
 
   /* ---------- Admin: AI sozlamalari ---------- */
@@ -765,6 +786,43 @@ function registerAiChat(bot, {
     }
   });
 
+  bot.onUpdate("message", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    const message = ctx.message || {};
+    const media = message.voice
+      ? { fileId: message.voice.file_id, mimeHint: message.voice.mime_type || "audio/ogg", kind: "ovozli xabar" }
+      : message.audio
+        ? { fileId: message.audio.file_id, mimeHint: message.audio.mime_type || "audio/mpeg", kind: "audio" }
+        : message.video
+          ? { fileId: message.video.file_id, mimeHint: message.video.mime_type || "video/mp4", kind: "video" }
+          : message.video_note
+            ? { fileId: message.video_note.file_id, mimeHint: "video/mp4", kind: "video xabari" }
+            : message.photo?.length
+              ? { fileId: message.photo[message.photo.length - 1].file_id, mimeHint: "image/jpeg", kind: "rasm", photo: true }
+              : null;
+    if (!media) return;
+
+    ctx.handled = true;
+    let downloaded;
+    try {
+      downloaded = await (media.photo
+        ? downloadPhoto(media.fileId)
+        : downloadMedia(media.fileId, media.mimeHint, media.kind));
+    } catch (error) {
+      console.error(`@${doc.username} mediani yuklab bo'lmadi:`, error.message);
+    }
+    if (!downloaded) {
+      await ctx.reply(media.photo
+        ? "Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring)."
+        : "Media faylni o'qib bo'lmadi (20 MB dan kichik fayl yuboring).");
+      return;
+    }
+    await handleChat(ctx, {
+      text: (message.caption || "").slice(0, MAX_INPUT_CHARS),
+      media: [downloaded],
+    });
+  });
+
   bot.onText(/[\s\S]+/, async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.from) return;
     const text = ctx.text.trim();
@@ -774,22 +832,6 @@ function registerAiChat(bot, {
       return;
     }
     await handleChat(ctx, { text });
-  });
-
-  bot.onPhoto(async (ctx) => {
-    if (ctx.chat?.type !== "private" || !ctx.from) return;
-    const photo = ctx.message.photo[ctx.message.photo.length - 1];
-    let image;
-    try {
-      image = await downloadPhoto(photo.file_id);
-    } catch (error) {
-      console.error(`@${doc.username} rasmni yuklab bo'lmadi:`, error.message);
-    }
-    if (!image) {
-      await ctx.reply("Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring).");
-      return;
-    }
-    await handleChat(ctx, { text: (ctx.message.caption || "").slice(0, MAX_INPUT_CHARS), image });
   });
 
   return {

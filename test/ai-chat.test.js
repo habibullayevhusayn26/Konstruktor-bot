@@ -75,8 +75,10 @@ function setup({ gemini } = {}) {
   const calls = [];
   bot.api = async (method, payload) => {
     calls.push({ method, payload });
+    if (method === "getFile") return { file_path: "media/test.bin", file_size: 32 };
     return { message_id: calls.length };
   };
+  bot.downloadFile = async (filePath) => Buffer.from(`media:${filePath}`);
   const requests = [];
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
@@ -105,7 +107,10 @@ function setup({ gemini } = {}) {
   const press = (from, data) => bot.processUpdate({
     callback_query: { id: "cb", from: { id: from }, message: { chat: { id: from, type: "private" }, message_id: 5 }, data },
   });
-  return { bot, calls, requests, db, controls, say, press };
+  const sendMedia = (from, media) => bot.processUpdate({
+    message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, ...media },
+  });
+  return { bot, calls, requests, db, controls, say, press, sendMedia };
 }
 
 async function addKeys(h, text) {
@@ -229,4 +234,19 @@ test("AI chat does not fall back when Gemini 3.5 Flash Lite is unavailable", asy
   assert.equal(generationRequests.length, 1);
   assert.ok(generationRequests[0].url.includes("gemini-3.5-flash-lite:generateContent"));
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /xatolik/.test(c.payload.text)));
+});
+
+test("AI chat accepts photos, voice messages, and videos", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+
+  await h.sendMedia(USER, { photo: [{ file_id: "photo-small" }, { file_id: "photo-large" }], caption: "Bu rasmda nima bor?" });
+  await h.sendMedia(USER, { voice: { file_id: "voice", mime_type: "audio/ogg" } });
+  await h.sendMedia(USER, { video: { file_id: "video", mime_type: "video/mp4" }, caption: "Videoni tahlil qil" });
+
+  const mediaRequests = h.requests.filter((r) => r.url.includes("generateContent"));
+  assert.equal(mediaRequests.length, 3);
+  assert.equal(mediaRequests[0].body.contents.at(-1).parts[0].inline_data.mime_type, "image/jpeg");
+  assert.equal(mediaRequests[1].body.contents.at(-1).parts[0].inline_data.mime_type, "audio/ogg");
+  assert.equal(mediaRequests[2].body.contents.at(-1).parts[0].inline_data.mime_type, "video/mp4");
 });
