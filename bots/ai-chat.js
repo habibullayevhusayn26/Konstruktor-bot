@@ -236,6 +236,7 @@ function registerAiChat(bot, {
       hash,
       keyEncrypted: encryptSecret(key),
       mask: maskKey(key),
+      priority: (await AiKeys.countDocuments({})) + 1,
       active: true,
       uses: 0,
       usesToday: 0,
@@ -254,7 +255,14 @@ function registerAiChat(bot, {
     const keys = await AiKeys.find({ active: true }).toArray();
     return keys
       .filter((key) => !key.cooldownUntil || new Date(key.cooldownUntil).getTime() <= now)
-      .sort((left, right) => new Date(left.lastUsedAt || 0) - new Date(right.lastUsedAt || 0));
+      .sort((left, right) => {
+        const leftPriority = Number(left.priority) || Number.MAX_SAFE_INTEGER;
+        const rightPriority = Number(right.priority) || Number.MAX_SAFE_INTEGER;
+        if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+        const addedOrder = new Date(left.addedAt || 0) - new Date(right.addedAt || 0);
+        if (addedOrder !== 0) return addedOrder;
+        return String(left._id).localeCompare(String(right._id));
+      });
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */

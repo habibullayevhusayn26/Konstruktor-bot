@@ -184,6 +184,30 @@ test("rate-limited keys rotate to the next key and invalid keys are disabled", a
   assert.ok(h2.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER && /token o'chirildi/.test(c.payload.text)));
 });
 
+test("API keys stay in priority order and move to the next key only after fallback", async () => {
+  const h = setup({
+    gemini: (key) => key === GOOD_KEY
+      ? jsonResponse(429, { error: { message: "Quota exceeded", status: "RESOURCE_EXHAUSTED" } })
+      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Ikkinchi token javobi" }] } }] }),
+  });
+  await addKeys(h, `${GOOD_KEY}\n${SECOND_KEY}`);
+  await h.say(USER, "Birinchi so'rov");
+
+  const generationKeys = h.requests
+    .filter((r) => r.url.includes("generateContent"))
+    .map((r) => r.key);
+  assert.equal(generationKeys.includes(GOOD_KEY), true);
+  assert.equal(generationKeys.includes(SECOND_KEY), true);
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Ikkinchi token javobi/.test(c.payload.text)));
+
+  h.requests.length = 0;
+  await h.say(USER, "Ikkinchi so'rov");
+  const secondGenerationKeys = h.requests
+    .filter((r) => r.url.includes("generateContent"))
+    .map((r) => r.key);
+  assert.deepEqual(secondGenerationKeys, [SECOND_KEY]);
+});
+
 test("without keys users get a friendly message and the owner is alerted", async () => {
   const h = setup();
   await h.say(USER, "Salom");
