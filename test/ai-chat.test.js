@@ -386,6 +386,18 @@ test("natural Uzbek image request with yasab ber is detected", async () => {
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
+test("English app icon and avatar logo prompts are sent to image generation", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { upsert: true },
+  );
+  await h.say(USER, 'A modern, minimalist 3D app icon and avatar logo for "ASTRA AI", centered composition.');
+  assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+});
+
 test("Cloudflare image generation uses the available FLUX model", async () => {
   const h = setup();
   await h.db.AiSettings.updateOne(

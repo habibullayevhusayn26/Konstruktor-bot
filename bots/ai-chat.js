@@ -1205,6 +1205,7 @@ function registerAiChat(bot, {
     const imageIntent =
       /(?:rasm|surat|tasvir|picture|image).*(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat)/i.test(text) ||
       /(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat).*(?:rasm|surat|tasvir|picture|image)/i.test(text) ||
+      /\b(?:app\s*icon|avatar\s*logo|logo|illustration|render)\b/i.test(text) ||
       /generate\s+(?:an?\s+)?image|image\s*:/i.test(text);
     if (imageIntent) {
       const prompt = text
