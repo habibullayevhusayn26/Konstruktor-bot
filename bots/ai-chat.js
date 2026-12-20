@@ -43,6 +43,8 @@ const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const CLOUDFLARE_IMAGE_FALLBACK_MODEL = "@cf/stabilityai/stable-diffusion-xl-base-1.0";
+const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
@@ -573,33 +575,39 @@ function registerAiChat(bot, {
     if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
       throw new Error("Cloudflare Account ID yoki API token sozlanmagan.");
     }
-    const response = await fetchImpl(
-      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/${CLOUDFLARE_IMAGE_MODEL}`,
-      {
+    const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/`;
+
+    const runModel = async (model) => {
+      const response = await fetchImpl(`${accountUrl}${model}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${settings.cloudflareApiToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ prompt }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      },
-    );
-    const contentType = response.headers?.get?.("content-type") || "";
-    if (!response.ok) {
-      let detail = "";
-      try { detail = JSON.stringify(await response.json()); } catch {}
-      throw new Error(`Cloudflare rasm xatosi (${response.status}) ${detail}`.slice(0, 500));
-    }
-    if (/^image\//i.test(contentType) && typeof response.arrayBuffer === "function") {
-      return Buffer.from(await response.arrayBuffer());
-    }
-    const data = await response.json();
-    if (data?.result?.image) {
-      const encoded = data.result.image;
-      return Buffer.from(encoded, typeof encoded === "string" && /^[A-Za-z0-9+/=\r\n]+$/.test(encoded) ? "base64" : "utf8");
-    }
-    throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
+        body: JSON.stringify({ prompt, num_steps: 4 }),
+        signal: AbortSignal.timeout(CLOUDFLARE_IMAGE_TIMEOUT_MS),
+      });
+      const contentType = response.headers?.get?.("content-type") || "";
+      if (!response.ok) {
+        let detail = "";
+        try { detail = JSON.stringify(await response.json()); } catch {}
+        throw new Error(`Cloudflare rasm xatosi (${response.status}) ${detail}`.slice(0, 500));
+      }
+      if (/^image\//i.test(contentType) && typeof response.arrayBuffer === "function") {
+        return Buffer.from(await response.arrayBuffer());
+      }
+      const data = await response.json();
+      if (data?.result?.image) {
+        const encoded = data.result.image;
+        return Buffer.from(encoded, typeof encoded === "string" && /^[A-Za-z0-9+/=\r\n]+$/.test(encoded) ? "base64" : "utf8");
+      }
+      throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
+    };
+
+    return Promise.any([
+      runModel(CLOUDFLARE_IMAGE_MODEL),
+      runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL),
+    ]);
   }
 
   function parseRequestedImageSize(text) {
@@ -1301,16 +1309,16 @@ function registerAiChat(bot, {
         return;
       }
       const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
+      const generationStartedAt = Date.now();
       const progressTimer = setInterval(async () => {
         const elapsed = Date.now() - generationStartedAt;
-        const percent = Math.min(92, 10 + Math.floor(elapsed / 900));
+        const percent = Math.min(92, 10 + Math.floor(elapsed / 600));
         await bot.api("editMessageText", {
           chat_id: ctx.chat.id,
           message_id: progressMessage.message_id,
           text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
         }).catch(() => {});
-      }, 900);
-      const generationStartedAt = Date.now();
+      }, 600);
       try {
         let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
         image = await resizeGeneratedImage(image, requestedSize);
