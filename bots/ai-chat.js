@@ -22,6 +22,7 @@ const DEFAULT_SYSTEM_PROMPT =
 const ALWAYS_HELPFUL_POLICY =
   "\n\nDoimiy qoidalar:\n" +
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
+  "- Hozirgi kurs, narx, ob-havo, yangilik, vaqtga bog'liq yoki «hozir/bugun/latest/current» degan ma'lumotlarda jonli internet ma'lumotini asos qilib foydalan; ma'lumot manbasini yoki sanasini bilsang ko'rsating, jonli ma'lumot yo'q bo'lsa aniq ma'lum emas deb ayt va taxmin qilma.\n" +
   "- Oddiy foydalanuvchilarga Gemini/Cloudflare, API kalitlari/tokenlari, Account/User ID, server/provider/manba nomi, ichki konfiguratsiya, loglar yoki botning texnik sozlamalari haqida hech qanday ma'lumot bermaslik. Bunday so'rovga qisqa: «Bu ma'lumotlarni xavfsizlik sababli ulashmayman. Sizga yordam berishga davom qila olaman.» deb javob ber.\n" +
   "- Bot egasi/admin bo'lsa ham oddiy chat foydalanuvchisi oldida texnik sirlar yoki manbalarni oshkor qilma; faqat admin panel ichidagi vakolatli egasiga tegishli.\n" +
   "- Robot yoki mexanik yordamchi kabi sovuq javob qaytarma: tabiiy, samimiy va o'ziga xos insonona gapir.\n" +
@@ -53,6 +54,10 @@ const TELEGRAM_CHUNK = 3900;
 const KEYS_PAGE_SIZE = 8;
 const MIN_IMAGE_SIZE = 64;
 const MAX_IMAGE_SIZE = 4096;
+
+const CURRENT_INFO_PATTERN =
+  /hozir|bugun|kecha|kundalik|so'nggi|eng yangi|jonli|jahon yangilik|yangilik|dollar|kurs|kursi|valyuta|usd|eur|rub|narx|bahosi|ob-havo|weather|temperature|today|latest|current|now|breaking/i;
+const EXCHANGE_PATTERN = /dollar|kurs|kursi|valyuta|usd|eur|rub|exchange/i;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const esc = (value) =>
@@ -173,6 +178,65 @@ async function geminiRequest(fetchImpl, path, key, { method = "POST", body } = {
     throw error;
   }
   return data;
+}
+
+function cleanSearchText(html) {
+  return String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&#x27;|&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function fetchLiveExchange(fetchImpl) {
+  const response = await fetchImpl("https://cbu.uz/oz/arkhiv-kursov-valyut/json/", {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) return null;
+  const rates = await response.json();
+  if (!Array.isArray(rates)) return null;
+  const usd = rates.find((item) => item.Ccy === "USD");
+  if (!usd) return null;
+  return `O'zbekiston Respublikasi Markaziy banki kurs ma'lumoti: 1 USD = ${usd.Rate} UZS (${usd.Date || "sana ko'rsatilmagan"}).`;
+}
+
+async function fetchLiveSearch(fetchImpl, query) {
+  const response = await fetchImpl(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+    headers: {
+      Accept: "text/html",
+      "User-Agent": "Mozilla/5.0 (compatible; KonstruktorBot/1.0)",
+    },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) return null;
+  const html = await response.text();
+  const snippets = [];
+  const resultPattern = /<a[^>]+result__a[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+result__snippet[^>]*>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = resultPattern.exec(html)) && snippets.length < 3) {
+    const title = cleanSearchText(match[1]);
+    const snippet = cleanSearchText(match[2]);
+    if (title || snippet) snippets.push(`${title}${snippet ? ` — ${snippet}` : ""}`);
+  }
+  return snippets.length ? `Internet qidiruv natijasi:\n${snippets.map((item) => `- ${item}`).join("\n")}` : null;
+}
+
+async function getLiveContext(fetchImpl, text) {
+  if (!CURRENT_INFO_PATTERN.test(String(text || ""))) return null;
+  try {
+    if (EXCHANGE_PATTERN.test(String(text || ""))) {
+      return (await fetchLiveExchange(fetchImpl)) || null;
+    }
+    return (await fetchLiveSearch(fetchImpl, text)) || null;
+  } catch {
+    return null;
+  }
 }
 
 function registerAiChat(bot, {
@@ -432,7 +496,12 @@ function registerAiChat(bot, {
       const defaultPrompt = media.length
         ? "Bu media faylda nima bor? Mavjud bo'lsa ovoz mazmunini tinglab, rasm va videoni ko'rib batafsil tushuntir."
         : "Salom.";
-      parts.push({ text: text || defaultPrompt });
+      let userText = text || defaultPrompt;
+      const liveContext = await getLiveContext(fetchImpl, userText);
+      if (liveContext) {
+        userText = `${userText}\n\n[Jonli internet ma'lumotlari — tekshiruv va vaqtni e'tiborga ol; agar manba yoki sana kerak bo'lsa ayt; eski yoki isbotlanmagan ma'lumotni tasdiqlama]\n${liveContext}`;
+      }
+      parts.push({ text: userText });
       const contents = [
         ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
         { role: "user", parts },

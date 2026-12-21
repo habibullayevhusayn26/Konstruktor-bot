@@ -88,6 +88,9 @@ function setup({ gemini, cloudflare } = {}) {
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
     requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
+    if (url.includes("cbu.uz/")) {
+      return jsonResponse(200, [{ Ccy: "USD", Rate: "12540.00", Date: "21.12.2026" }]);
+    }
     if (url.includes("api.cloudflare.com/client/v4/accounts/")) {
       return (cloudflare || (() => jsonResponse(200, { result: { image: "iVBORw0KGgo=" } })))(url, init);
     }
@@ -167,6 +170,17 @@ test("users chat with Gemini and history is kept between messages", async () => 
   assert.equal(user.total, 2);
   await h.say(USER, "/new");
   assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
+});
+
+test("current exchange-rate questions include live CBU context", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Bugun dollar kursi qancha?");
+  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  const prompt = request.body.contents.at(-1).parts[0].text;
+  assert.match(prompt, /Jonli internet ma'lumotlari/);
+  assert.match(prompt, /1 USD = 12540\.00 UZS/);
+  assert.ok(h.requests.some((r) => r.url.includes("cbu.uz")));
 });
 
 test("rate-limited keys rotate to the next key and invalid keys are disabled", async () => {
