@@ -22,7 +22,8 @@ const DEFAULT_SYSTEM_PROMPT =
 const ALWAYS_HELPFUL_POLICY =
   "\n\nDoimiy qoidalar:\n" +
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
-  "- Hozirgi kurs, narx, ob-havo, yangilik, vaqtga bog'liq yoki «hozir/bugun/latest/current» degan ma'lumotlarda jonli internet ma'lumotini asos qilib foydalan; ma'lumot manbasini yoki sanasini bilsang ko'rsating, jonli ma'lumot yo'q bo'lsa aniq ma'lum emas deb ayt va taxmin qilma.\n" +
+  "- Hozirgi kurs, narx, ob-havo, yangilik, vaqtga bog'liq yoki «hozir/bugun/latest/current» degan ma'lumotlarda jonli internet ma'lumotini asos qilib foydalan; sana yoki asosiy kursni bilsang ko'rsating. Jonli ma'lumot yo'q bo'lsa aniq ma'lum emas deb ayt va taxmin qilma.\n" +
+  "- Gemini, Cloudflare, qidiruv tizimi, API/provider yoki texnik server/manba nomlarini oddiy foydalanuvchiga oshkor qilma; faqat kerak bo'lsa umumiy «jonli ma'lumot» yoki «rasmiy kurs ma'lumoti» deyish mumkin.\n" +
   "- Oddiy foydalanuvchilarga Gemini/Cloudflare, API kalitlari/tokenlari, Account/User ID, server/provider/manba nomi, ichki konfiguratsiya, loglar yoki botning texnik sozlamalari haqida hech qanday ma'lumot bermaslik. Bunday so'rovga qisqa: «Bu ma'lumotlarni xavfsizlik sababli ulashmayman. Sizga yordam berishga davom qila olaman.» deb javob ber.\n" +
   "- Bot egasi/admin bo'lsa ham oddiy chat foydalanuvchisi oldida texnik sirlar yoki manbalarni oshkor qilma; faqat admin panel ichidagi vakolatli egasiga tegishli.\n" +
   "- Robot yoki mexanik yordamchi kabi sovuq javob qaytarma: tabiiy, samimiy va o'ziga xos insonona gapir.\n" +
@@ -203,7 +204,7 @@ async function fetchLiveExchange(fetchImpl) {
   if (!Array.isArray(rates)) return null;
   const usd = rates.find((item) => item.Ccy === "USD");
   if (!usd) return null;
-  return `O'zbekiston Respublikasi Markaziy banki kurs ma'lumoti: 1 USD = ${usd.Rate} UZS (${usd.Date || "sana ko'rsatilmagan"}).`;
+  return `Rasmiy valyuta kurs ma'lumoti: 1 USD = ${usd.Rate} UZS (${usd.Date || "sana ko'rsatilmagan"}).`;
 }
 
 async function fetchLiveSearch(fetchImpl, query) {
