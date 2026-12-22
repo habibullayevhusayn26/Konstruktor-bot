@@ -1001,22 +1001,38 @@ function registerAiChat(bot, {
       : DEFAULT_API_DAILY_LIMIT;
     const used = user.apiDay === tashkentDay() ? Number(user.apiTodayCount) || 0 : 0;
     const hasKey = Boolean(user.apiKeyHash);
+    let apiKey = "";
+    let keyReadError = false;
+    if (user.apiKeyEncrypted) {
+      try {
+        apiKey = decryptSecret(user.apiKeyEncrypted);
+      } catch (error) {
+        keyReadError = true;
+        console.error("AI API kalitini shifrdan ochib bo'lmadi:", error.message);
+      }
+    }
     return {
       text:
         "🔑 <b>Shaxsiy AI API kaliti</b>\n\n" +
         `API manzili: <code>${apiPath()}</code>\n` +
+        (apiKey ? `API kalit: <code>${esc(apiKey)}</code>\n` : "") +
         `Model: <code>${GEMINI_MODEL}</code>\n` +
         `Endpoint: <code>POST ${apiPath()}/v1beta/models/{model}:generateContent</code>\n` +
         "Kalit sarlavhasi: <code>x-goog-api-key</code>\n" +
         `Bugungi so'rovlar: <b>${used}/${limit}</b>\n\n` +
-        (hasKey
-          ? "Kalit xavfsizlik uchun qayta ko'rsatilmaydi. Yangilashda eski kalit darhol bekor bo'ladi."
-          : "Hali kalit yaratilmagan. Kalit faqat yaratilganda bir marta ko'rsatiladi."),
+        (keyReadError
+          ? "Kalitni o'qib bo'lmadi. Yangilash orqali yangi kalit oling."
+          : hasKey && !apiKey
+            ? "Bu kalit eski versiyada yaratilgan va qayta ko'rsatib bo'lmaydi. Yangilash orqali yangi kalit oling."
+            : hasKey
+              ? "Kalitni shu bo'limdan istalgan vaqtda qayta ko'rishingiz mumkin."
+              : "Hali kalit yaratilmagan."),
       markup: {
         inline_keyboard: [
           ...(endpointUrl && endpointUrl.length <= 256
             ? [[{ text: "📋 API endpointni nusxalash", copy_text: { text: endpointUrl } }]]
             : []),
+          ...(apiKey ? [[{ text: "🔑 API kalitni nusxalash", copy_text: { text: apiKey } }]] : []),
           [{
             text: hasKey ? "🔄 API kalitni yangilash" : "🔑 API kalit yaratish",
             callback_data: "userapi:rotate",
@@ -1037,7 +1053,10 @@ function registerAiChat(bot, {
     await AiUsers.updateOne(
       { _id: ctx.from.id },
       {
-        $set: { apiKeyHash: keyHash(apiKey) },
+        $set: {
+          apiKeyHash: keyHash(apiKey),
+          apiKeyEncrypted: encryptSecret(apiKey),
+        },
         $setOnInsert: {
           apiDailyLimit: DEFAULT_API_DAILY_LIMIT,
           firstName: ctx.from.first_name || "",

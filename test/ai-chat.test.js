@@ -102,6 +102,8 @@ const USER = 20;
 const GOOD_KEY = "AIzaGoodKey1234567890123456789012345";
 const SECOND_KEY = "AIzaSecondKey12345678901234567890123";
 const BAD_KEY = "AIzaBadKey123456789012345678901234567";
+const encryptTestSecret = (value) => `enc:${Buffer.from(value).toString("base64")}`;
+const decryptTestSecret = (value) => Buffer.from(value.replace(/^enc:/, ""), "base64").toString();
 
 function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
@@ -144,8 +146,8 @@ function setup({ gemini, cloudflare, publicApiBaseUrl = "" } = {}) {
   const controls = registerAiChat(bot, {
     doc: { _id: 1, ownerId: OWNER, username: "ai_bot" },
     ...db,
-    encryptSecret: (value) => `enc:${value}`,
-    decryptSecret: (value) => value.replace(/^enc:/, ""),
+    encryptSecret: encryptTestSecret,
+    decryptSecret: decryptTestSecret,
     fetchImpl,
     publicApiBaseUrl,
   });
@@ -198,6 +200,15 @@ test("API settings hide the Render host and provide copy buttons for endpoint an
   assert.doesNotMatch(issued.text, /onrender\.com/i);
   assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.startsWith("kbai_")));
   assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.includes("onrender.com")));
+
+  await h.say(USER, "/api");
+  const reopened = h.calls
+    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
+    .at(-1).payload;
+  const key = issued.text.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
+  assert.match(reopened.text, new RegExp(`API kalit: <code>${key}</code>`));
+  assert.ok(reopened.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text === key));
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiKeyEncrypted, encryptTestSecret(key));
 });
 
 test("ai-chat bot type is registered with a price", () => {
@@ -464,7 +475,7 @@ test("natural Uzbek image request with yasab ber is detected", async () => {
   const h = setup();
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber");
@@ -483,7 +494,7 @@ test("16:9 image request is routed and uses landscape dimensions", async () => {
   });
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "16:9 o'lchamda tabiat rasmini yubor");
@@ -496,7 +507,7 @@ test("English app icon and avatar logo prompts are sent to image generation", as
   const h = setup();
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, 'A modern, minimalist 3D app icon and avatar logo for "ASTRA AI", centered composition.');
@@ -508,7 +519,7 @@ test("image prompt preserves named objects and adds accuracy constraints", async
   const h = setup();
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "menga cS2 aloqasi bor rasm yasab ber");
@@ -531,7 +542,7 @@ test("image request dimensions are removed from prompt and applied to output", a
   });
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber, o'lchami 120x80");
@@ -556,7 +567,7 @@ test("Cloudflare image generation uses the available FLUX model", async () => {
   });
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber");
@@ -575,7 +586,7 @@ test("image generation shows progress and never exposes Cloudflare errors", asyn
   });
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber");
@@ -620,7 +631,7 @@ test("image limit is separate and blocks image requests independently", async ()
   const h = setup();
   await h.db.AiSettings.updateOne(
     { _id: "main" },
-    { $set: { imageDailyLimit: 1, cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
+    { $set: { imageDailyLimit: 1, cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
   await h.say(USER, "Menga rasmni yarat: quyoshli bog'");
