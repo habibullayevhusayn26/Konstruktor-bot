@@ -984,9 +984,18 @@ function registerAiChat(bot, {
       : "";
   }
 
+  function apiPath() {
+    return `/api/ai/${doc._id}`;
+  }
+
+  function apiEndpointUrl() {
+    const baseUrl = apiBaseUrl();
+    return baseUrl ? `${baseUrl}/v1beta/models/${GEMINI_MODEL}:generateContent` : "";
+  }
+
   async function userApiPanel(userId) {
     const user = (await AiUsers.findOne({ _id: userId })) || {};
-    const baseUrl = apiBaseUrl();
+    const endpointUrl = apiEndpointUrl();
     const limit = Number.isSafeInteger(user.apiDailyLimit) && user.apiDailyLimit > 0
       ? user.apiDailyLimit
       : DEFAULT_API_DAILY_LIMIT;
@@ -995,19 +1004,24 @@ function registerAiChat(bot, {
     return {
       text:
         "🔑 <b>Shaxsiy AI API kaliti</b>\n\n" +
-        `API manzili: ${baseUrl ? `<code>${esc(baseUrl)}</code>` : "Serverning ommaviy API manzili sozlanmagan."}\n` +
+        `API manzili: <code>${apiPath()}</code>\n` +
         `Model: <code>${GEMINI_MODEL}</code>\n` +
-        "So'rov: <code>POST /v1beta/models/{model}:generateContent</code>\n" +
+        `Endpoint: <code>POST ${apiPath()}/v1beta/models/{model}:generateContent</code>\n` +
         "Kalit sarlavhasi: <code>x-goog-api-key</code>\n" +
         `Bugungi so'rovlar: <b>${used}/${limit}</b>\n\n` +
         (hasKey
           ? "Kalit xavfsizlik uchun qayta ko'rsatilmaydi. Yangilashda eski kalit darhol bekor bo'ladi."
           : "Hali kalit yaratilmagan. Kalit faqat yaratilganda bir marta ko'rsatiladi."),
       markup: {
-        inline_keyboard: [[{
-          text: hasKey ? "🔄 API kalitni yangilash" : "🔑 API kalit yaratish",
-          callback_data: "userapi:rotate",
-        }]],
+        inline_keyboard: [
+          ...(endpointUrl && endpointUrl.length <= 256
+            ? [[{ text: "📋 API endpointni nusxalash", copy_text: { text: endpointUrl } }]]
+            : []),
+          [{
+            text: hasKey ? "🔄 API kalitni yangilash" : "🔑 API kalit yaratish",
+            callback_data: "userapi:rotate",
+          }],
+        ],
       },
     };
   }
@@ -1033,15 +1047,25 @@ function registerAiChat(bot, {
       },
       { upsert: true },
     );
-    const baseUrl = apiBaseUrl();
+    const endpointUrl = apiEndpointUrl();
     await ctx.reply(
       "✅ API kalit tayyor. Uni hoziroq xavfsiz joyga saqlang — keyin qayta ko'rsatib bo'lmaydi.\n\n" +
         `API kalit: ${apiKey}\n` +
-        `API manzili: ${baseUrl || "Serverning ommaviy API manzili sozlanmagan."}\n` +
-        `Endpoint: ${baseUrl ? `${baseUrl}/v1beta/models/${GEMINI_MODEL}:generateContent` : "POST /v1beta/models/{model}:generateContent"}\n` +
+        `API manzili: ${apiPath()}\n` +
+        `Endpoint: POST ${apiPath()}/v1beta/models/${GEMINI_MODEL}:generateContent\n` +
         "Header: x-goog-api-key: <API kalit>\n" +
         `Model: ${GEMINI_MODEL}\n\n` +
         "Kalitni yangilasangiz, avvalgi kalit darhol ishlamay qoladi.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            ...(endpointUrl && endpointUrl.length <= 256
+              ? [[{ text: "📋 API endpointni nusxalash", copy_text: { text: endpointUrl } }]]
+              : []),
+            [{ text: "🔑 Kalitni nusxalash", copy_text: { text: apiKey } }],
+          ],
+        },
+      },
     );
   }
 

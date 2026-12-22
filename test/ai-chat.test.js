@@ -107,7 +107,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare } = {}) {
+function setup({ gemini, cloudflare, publicApiBaseUrl = "" } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -147,6 +147,7 @@ function setup({ gemini, cloudflare } = {}) {
     encryptSecret: (value) => `enc:${value}`,
     decryptSecret: (value) => value.replace(/^enc:/, ""),
     fetchImpl,
+    publicApiBaseUrl,
   });
   const say = (from, text) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
@@ -175,6 +176,29 @@ async function createUserApiKey(h) {
   assert.ok(apiKey, "user receives the newly created API key once");
   return apiKey;
 }
+
+test("API settings hide the Render host and provide copy buttons for endpoint and key", async () => {
+  const h = setup({ publicApiBaseUrl: "https://konstruktor-bot.onrender.com" });
+  await h.say(USER, "/api");
+  const settings = h.calls
+    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
+    .at(-1).payload;
+  assert.doesNotMatch(settings.text, /onrender\.com/i);
+  const endpointButton = settings.reply_markup.inline_keyboard.flat()
+    .find((button) => button.copy_text?.text.includes("onrender.com"));
+  assert.equal(
+    endpointButton.copy_text.text,
+    "https://konstruktor-bot.onrender.com/api/ai/1/v1beta/models/gemini-3.5-flash-lite:generateContent",
+  );
+
+  await h.press(USER, "userapi:rotate");
+  const issued = h.calls
+    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
+    .at(-1).payload;
+  assert.doesNotMatch(issued.text, /onrender\.com/i);
+  assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.startsWith("kbai_")));
+  assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.includes("onrender.com")));
+});
 
 test("ai-chat bot type is registered with a price", () => {
   assert.equal(BOT_TYPES["ai-chat"].module, "ai-chat");
