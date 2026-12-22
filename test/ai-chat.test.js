@@ -9,10 +9,38 @@ const { getBillingSettings } = require("../billing");
 
 function matches(doc, filter) {
   return Object.entries(filter).every(([key, cond]) => {
+    if (key === "$or") return cond.some((branch) => matches(doc, branch));
+    if (key === "$and") return cond.every((branch) => matches(doc, branch));
     const value = doc[key];
-    if (cond && typeof cond === "object" && !(cond instanceof Date)) return true;
+    if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+      return Object.entries(cond).every(([operator, expected]) => {
+        if (operator === "$exists") return expected ? value !== undefined : value === undefined;
+        if (operator === "$ne") return value !== expected;
+        if (operator === "$lt") return value < expected;
+        return true;
+      });
+    }
     return value === cond;
   });
+}
+
+function evaluateExpression(expression, doc) {
+  if (typeof expression === "string" && expression.startsWith("$")) return doc[expression.slice(1)];
+  if (!expression || typeof expression !== "object") return expression;
+  if ("$cond" in expression) {
+    const [condition, whenTrue, whenFalse] = expression.$cond;
+    return evaluateExpression(condition, doc) ? evaluateExpression(whenTrue, doc) : evaluateExpression(whenFalse, doc);
+  }
+  if ("$eq" in expression) {
+    const [left, right] = expression.$eq;
+    return evaluateExpression(left, doc) === evaluateExpression(right, doc);
+  }
+  if ("$add" in expression) return expression.$add.reduce((sum, item) => sum + evaluateExpression(item, doc), 0);
+  if ("$ifNull" in expression) {
+    const [value, fallback] = expression.$ifNull;
+    return evaluateExpression(value, doc) ?? evaluateExpression(fallback, doc);
+  }
+  return expression;
 }
 
 function fakeCollection() {
@@ -53,6 +81,14 @@ function fakeCollection() {
         if (!options.upsert) return { matchedCount: 0 };
         doc = { _id: filter._id, ...(update.$setOnInsert || {}) };
         docs.set(doc._id, doc);
+      }
+      if (Array.isArray(update)) {
+        for (const stage of update) {
+          for (const [key, value] of Object.entries(stage.$set || {})) {
+            doc[key] = evaluateExpression(value, doc);
+          }
+        }
+        return { matchedCount: 1 };
       }
       Object.assign(doc, update.$set || {});
       for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
@@ -127,6 +163,17 @@ function setup({ gemini, cloudflare } = {}) {
 async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
   await h.say(OWNER, text);
+}
+
+async function createUserApiKey(h) {
+  await h.say(USER, "/api");
+  await h.press(USER, "userapi:rotate");
+  const message = h.calls
+    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
+    .at(-1)?.payload.text || "";
+  const apiKey = message.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
+  assert.ok(apiKey, "user receives the newly created API key once");
+  return apiKey;
 }
 
 test("ai-chat bot type is registered with a price", () => {
@@ -556,6 +603,77 @@ test("image limit is separate and blocks image requests independently", async ()
   await h.say(USER, "Menga rasmni yarat: tungi shahar");
   assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
   assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text || "", /rasm limiti tugadi/);
+});
+
+test("user API key calls Gemini and rotating it immediately invalidates the previous key", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const oldKey = await createUserApiKey(h);
+  const body = { contents: [{ role: "user", parts: [{ text: "Salom" }] }] };
+  const result = await h.controls.handleApiRequest({ apiKey: oldKey, model: "gemini-2.0-flash", body });
+  assert.equal(result.candidates[0].content.parts[0].text, "**Salom!** Qanday yordam bera olaman?");
+  assert.ok(h.requests.some((request) => request.url.includes("/models/gemini-2.0-flash:generateContent")));
+  assert.deepEqual(h.requests.filter((request) => request.url.includes("generateContent")).at(-1).body, body);
+  assert.equal(JSON.stringify(await h.db.AiUsers.findOne({ _id: USER })).includes(oldKey), false);
+
+  await h.press(USER, "userapi:rotate");
+  await h.press(USER, "userapi:confirm");
+  const newMessage = h.calls
+    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
+    .at(-1)?.payload.text || "";
+  const newKey = newMessage.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
+  assert.ok(newKey && newKey !== oldKey);
+  await assert.rejects(
+    h.controls.handleApiRequest({ apiKey: oldKey, model: "gemini-2.0-flash", body }),
+    (error) => error.statusCode === 401,
+  );
+  await h.controls.handleApiRequest({ apiKey: newKey, model: "gemini-2.0-flash", body });
+});
+
+test("user API requests have a separate atomic daily quota", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const apiKey = await createUserApiKey(h);
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { apiDailyLimit: 1 } });
+  const body = { contents: [{ role: "user", parts: [{ text: "API savol" }] }] };
+  await h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body });
+  await assert.rejects(
+    h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body }),
+    (error) => error.statusCode === 429 && error.apiStatus === "RESOURCE_EXHAUSTED",
+  );
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, 1);
+  await h.say(USER, "Oddiy chat limiti API limitidan alohida");
+  assert.ok(h.calls.some((call) => call.method === "sendMessage" && call.payload.chat_id === USER && /Salom/.test(call.payload.text)));
+});
+
+test("API rejects invalid keys and does not charge quota when provider keys are unavailable", async () => {
+  const h = setup();
+  const apiKey = await createUserApiKey(h);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiDailyLimit, 200);
+  await assert.rejects(
+    h.controls.handleApiRequest({ apiKey: "kbai_invalid", model: "gemini-2.0-flash", body: {} }),
+    (error) => error.statusCode === 401,
+  );
+  await assert.rejects(
+    h.controls.handleApiRequest({
+      apiKey,
+      model: "gemini-2.0-flash",
+      body: { contents: [{ role: "user", parts: [{ text: "Test" }] }] },
+    }),
+    (error) => error.statusCode === 503,
+  );
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, undefined);
+});
+
+test("AI owner can set an individual API daily quota", async () => {
+  const h = setup();
+  await createUserApiKey(h);
+  await h.press(OWNER, "aik:apiquota");
+  await h.say(OWNER, String(USER));
+  await h.press(OWNER, `aik:apilimit:${USER}`);
+  await h.say(OWNER, "37");
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiDailyLimit, 37);
+  assert.ok(h.calls.some((call) => call.method === "sendMessage" && /37 ta qilib saqlandi/.test(call.payload.text)));
 });
 
 test("xotira without text keeps normal AI chat available", async () => {
