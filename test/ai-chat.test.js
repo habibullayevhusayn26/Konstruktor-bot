@@ -475,7 +475,14 @@ test("image request dimensions are removed from prompt and applied to output", a
 });
 
 test("Cloudflare image generation uses the available FLUX model", async () => {
-  const h = setup();
+  const h = setup({
+    cloudflare: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if ("num_steps" in body) return jsonResponse(400, { errors: [{ message: "Unsupported parameter" }] });
+      assert.equal(body.steps, 4);
+      return jsonResponse(200, { result: { image: "iVBORw0KGgo=" } });
+    },
+  });
   await h.db.AiSettings.updateOne(
     { _id: "main" },
     { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: "enc:cloud-token" } },
@@ -483,6 +490,7 @@ test("Cloudflare image generation uses the available FLUX model", async () => {
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber");
   assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
 test("image generation shows progress and never exposes Cloudflare errors", async () => {

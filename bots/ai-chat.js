@@ -647,14 +647,14 @@ function registerAiChat(bot, {
     }
     const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/`;
 
-    const runModel = async (model) => {
+    const runModel = async (model, stepsField) => {
       const response = await fetchImpl(`${accountUrl}${model}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${settings.cloudflareApiToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ prompt, num_steps: 4 }),
+        body: JSON.stringify({ prompt, [stepsField]: 4 }),
         signal: AbortSignal.timeout(CLOUDFLARE_IMAGE_TIMEOUT_MS),
       });
       const contentType = response.headers?.get?.("content-type") || "";
@@ -675,8 +675,8 @@ function registerAiChat(bot, {
     };
 
     return Promise.any([
-      runModel(CLOUDFLARE_IMAGE_MODEL),
-      runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL),
+      runModel(CLOUDFLARE_IMAGE_MODEL, "steps"),
+      runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL, "num_steps"),
     ]);
   }
 
