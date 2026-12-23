@@ -2793,6 +2793,7 @@ function registerUserScheduler(bot, options) {
   const AiUsers = options.AiUsers;
   const aiInputMode = new Map();
   const aiInFlight = new Set();
+  const activeAiUsers = new Set();
 
   function aiConversationId(ctx) {
     const chatId = ctx.chat?.id;
@@ -3134,12 +3135,14 @@ function registerUserScheduler(bot, options) {
   }
 
   bot.onCallbackData(/^userbot:ai(?::(key|remove))?$/, async (ctx, match) => {
-    if (ctx.chat?.type !== "private" || ctx.from?.id !== doc.ownerId) {
-      await ctx.answer({ text: "Bu sozlama faqat bot egasi uchun." });
-      return;
-    }
     await ctx.answer();
     const action = match[1];
+    if (action === "key" || action === "remove") {
+      if (ctx.chat?.type !== "private" || ctx.from?.id !== doc.ownerId) {
+        await ctx.answer({ text: "AI API kalitini faqat bot egasi sozlaydi." });
+        return;
+      }
+    }
     if (action === "key") {
       aiInputMode.set(doc.ownerId, true);
       await ctx.reply(
@@ -3156,7 +3159,44 @@ function registerUserScheduler(bot, options) {
       await ctx.reply("🧠 Gemini API kaliti o‘chirildi.");
       return;
     }
-    await showUserbotAiPanel(ctx);
+    if (ctx.from?.id === doc.ownerId) {
+      await showUserbotAiPanel(ctx);
+      return;
+    }
+    activeAiUsers.add(ctx.from.id);
+    const aiAccess = await getUserbotAiAccess(ctx.from.id);
+    if (!aiAccess.allowed) {
+      activeAiUsers.delete(ctx.from.id);
+      if (aiAccess.reason === "account") {
+        await ctx.reply(
+          "🧠 AI Chatdan foydalanish uchun avval Telegram akkauntingizni ulashing.",
+          {
+            reply_markup: {
+              inline_keyboard: [[
+                { text: "🔗 Akkauntni ulash", callback_data: "userbot:account" },
+              ]],
+            },
+          },
+        );
+      } else {
+        await ctx.reply(
+          "⭐ 24 soatlik AI sinov tugagan.\nAI davom ettirish uchun Premium tarifni sotib oling.",
+          {
+            reply_markup: {
+              inline_keyboard: [[
+                { text: "⭐ Premium sotib olish", callback_data: "premium:show" },
+              ]],
+            },
+          },
+        );
+      }
+      return;
+    }
+    await ctx.reply(
+      aiAccess.reason === "trial"
+        ? "🧠 AI Chat faol. 24 soatlik bepul sinov ishlatilmoqda."
+        : "🧠 AI Chat Premium bilan faol. Istalgan savolingizni yozing.",
+    );
   });
 
   bot.onText(/[\s\S]+/, async (ctx) => {
@@ -3194,11 +3234,21 @@ function registerUserScheduler(bot, options) {
       return;
     }
 
-    if (ctx.chat.type === "private" && ctx.from.id === doc.ownerId) return;
-    if (text.startsWith("/")) return;
+    if (ctx.chat.type === "private" && ctx.from.id === doc.ownerId) {
+      ctx.handled = true;
+      await dispatchUpdate(ctx);
+      return;
+    }
+    if (text.startsWith("/") || !activeAiUsers.has(ctx.from.id)) {
+      ctx.handled = true;
+      await dispatchUpdate(ctx);
+      return;
+    }
 
+    ctx.handled = true;
     const aiAccess = await getUserbotAiAccess(ctx.from.id);
     if (!aiAccess.allowed) {
+      activeAiUsers.delete(ctx.from.id);
       if (aiAccess.reason === "account") {
         await ctx.reply(
           "🧠 AI Chatdan foydalanish uchun avval Telegram akkauntingizni User Botga ulashing.",
@@ -3302,6 +3352,7 @@ function registerUserScheduler(bot, options) {
   });
 
   bot.onUpdate("message", async (ctx) => {
+    if (typeof ctx.message?.text === "string" && ctx.message.text.trim()) return;
     if (
       ctx.chat?.type === "private" &&
       ctx.from?.id === doc.ownerId &&
