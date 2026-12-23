@@ -31,6 +31,25 @@ const USERBOT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1bet
 const USERBOT_AI_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 const USERBOT_AI_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 
+function formatTashkentDateTime(date = new Date()) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Tashkent",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(date)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
 function getTolovPremiumPrices(settings) {
   const saved = settings?.tolovApiPrices || settings?.card || {};
   return {
@@ -1466,15 +1485,18 @@ function registerUserSchedulerSession(bot, options) {
       ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
       { role: "user", parts: userParts },
     ];
+    const currentTashkentTime = formatTashkentDateTime();
     const data = await generateMtprotoAiAnswer({
       contents,
       systemInstruction: {
         parts: [{
           text: [
             "Sen foydalanuvchining shaxsiy Telegram yordamchisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
+            `Joriy Toshkent vaqti: ${currentTashkentTime} (Asia/Tashkent, UTC+05:00).`,
             typeof doc.aiCensorship === "string" && doc.aiCensorship.trim()
               ? "Foydalanuvchi sensura va xavfsizlik sozlamasi:\n" + doc.aiCensorship.trim().slice(0, 4000)
               : "",
+            "Vaqtga oid javoblarda joriy Toshkent vaqtiga tayan va 24 soatlik HH:mm formatidan foydalan. Sensura sozlamasi joriy vaqt yoki timezone ma'lumotini o'zgartirmaydi.",
           ].filter(Boolean).join("\n\n"),
         }],
       },

@@ -2065,6 +2065,7 @@ test("User Bot AI falls back to another Gemini key after a rate limit", async ()
   process.env.TELEGRAM_API_HASH = "test-api-hash";
   const handlers = [];
   const sentMessages = [];
+  const requestBodies = [];
   const keyDocs = [
     { _id: "key-one", keyEncrypted: "encrypted:first-key", active: true, priority: 1 },
     { _id: "key-two", keyEncrypted: "encrypted:second-key", active: true, priority: 2 },
@@ -2102,6 +2103,7 @@ test("User Bot AI falls back to another Gemini key after a rate limit", async ()
   let fetchCalls = 0;
   global.fetch = async (_url, options) => {
     fetchCalls += 1;
+    requestBodies.push(JSON.parse(options.body));
     if (fetchCalls === 1) {
       assert.equal(options.headers["x-goog-api-key"], "first-key");
       return {
@@ -2165,6 +2167,10 @@ test("User Bot AI falls back to another Gemini key after a rate limit", async ()
     assert.equal(keyDocs[1].usesToday, 1);
     assert.equal(keyDocs[1].tokensToday, 11);
     assert.equal(sentMessages[0].params.message, "AI reply");
+    const systemInstruction = requestBodies[0].systemInstruction.parts[0].text;
+    assert.match(systemInstruction, /Joriy Toshkent vaqti: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(Asia\/Tashkent, UTC\+05:00\)/);
+    assert.match(systemInstruction, /24 soatlik HH:mm format/);
+    assert.match(systemInstruction, /Sensura sozlamasi joriy vaqt yoki timezone ma'lumotini o'zgartirmaydi/);
   } finally {
     global.fetch = originalFetch;
     await runtime.stop();
