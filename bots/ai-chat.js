@@ -262,6 +262,10 @@ function registerAiChat(bot, {
   let settingsCache = { at: 0, value: null };
 
   const isOwner = (ctx) => Number(ctx.from?.id) === ownerId;
+  const conversationId = (ctx) =>
+    ctx.chat?.type === "private"
+      ? ctx.from.id
+      : `${ctx.chat.id}:${ctx.from.id}`;
   const html = (reply_markup) => ({
     parse_mode: "HTML",
     link_preview_options: { is_disabled: true },
@@ -634,20 +638,22 @@ function registerAiChat(bot, {
 
   async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
     const userId = ctx.from.id;
-    if (inFlight.has(userId)) {
+    const conversationIdForChat = conversationId(ctx);
+    const inFlightId = `${ctx.chat.id}:${userId}`;
+    if (inFlight.has(inFlightId)) {
       await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
       return;
     }
     const settings = await getSettings();
     const today = tashkentDay();
-    const user = (await AiUsers.findOne({ _id: userId })) || {};
+    const user = (await AiUsers.findOne({ _id: conversationIdForChat })) || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
     if (settings.dailyLimit > 0 && usedToday >= settings.dailyLimit && userId !== ownerId) {
       await ctx.reply(`🚫 Bugungi limit tugadi (${settings.dailyLimit} ta so'rov). Ertaga yana yozing.`);
       return;
     }
 
-    inFlight.add(userId);
+    inFlight.add(inFlightId);
     const typing = { stopped: false };
     const typingDone = typingLoop(ctx.chat.id, typing);
     try {
@@ -699,28 +705,28 @@ function registerAiChat(bot, {
         if (saveMatch) {
           const value = saveMatch[1].trim().slice(0, MEMORY_CHARS);
           if (value) {
-            const storedUser = (await AiUsers.findOne({ _id: userId })) || {};
+            const storedUser = (await AiUsers.findOne({ _id: conversationIdForChat })) || {};
             const memories = Array.isArray(storedUser.memory)
               ? storedUser.memory.filter((item) => typeof item === "string" && item.trim())
               : typeof storedUser.memory === "string" && storedUser.memory.trim() ? [storedUser.memory.trim()] : [];
             if (!memories.includes(value)) {
-              await AiUsers.updateOne({ _id: userId }, { $set: { memory: [...memories, value].slice(-MEMORY_ENTRIES) } }, { upsert: true });
+              await AiUsers.updateOne({ _id: conversationIdForChat }, { $set: { memory: [...memories, value].slice(-MEMORY_ENTRIES) } }, { upsert: true });
             }
           }
         }
         if (deleteMatch) {
           const index = Number(deleteMatch[1]) - 1;
-          const storedUser = (await AiUsers.findOne({ _id: userId })) || {};
+          const storedUser = (await AiUsers.findOne({ _id: conversationIdForChat })) || {};
           const memories = Array.isArray(storedUser.memory)
             ? [...storedUser.memory.filter((item) => typeof item === "string" && item.trim())]
             : [];
           if (Number.isInteger(index) && index >= 0 && index < memories.length) {
             memories.splice(index, 1);
-            await AiUsers.updateOne({ _id: userId }, { $set: { memory: memories } }, { upsert: true });
+            await AiUsers.updateOne({ _id: conversationIdForChat }, { $set: { memory: memories } }, { upsert: true });
           }
         }
         if (clearMatch) {
-          await AiUsers.updateOne({ _id: userId }, { $set: { memory: [] } }, { upsert: true });
+          await AiUsers.updateOne({ _id: conversationIdForChat }, { $set: { memory: [] } }, { upsert: true });
         }
         answerText = answerText
           .replace(/\[\[MEMORY_SAVE:[\s\S]*?\]\]/g, "")
@@ -732,7 +738,7 @@ function registerAiChat(bot, {
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
       await AiUsers.updateOne(
-        { _id: userId },
+        { _id: conversationIdForChat },
         {
           $set: {
             history: trimHistory([...history, { role: "user", text: stored }, { role: "model", text: answerText }]),
@@ -754,7 +760,7 @@ function registerAiChat(bot, {
       );
     } finally {
       typing.stopped = true;
-      inFlight.delete(userId);
+      inFlight.delete(inFlightId);
       await typingDone;
     }
   }
@@ -1201,7 +1207,7 @@ function registerAiChat(bot, {
   bot.command("new", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
-    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
+    await AiUsers.updateOne({ _id: conversationId(ctx) }, { $set: { history: [] } });
     await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
   });
 
@@ -1212,13 +1218,14 @@ function registerAiChat(bot, {
       await ctx.reply(`Xotira ${MEMORY_CHARS} belgidan oshmasin.`);
       return;
     }
-    const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
+    const conversationIdForChat = conversationId(ctx);
+    const user = (await AiUsers.findOne({ _id: conversationIdForChat })) || {};
     const memories = Array.isArray(user.memory)
       ? user.memory.filter((item) => typeof item === "string" && item.trim())
       : typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
     memories.push(text);
     await AiUsers.updateOne(
-      { _id: ctx.from.id },
+      { _id: conversationIdForChat },
       { $set: { memory: memories.slice(-MEMORY_ENTRIES) } },
       { upsert: true },
     );
@@ -1260,7 +1267,7 @@ function registerAiChat(bot, {
   async function manageUserMemory(ctx, rawText) {
     let text = String(rawText || "").trim();
     const lower = text.toLowerCase();
-    let memories = await getUserMemories(ctx.from.id);
+    let memories = await getUserMemories(conversationId(ctx));
 
     if (/^(xotira(ni)?\s*)?(ko'?r|kur|ro'?yxat|list|show)|nimani saqlagan|xotiramni ko'?r/.test(lower)) {
       await ctx.reply(`🧠 <b>Saqlangan xotira</b>\n\n${esc(memoryList(memories))}`, html());
@@ -1268,7 +1275,7 @@ function registerAiChat(bot, {
     }
 
     if (/^(xotira(ni)?\s*)?(hamma(sin)?|barcha(sini)?|all).*(o'chir|tozal|delete|clear)|^(o'chir|tozal|delete|clear)\s+(hamma|barcha|all)/.test(lower)) {
-      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
+      await AiUsers.updateOne({ _id: conversationId(ctx) }, { $set: { memory: [] } });
       await ctx.reply("🧠 Barcha saqlangan xotira o'chirildi.");
       return;
     }
@@ -1282,7 +1289,7 @@ function registerAiChat(bot, {
         return;
       }
       const removed = memories.splice(index, 1)[0];
-      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: memories } });
+      await AiUsers.updateOne({ _id: conversationId(ctx) }, { $set: { memory: memories } });
       await ctx.reply(`🧠 O'chirildi: ${removed}`);
       return;
     }
@@ -1294,7 +1301,7 @@ function registerAiChat(bot, {
   bot.command("xotira", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
     memoryStates.add(ctx.from.id);
-    const memories = await getUserMemories(ctx.from.id);
+    const memories = await getUserMemories(conversationId(ctx));
     await ctx.reply(
       "🧠 <b>Siz haqingizda saqlab qolganlarim:</b>\n\n" +
         (memories.length
@@ -1310,7 +1317,7 @@ function registerAiChat(bot, {
   bot.onCallbackData(/^xmem:/, async (ctx) => {
     const [, action] = ctx.text.split(":");
     if (action !== "clear") return ctx.answer();
-    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
+    await AiUsers.updateOne({ _id: conversationId(ctx) }, { $set: { memory: [] } });
     await ctx.answer({ text: "Xotira tozalandi" });
     await ctx.edit(
       "🧠 <b>Siz haqingizda saqlab qolganlarim:</b>\n\n• Hali saqlangan ma'lumot yo'q.\n\nO'zgartirish uchun AIga istalgan matnni yuboring.",
@@ -1546,7 +1553,7 @@ function registerAiChat(bot, {
 
   /* ---------- Xabarlar ---------- */
   bot.onUpdate("message", async (ctx) => {
-    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    if (!ctx.chat || !ctx.from) return;
     if (memoryStates.has(ctx.from.id)) {
       const text = (ctx.message.text || "").trim();
       if (!text) return;
@@ -1697,7 +1704,7 @@ function registerAiChat(bot, {
   });
 
   bot.onUpdate("message", async (ctx) => {
-    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    if (!ctx.chat || !ctx.from) return;
     const message = ctx.message || {};
     const media = message.voice
       ? { fileId: message.voice.file_id, mimeHint: message.voice.mime_type || "audio/ogg", kind: "ovozli xabar" }
@@ -1734,7 +1741,7 @@ function registerAiChat(bot, {
   });
 
   bot.onText(/[\s\S]+/, async (ctx) => {
-    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    if (!ctx.chat || !ctx.from) return;
     const text = ctx.text.trim();
     if (!text || text.startsWith("/")) return;
     if (text.length > MAX_INPUT_CHARS) {
