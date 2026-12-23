@@ -661,6 +661,18 @@ test("connected account count drops when a user unlinks their Telegram account",
   }
 });
 
+test("MTProto AI listener is restricted to incoming private chats", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler.js"),
+    "utf8",
+  );
+  assert.match(source, /event\.isPrivate !== true/);
+  assert.match(source, /!message\.peerId\?\.userId/);
+  assert.match(source, /NewMessage\(\{ incoming: true \}\)/);
+});
+
 test("preview shows the exact text before activation without sending to target chats", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];

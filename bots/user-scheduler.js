@@ -1341,6 +1341,8 @@ function registerUserSchedulerSession(bot, options) {
         try {
           const message = event?.message;
           if (!message || message.out) return;
+          if (event.isPrivate !== true) return;
+          if (!message.peerId?.userId) return;
           if (Number(message.fromId?.userId) === ownerId) return;
           const text = typeof message.text === "string"
             ? message.text
