@@ -28,6 +28,8 @@ const PREMIUM_PLANS = Object.freeze({
 const DEFAULT_TOLOV_PRICES = Object.freeze({ 1: 50000, 3: 120000, 12: 400000 });
 const USERBOT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const USERBOT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const USERBOT_AI_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
+const USERBOT_AI_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 
 function getTolovPremiumPrices(settings) {
   const saved = settings?.tolovApiPrices || settings?.card || {};
@@ -1272,6 +1274,68 @@ function registerUserSchedulerSession(bot, options) {
       : null;
   }
 
+  async function downloadMtprotoAiMedia(message) {
+    if (!userClient || typeof userClient.downloadMedia !== "function") return null;
+    const voice = typeof message.voice === "object" ? message.voice : null;
+    const video = typeof message.video === "object" ? message.video : null;
+    const videoNote = typeof message.videoNote === "object" ? message.videoNote : null;
+    const document = typeof message.document === "object" ? message.document : null;
+    const photo = typeof message.photo === "object" ? message.photo : null;
+
+    let kind = "";
+    let mimeType = "";
+    let declaredSize = 0;
+    if (photo) {
+      kind = "rasm";
+      mimeType = "image/jpeg";
+    } else if (voice) {
+      kind = "ovozli xabar";
+      mimeType = voice.mimeType || "audio/ogg";
+      declaredSize = Number(voice.size) || 0;
+    } else if (videoNote) {
+      kind = "video xabari";
+      mimeType = videoNote.mimeType || "video/mp4";
+      declaredSize = Number(videoNote.size) || 0;
+    } else if (video) {
+      kind = "video";
+      mimeType = video.mimeType || "video/mp4";
+      declaredSize = Number(video.size) || 0;
+    } else if (document) {
+      kind = "fayl";
+      mimeType = document.mimeType || "application/octet-stream";
+      declaredSize = Number(document.size) || 0;
+    }
+    if (!kind) return null;
+
+    const maxBytes = kind === "rasm"
+      ? USERBOT_AI_PHOTO_MAX_BYTES
+      : USERBOT_AI_MEDIA_MAX_BYTES;
+    if (declaredSize > maxBytes) return null;
+
+    try {
+      const downloaded = await userClient.downloadMedia(message, {});
+      if (!downloaded) return null;
+      const buffer = typeof downloaded === "string"
+        ? Buffer.from(downloaded)
+        : Buffer.isBuffer(downloaded)
+          ? downloaded
+          : Buffer.from(downloaded);
+      if (!buffer.length || buffer.length > maxBytes) return null;
+
+      if (/^image\//i.test(mimeType) && kind !== "rasm") kind = "rasm";
+      else if (/^audio\//i.test(mimeType)) kind = kind || "ovozli xabar";
+      else if (/^video\//i.test(mimeType)) kind = kind || "video";
+      return {
+        kind,
+        mimeType: mimeType || "application/octet-stream",
+        data: buffer.toString("base64"),
+      };
+    } catch (error) {
+      console.error(`User scheduler ${doc._id} AI media faylini yuklay olmadi:`, error.message);
+      return null;
+    }
+  }
+
   async function getMtprotoAiKey() {
     if (!AiKeys) return "";
     const key = await AiKeys.findOne({ active: true });
@@ -1283,7 +1347,7 @@ function registerUserSchedulerSession(bot, options) {
     }
   }
 
-  async function replyToMtprotoMessage(event, text) {
+  async function replyToMtprotoMessage(event, text, media = null) {
     if (!userClient || aiEnabledForSession() === null) return;
     const apiKey = await getMtprotoAiKey();
     if (!apiKey) return;
@@ -1295,9 +1359,21 @@ function registerUserSchedulerSession(bot, options) {
       : `mtproto:${chatId}`;
     const user = (await AiUsers.findOne({ _id: conversationId })) || {};
     const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
+    const userParts = [];
+    if (media) userParts.push({
+      inline_data: {
+        mime_type: media.mimeType,
+        data: media.data,
+      },
+    });
+    userParts.push({
+      text: text
+        ? `${text}\n\n[Bu xabar ${media ? media.kind : "matn"} shaklida yuborildi.]`
+        : `Bu ${media?.kind || "media"} xabarini ko'rib, qisqa va aniq tushuntir.`,
+    });
     const contents = [
       ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
-      { role: "user", parts: [{ text }] },
+      { role: "user", parts: userParts },
     ];
     const response = await fetch(
       `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
@@ -1334,11 +1410,14 @@ function registerUserSchedulerSession(bot, options) {
       .trim();
     if (!answer) return;
     await userClient.sendMessage(event.message.peerId || chatId, { message: answer });
+    const storedText = media
+      ? `[${media.kind}] ${text || ""}`.trim()
+      : text;
     await AiUsers.updateOne(
       { _id: conversationId },
       {
         $set: {
-          history: [...history, { role: "user", text }, { role: "model", text: answer }].slice(-20),
+          history: [...history, { role: "user", text: storedText }, { role: "model", text: answer }].slice(-20),
           lastAt: new Date(),
         },
         $setOnInsert: { firstAt: new Date() },
@@ -1380,12 +1459,14 @@ function registerUserSchedulerSession(bot, options) {
               : typeof message.caption === "string"
                 ? message.caption
                 : "";
-          if (!text.trim() || text.trim().startsWith("/")) return;
+          if (text.trim().startsWith("/")) return;
+          const media = await downloadMtprotoAiMedia(message);
+          if (!text.trim() && !media) return;
           const chatId = event.chatId ?? message.peerId?.chatId ?? message.peerId?.channelId ?? message.peerId?.userId;
           if (!chatId || inFlight.has(String(chatId))) return;
           inFlight.add(String(chatId));
           try {
-            await replyToMtprotoMessage(event, text.trim());
+            await replyToMtprotoMessage(event, text.trim(), media);
           } finally {
             inFlight.delete(String(chatId));
           }

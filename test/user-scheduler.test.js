@@ -703,6 +703,24 @@ test("each User Bot owner can enable or disable their AI agent", () => {
   assert.match(source, /aiEnabled: record\.aiEnabled !== false/);
 });
 
+test("private-chat AI supports photos, voice messages, videos, and round videos", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler.js"),
+    "utf8",
+  );
+  assert.match(source, /USERBOT_AI_PHOTO_MAX_BYTES/);
+  assert.match(source, /USERBOT_AI_MEDIA_MAX_BYTES/);
+  assert.match(source, /downloadMtprotoAiMedia/);
+  assert.match(source, /downloadMedia\(message/);
+  assert.match(source, /inline_data/);
+  assert.match(source, /mime_type: media\.mimeType/);
+  assert.match(source, /voice =/);
+  assert.match(source, /videoNote =/);
+  assert.match(source, /kind = "video"/);
+});
+
 test("preview shows the exact text before activation without sending to target chats", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];
