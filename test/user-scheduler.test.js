@@ -2181,6 +2181,145 @@ test("User Bot AI falls back to another Gemini key after a rate limit", async ()
   }
 });
 
+test("User Bot AI can exclude a selected private contact from replies", async () => {
+  const bot = new BotConstructor("test-token");
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  const originalFetch = global.fetch;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const replies = [];
+  const handlers = [];
+  let fetchCalls = 0;
+  const contact = {
+    className: "User",
+    id: 88,
+    username: "contact_user",
+    firstName: "Contact",
+    bot: false,
+  };
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner" }),
+    getDialogs: async () => [{ isUser: true, entity: contact, title: "Contact Person" }],
+    invoke: async () => ({ users: [contact] }),
+    getPeerId: async (entity) => String(entity.id),
+    getEntity: async (username) => username === "another_user"
+      ? { ...contact, id: 99, username: "another_user", firstName: "Another" }
+      : contact,
+    addEventHandler(handler) { handlers.push(handler); },
+    sendMessage: async () => {},
+    disconnect: async () => {},
+  };
+  const aiKeys = {
+    async findOne() { return null; },
+    find() { return { toArray: async () => [] }; },
+  };
+  global.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error("Excluded user should not call Gemini.");
+  };
+  const { runtime, userRecords } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "owner" },
+    },
+    replies,
+    AiKeys: aiKeys,
+    AiUsers: { async findOne() { return null; }, async updateOne() {} },
+    encryptSecret: (value) => value,
+    decryptSecret: (value) => value,
+    createTelegramClient: () => client,
+  });
+
+  try {
+    await bot.processUpdate({
+      message: {
+        message_id: 1,
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    await waitForCondition(() => handlers.length > 0);
+    await bot.processUpdate({
+      callback_query: {
+        id: "exclude-contact-list",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+        data: "userbot:ai-exclude-contacts:0",
+      },
+    });
+    assert.ok(replies.some((reply) =>
+      reply.options.reply_markup.inline_keyboard
+        .flat()
+        .some((button) => /Contact/.test(button.text)),
+    ), JSON.stringify(replies));
+    await bot.processUpdate({
+      callback_query: {
+        id: "exclude-contact",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 2 },
+        data: "userbot:ai-exclude-toggle:0:0",
+      },
+    });
+    assert.equal(userRecords.get("123456:77").aiExcludedChats[0].userId, "88");
+    await bot.processUpdate({
+      callback_query: {
+        id: "exclude-by-username",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 3 },
+        data: "userbot:ai-exclude-username",
+      },
+    });
+    await bot.processUpdate({
+      message: {
+        message_id: 4,
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "@another_user",
+      },
+    });
+    assert.deepEqual(
+      userRecords.get("123456:77").aiExcludedChats.map((chat) => chat.userId),
+      ["88", "99"],
+    );
+
+    await handlers[handlers.length - 1]({
+      chatId: 88,
+      isPrivate: true,
+      message: {
+        peerId: { userId: 88 },
+        senderId: 88,
+        text: "Hello",
+        out: false,
+      },
+    });
+    await handlers[handlers.length - 1]({
+      chatId: 99,
+      isPrivate: true,
+      message: {
+        peerId: { userId: 99 },
+        senderId: 99,
+        text: "Hello again",
+        out: false,
+      },
+    });
+    assert.equal(fetchCalls, 0);
+  } finally {
+    global.fetch = originalFetch;
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
+});
+
 
 test("scheduled-send failures identify the selected chat and Telegram error", async () => {
   const oldApiId = process.env.TELEGRAM_API_ID;

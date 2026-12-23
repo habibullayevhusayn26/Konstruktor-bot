@@ -485,6 +485,7 @@ function registerUserSchedulerSession(bot, options) {
             : { text: "🔴 AI agentni o‘chirish", callback_data: "userbot:ai-toggle:off", style: "danger" },
         ],
         [{ text: "🛡 AI senzura sozlamalari", callback_data: "userbot:ai-censor", style: "primary" }],
+        [{ text: "🚫 AI javob bermaydigan chatlar", callback_data: "userbot:ai-exclude" }],
         [{ text: "💳 Balansni to'ldirish", callback_data: "userbot:balance", style: "success" }],
         [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
       ],
@@ -568,15 +569,204 @@ function registerUserSchedulerSession(bot, options) {
         ? "Telegram akkaunt ulangan"
         : "Akkaunt ulanmagan";
     const censorship = typeof doc.aiCensorship === "string" ? doc.aiCensorship.trim() : "";
+    const excludedCount = Array.isArray(doc.aiExcludedChats) ? doc.aiExcludedChats.length : 0;
     await ctx.reply(
       `⚙️ AKKAUNT\n\n` +
         `👤 Holati: ${account}\n` +
         `🆔 Telegram ID: ${ownerId}\n` +
         `💰 Balans: ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm\n` +
         `🤖 AI agent: ${doc.aiEnabled === false ? "o‘chirilgan" : "yoqilgan"}\n` +
-        `🛡 AI senzura: ${censorship ? "sozlangan" : "standart"}`,
+        `🛡 AI senzura: ${censorship ? "sozlangan" : "standart"}\n` +
+        `🚫 AI javob bermaydigan chatlar: ${excludedCount} ta`,
       { reply_markup: accountPanelKeyboard() },
     );
+  }
+
+  function getAiExcludedChats() {
+    return Array.isArray(doc.aiExcludedChats)
+      ? doc.aiExcludedChats.filter((chat) => chat && /^\d+$/.test(String(chat.userId)))
+      : [];
+  }
+
+  async function saveAiExcludedChats(chats) {
+    const result = await Bots.updateOne(
+      {},
+      { $set: { aiExcludedChats: chats } },
+    );
+    if (result?.matchedCount !== 1) {
+      throw new Error("AI chat cheklovlarini saqlab bo'lmadi.");
+    }
+    doc.aiExcludedChats = chats;
+  }
+
+  async function showAiExcludedChats(ctx, requestedPage = 0) {
+    const excludedChats = getAiExcludedChats();
+    const pageCount = Math.max(1, Math.ceil(excludedChats.length / PRIVATE_CHAT_PAGE_SIZE));
+    const page = Math.max(0, Math.min(Number(requestedPage) || 0, pageCount - 1));
+    const visibleChats = excludedChats.slice(
+      page * PRIVATE_CHAT_PAGE_SIZE,
+      (page + 1) * PRIVATE_CHAT_PAGE_SIZE,
+    );
+    const rows = [
+      [{ text: "➕ Username orqali qo‘shish", callback_data: "userbot:ai-exclude-username" }],
+      [{ text: "👥 Kontaktlarimdan tanlash", callback_data: "userbot:ai-exclude-contacts:0" }],
+    ];
+    if (excludedChats.length) {
+      rows.push(...visibleChats.map((chat, index) => [{
+        text: `✅ Ruxsat berish: ${(chat.title || (chat.username ? `@${chat.username}` : chat.userId)).slice(0, 35)}`,
+        callback_data: `userbot:ai-exclude-remove:${page * PRIVATE_CHAT_PAGE_SIZE + index}`,
+      }]));
+      if (pageCount > 1) {
+        rows.push([
+          ...(page > 0
+            ? [{ text: "⬅️ Oldingi", callback_data: `userbot:ai-exclude-list:${page - 1}` }]
+            : []),
+          { text: `${page + 1}/${pageCount}`, callback_data: "userbot:ai-exclude" },
+          ...(page + 1 < pageCount
+            ? [{ text: "Keyingi ➡️", callback_data: `userbot:ai-exclude-list:${page + 1}` }]
+            : []),
+        ]);
+      }
+      rows.push([{
+        text: "🗑 Barcha cheklovlarni olib tashlash",
+        callback_data: "userbot:ai-exclude-clear",
+        style: "danger",
+      }]);
+    }
+    rows.push([{ text: "⬅️ Akkaunt", callback_data: "userbot:account" }]);
+    await ctx.reply(
+      `🚫 <b>AI javob bermaydigan chatlar</b>\n\n` +
+      `Cheklangan: <b>${excludedChats.length}</b> ta · Sahifa ${page + 1}/${pageCount}.\n` +
+        "Username yuboring yoki ulangan akkaunt kontaktlari/shaxsiy chatlari ro‘yxatidan tanlang. Cheklov faqat AI javobini to‘xtatadi, xabarni o‘chirmaydi.",
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } },
+    );
+  }
+
+  async function showAiExcludedContacts(ctx, requestedPage = 0) {
+    if (!userClient) {
+      await ctx.reply("Avval Akkaunt bo‘limidan Telegram akkauntingizni ulang.");
+      return;
+    }
+    const response = await userClient.invoke(new Api.contacts.GetContacts({ hash: BigInt(0) }));
+    const ownId = String(doc.userAccount?.id || ownerId);
+    const contacts = Array.isArray(response?.users) ? response.users : [];
+    const targets = [];
+    for (const entity of contacts) {
+      if (
+        entity?.className !== "User" ||
+        entity.bot ||
+        entity.deleted ||
+        String(entity.id) === ownId
+      ) continue;
+      const peerId = String(await userClient.getPeerId(entity, true));
+      const title = [entity.firstName, entity.lastName].filter(Boolean).join(" ") ||
+        (entity.username ? `@${entity.username}` : `Telegram ID ${entity.id}`);
+      targets.push({
+        peerId,
+        title,
+        dialog: { entity, title, isUser: true },
+      });
+    }
+    targets.sort((left, right) => left.title.localeCompare(right.title));
+    if (!targets.length) {
+      await ctx.reply("Telegram kontaktlaringizda tanlash uchun foydalanuvchi topilmadi.");
+      return;
+    }
+    const pageCount = Math.ceil(targets.length / PRIVATE_CHAT_PAGE_SIZE);
+    const page = Math.max(0, Math.min(Number(requestedPage) || 0, pageCount - 1));
+    const currentPage = targets.slice(
+      page * PRIVATE_CHAT_PAGE_SIZE,
+      (page + 1) * PRIVATE_CHAT_PAGE_SIZE,
+    );
+    const excludedIds = new Set(getAiExcludedChats().map((chat) => String(chat.userId)));
+    const rows = currentPage.map((target, index) => [{
+      text: `${excludedIds.has(String(target.dialog.entity.id)) ? "🚫" : "👤"} ${target.title.slice(0, 38)}`,
+      callback_data: `userbot:ai-exclude-toggle:${page}:${index}`,
+    }]);
+    if (pageCount > 1) {
+      rows.push([
+        ...(page > 0
+          ? [{ text: "⬅️ Oldingi", callback_data: `userbot:ai-exclude-contacts:${page - 1}` }]
+          : []),
+        { text: `${page + 1}/${pageCount}`, callback_data: "userbot:ai-exclude" },
+        ...(page + 1 < pageCount
+          ? [{ text: "Keyingi ➡️", callback_data: `userbot:ai-exclude-contacts:${page + 1}` }]
+          : []),
+      ]);
+    }
+    rows.push([{ text: "⬅️ Cheklovlar", callback_data: "userbot:ai-exclude" }]);
+    await ctx.reply(
+      `👥 <b>Telegram kontaktlari</b>\n` +
+        `🚫 belgilanganlar AI javobidan chetlatilgan. Sahifa ${page + 1}/${pageCount}.`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } },
+    );
+  }
+
+  async function toggleAiExcludedContact(ctx, page, index) {
+    const response = await userClient.invoke(new Api.contacts.GetContacts({ hash: BigInt(0) }));
+    const ownId = String(doc.userAccount?.id || ownerId);
+    const contacts = (Array.isArray(response?.users) ? response.users : [])
+      .filter((entity) =>
+        entity?.className === "User" &&
+        !entity.bot &&
+        !entity.deleted &&
+        String(entity.id) !== ownId,
+      )
+      .map((entity) => ({
+        title: [entity.firstName, entity.lastName].filter(Boolean).join(" ") ||
+          (entity.username ? `@${entity.username}` : `Telegram ID ${entity.id}`),
+        dialog: { entity },
+      }))
+      .sort((left, right) => left.title.localeCompare(right.title));
+    const targets = contacts;
+    const target = targets[page * PRIVATE_CHAT_PAGE_SIZE + index];
+    if (!target) throw new Error("Tanlangan kontakt endi ro‘yxatda yo‘q.");
+    const userId = String(target.dialog.entity.id);
+    const excluded = getAiExcludedChats();
+    const existingIndex = excluded.findIndex((chat) => String(chat.userId) === userId);
+    if (existingIndex >= 0) {
+      excluded.splice(existingIndex, 1);
+    } else {
+      excluded.push({
+        userId,
+        username: target.dialog.entity.username || "",
+        title: target.title,
+      });
+    }
+    await saveAiExcludedChats(excluded);
+    await showAiExcludedContacts(ctx, page);
+  }
+
+  async function addAiExcludedUsernames(value) {
+    if (!userClient) throw new Error("Username bo‘yicha topish uchun avval Telegram akkauntingizni ulang.");
+    const usernames = value.split(/[\s,;]+/).map((item) => item.replace(/^@/, "").trim()).filter(Boolean);
+    if (!usernames.length || usernames.some((username) => !/^[A-Za-z0-9_]{5,32}$/.test(username))) {
+      throw new Error("Username noto‘g‘ri. Masalan: @username");
+    }
+    const excluded = getAiExcludedChats();
+    let added = 0;
+    let alreadyExcluded = 0;
+    for (const username of usernames) {
+      const entity = await userClient.getEntity(username);
+      if (!entity || entity.className !== "User" || entity.bot || entity.deleted) {
+        throw new Error(`@${username} shaxsiy foydalanuvchisi topilmadi.`);
+      }
+      if (String(entity.id) === String(doc.userAccount?.id || ownerId)) {
+        throw new Error("O‘z akkauntingizni AI chekloviga qo‘shib bo‘lmaydi.");
+      }
+      if (excluded.some((chat) => String(chat.userId) === String(entity.id))) {
+        alreadyExcluded += 1;
+        continue;
+      }
+      excluded.push({
+        userId: String(entity.id),
+        username: entity.username || username,
+        title: [entity.firstName, entity.lastName].filter(Boolean).join(" ") || `@${username}`,
+      });
+      added += 1;
+    }
+    await saveAiExcludedChats(excluded);
+    return { added, alreadyExcluded };
   }
 
   async function availablePrivateTargets({ refresh = false } = {}) {
@@ -1544,6 +1734,10 @@ function registerUserSchedulerSession(bot, options) {
             ?? message.fromId?.userId
             ?? peerUserId;
           if (Number(senderId) === ownerId) return;
+          if (getAiExcludedChats().some((chat) =>
+            String(chat.userId) === String(senderId) ||
+            String(chat.userId) === String(peerUserId),
+          )) return;
           if (event.sender?.bot === true || message.sender?.bot === true) return;
           if (typeof userClient.getEntity === "function") {
             try {
@@ -2684,6 +2878,33 @@ function registerUserSchedulerSession(bot, options) {
         );
       } else if (action === "account") {
         await showAccountPanel(ctx);
+      } else if (action === "ai-exclude") {
+        await showAiExcludedChats(ctx);
+      } else if (action === "ai-exclude-list") {
+        await showAiExcludedChats(ctx, args[0]);
+      } else if (action === "ai-exclude-contacts") {
+        await showAiExcludedContacts(ctx, args[0]);
+      } else if (action === "ai-exclude-toggle") {
+        await toggleAiExcludedContact(ctx, Number(args[0]), Number(args[1]));
+      } else if (action === "ai-exclude-username") {
+        inputModes.set(ownerId, { type: "ai-excluded-username" });
+        await ctx.reply(
+          "🚫 AI chekloviga qo‘shish uchun username yuboring.\n" +
+            "Masalan: @username. Bir nechta username’ni vergul yoki yangi qator bilan ajrating.\n" +
+            "/cancel — bekor qilish.",
+        );
+      } else if (action === "ai-exclude-remove") {
+        const excluded = getAiExcludedChats();
+        const index = Number(args[0]);
+        if (!Number.isInteger(index) || index < 0 || index >= excluded.length) {
+          throw new Error("Cheklangan chat ro‘yxati yangilangan. Qayta oching.");
+        }
+        excluded.splice(index, 1);
+        await saveAiExcludedChats(excluded);
+        await showAiExcludedChats(ctx, Math.floor(index / PRIVATE_CHAT_PAGE_SIZE));
+      } else if (action === "ai-exclude-clear") {
+        await saveAiExcludedChats([]);
+        await showAiExcludedChats(ctx);
       } else if (action === "ai-toggle" && (args[0] === "on" || args[0] === "off")) {
         const enabled = args[0] === "on";
         await Bots.updateOne(
@@ -3116,6 +3337,15 @@ function registerUserSchedulerSession(bot, options) {
           { $set: { aiCensorship: censorship } },
         );
         doc.aiCensorship = censorship;
+      } else if (mode.type === "ai-excluded-username") {
+        const result = await addAiExcludedUsernames(value);
+        inputModes.delete(ownerId);
+        await ctx.reply(
+          `✅ AI chekloviga qo‘shildi: ${result.added} ta.\n` +
+          `Oldin cheklangan: ${result.alreadyExcluded} ta.`,
+        );
+        await showAiExcludedChats(ctx);
+        return;
       } else {
         return;
       }
@@ -3443,6 +3673,7 @@ function registerUserScheduler(bot, options) {
       aiTrialStartedAt: record.aiTrialStartedAt || null,
       aiEnabled: record.aiEnabled !== false,
       aiCensorship: typeof record.aiCensorship === "string" ? record.aiCensorship : "",
+      aiExcludedChats: Array.isArray(record.aiExcludedChats) ? record.aiExcludedChats : [],
     };
     // Premium holati har safar muddatdan hisoblanadi: runtime uzoq ishlasa
     // ham muddati tugagan Premium avtomatik o'chadi.
@@ -3455,7 +3686,7 @@ function registerUserScheduler(bot, options) {
       },
       set() {},
     });
-    for (const field of ["userSessionEncrypted", "userAccount", "aiCensorship"]) {
+    for (const field of ["userSessionEncrypted", "userAccount", "aiCensorship", "aiExcludedChats"]) {
       if (record[field] !== undefined) sessionDoc[field] = record[field];
       else delete sessionDoc[field];
     }
