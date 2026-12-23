@@ -333,6 +333,8 @@ function registerUserSchedulerSession(bot, options) {
     decryptSecret,
     publicApiBaseUrl,
     tolovPayments,
+    AiKeys,
+    AiUsers,
   } = options;
   const makeTelegramClient = options.createTelegramClient || createTelegramClient;
   const ownerId = doc.ownerId;
@@ -351,6 +353,7 @@ function registerUserSchedulerSession(bot, options) {
   let pendingAlbum = null;
   const mtprotoMessageRefs = new Map();
   let mtprotoSourceListenerAttached = false;
+  let mtprotoAiListenerAttached = false;
   let loginAttempt = null;
   let schedulerTimer = null;
   let sending = false;
@@ -1170,6 +1173,7 @@ function registerUserSchedulerSession(bot, options) {
       }
       sourceBotPeer = await userClient.getEntity(String(doc.username).replace(/^@/, ""));
       attachMtprotoSourceListener();
+      attachMtprotoAiListener();
     }
     return sourceBotPeer;
   }
@@ -1222,6 +1226,144 @@ function registerUserSchedulerSession(bot, options) {
         console.error(`User scheduler ${doc._id} MTProto xabarini kuzatib bo'lmadi:`, error.message);
       }
     }, new NewMessage({ outgoing: true }));
+  }
+
+  function aiEnabledForSession() {
+    if (!AiKeys || !AiUsers) return false;
+    const premiumUntil = doc.premiumUntil instanceof Date
+      ? doc.premiumUntil
+      : doc.premiumUntil
+        ? new Date(doc.premiumUntil)
+        : null;
+    if (premiumUntil && premiumUntil > new Date()) return { reason: "premium" };
+
+    let trialUntil = doc.aiTrialUntil instanceof Date
+      ? doc.aiTrialUntil
+      : doc.aiTrialUntil
+        ? new Date(doc.aiTrialUntil)
+        : null;
+    if (!trialUntil) {
+      trialUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      doc.aiTrialUntil = trialUntil;
+      doc.aiTrialStartedAt = new Date();
+      void Bots.updateOne(
+        {},
+        {
+          $set: {
+            aiTrialStartedAt: doc.aiTrialStartedAt,
+            aiTrialUntil: trialUntil,
+          },
+        },
+      ).catch((error) => {
+        console.error(`User scheduler ${doc._id} AI sinovini saqlay olmadi:`, error.message);
+      });
+    }
+    return trialUntil > new Date()
+      ? { reason: "trial", trialUntil }
+      : null;
+  }
+
+  async function getMtprotoAiKey() {
+    if (!AiKeys) return "";
+    const key = await AiKeys.findOne({ active: true });
+    if (!key?.keyEncrypted) return "";
+    try {
+      return decryptSecret(key.keyEncrypted);
+    } catch {
+      return "";
+    }
+  }
+
+  async function replyToMtprotoMessage(event, text) {
+    if (!userClient || aiEnabledForSession() === null) return;
+    const apiKey = await getMtprotoAiKey();
+    if (!apiKey) return;
+    const chatId = event?.chatId ?? event?.message?.peerId?.chatId ?? event?.message?.peerId?.channelId ?? event?.message?.peerId?.userId;
+    if (!chatId) return;
+    const senderId = event?.message?.senderId ?? event?.senderId ?? event?.message?.peerId?.userId;
+    const conversationId = senderId && event?.isPrivate !== false
+      ? `mtproto:${chatId}:${senderId}`
+      : `mtproto:${chatId}`;
+    const user = (await AiUsers.findOne({ _id: conversationId })) || {};
+    const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
+    const contents = [
+      ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
+      { role: "user", parts: [{ text }] },
+    ];
+    const response = await fetch(
+      `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          contents,
+          systemInstruction: {
+            parts: [{
+              text: "Sen foydalanuvchining shaxsiy Telegram yordamchisisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
+            }],
+          },
+        }),
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(data?.error?.message || `Gemini xatosi: HTTP ${response.status}`);
+    }
+    const answer = (data?.candidates?.[0]?.content?.parts || [])
+      .filter((part) => typeof part.text === "string" && !part.thought)
+      .map((part) => part.text)
+      .join("")
+      .trim();
+    if (!answer) return;
+    await userClient.sendMessage(event.message.peerId || chatId, { message: answer });
+    await AiUsers.updateOne(
+      { _id: conversationId },
+      {
+        $set: {
+          history: [...history, { role: "user", text }, { role: "model", text: answer }].slice(-20),
+          lastAt: new Date(),
+        },
+        $setOnInsert: { firstAt: new Date() },
+      },
+      { upsert: true },
+    );
+  }
+
+  function attachMtprotoAiListener() {
+    if (!userClient || mtprotoAiListenerAttached || typeof userClient.addEventHandler !== "function") return;
+    mtprotoAiListenerAttached = true;
+    const inFlight = new Set();
+    userClient.addEventHandler((event) => {
+      void (async () => {
+        try {
+          const message = event?.message;
+          if (!message || message.out) return;
+          if (Number(message.fromId?.userId) === ownerId) return;
+          const text = typeof message.text === "string"
+            ? message.text
+            : typeof message.message === "string"
+              ? message.message
+              : typeof message.caption === "string"
+                ? message.caption
+                : "";
+          if (!text.trim() || text.trim().startsWith("/")) return;
+          const chatId = event.chatId ?? message.peerId?.chatId ?? message.peerId?.channelId ?? message.peerId?.userId;
+          if (!chatId || inFlight.has(String(chatId))) return;
+          inFlight.add(String(chatId));
+          try {
+            await replyToMtprotoMessage(event, text.trim());
+          } finally {
+            inFlight.delete(String(chatId));
+          }
+        } catch (error) {
+          console.error(`User scheduler ${doc._id} kiruvchi AI xabarini qaytara olmadi:`, error.message);
+        }
+      })();
+    }, new NewMessage({ incoming: true }));
   }
 
   function findMtprotoMessageId(message) {
@@ -1799,6 +1941,8 @@ function registerUserSchedulerSession(bot, options) {
       sourceBotPeer = null;
       personalTargetsCache = null;
       attachMtprotoSourceListener();
+      attachMtprotoAiListener();
+      attachMtprotoAiListener();
       doc.userSessionEncrypted = encryptedSession;
       doc.userAccount = userAccount;
       if (!footerUsername) {
@@ -2139,6 +2283,8 @@ function registerUserSchedulerSession(bot, options) {
       const client = userClient;
       userClient = null;
       sourceBotPeer = null;
+      mtprotoSourceListenerAttached = false;
+      mtprotoAiListenerAttached = false;
       await client.disconnect();
     }
   }
@@ -2173,6 +2319,8 @@ function registerUserSchedulerSession(bot, options) {
         });
         userClient = null;
         sourceBotPeer = null;
+        mtprotoSourceListenerAttached = false;
+        mtprotoAiListenerAttached = false;
         personalTargetsCache = null;
         throw new Error(
           "Telegram sessiyasini bekor qilib bo'lmadi. Saqlangan sessiya o'chirilmadi; Telegram → Sozlamalar → Qurilmalar bo'limida uni qo'lda bekor qiling.",
@@ -2965,6 +3113,8 @@ function registerUserScheduler(bot, options) {
       userSchedule: record.userSchedule || { ...EMPTY_SCHEDULE },
       balance: Number(record.balance) || 0,
       premiumUntil,
+      aiTrialUntil: record.aiTrialUntil || null,
+      aiTrialStartedAt: record.aiTrialStartedAt || null,
     };
     // Premium holati har safar muddatdan hisoblanadi: runtime uzoq ishlasa
     // ham muddati tugagan Premium avtomatik o'chadi.
