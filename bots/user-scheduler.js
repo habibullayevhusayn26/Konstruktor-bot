@@ -1361,8 +1361,8 @@ function registerUserSchedulerSession(bot, options) {
     const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
     const userParts = [];
     if (media) userParts.push({
-      inline_data: {
-        mime_type: media.mimeType,
+      inlineData: {
+        mimeType: media.mimeType,
         data: media.data,
       },
     });

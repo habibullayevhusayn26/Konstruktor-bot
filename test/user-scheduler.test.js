@@ -714,8 +714,8 @@ test("private-chat AI supports photos, voice messages, videos, and round videos"
   assert.match(source, /USERBOT_AI_MEDIA_MAX_BYTES/);
   assert.match(source, /downloadMtprotoAiMedia/);
   assert.match(source, /downloadMedia\(message/);
-  assert.match(source, /inline_data/);
-  assert.match(source, /mime_type: media\.mimeType/);
+  assert.match(source, /inlineData/);
+  assert.match(source, /mimeType: media\.mimeType/);
   assert.match(source, /voice =/);
   assert.match(source, /videoNote =/);
   assert.match(source, /kind = "video"/);
