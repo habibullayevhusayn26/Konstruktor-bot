@@ -175,6 +175,10 @@ async function buildChild(doc) {
   );
   child.config = doc;
   const AiUsers = ConstructorDb.collection(`ai_users_${doc._id}`);
+  const AiKeys = ConstructorDb.collection(`ai_keys_${doc._id}`);
+  if (doc.type === "user-scheduler") {
+    await AiKeys.createIndex({ hash: 1 }, { unique: true, sparse: true });
+  }
   if (doc.type === "ai-chat") {
     await AiUsers.createIndex({ apiKeyHash: 1 }, { unique: true, sparse: true });
   }
@@ -190,7 +194,7 @@ async function buildChild(doc) {
     JoinChats: ConstructorDb.collection(`join_chats_${doc._id}`),
     JoinRequests: ConstructorDb.collection(`join_requests_${doc._id}`),
     JoinSettings: ConstructorDb.collection(`join_settings_${doc._id}`),
-    AiKeys: ConstructorDb.collection(`ai_keys_${doc._id}`),
+    AiKeys,
     AiUsers,
     AiSettings: ConstructorDb.collection(`ai_settings_${doc._id}`),
     UserSchedulerUsers,

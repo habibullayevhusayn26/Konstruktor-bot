@@ -1336,21 +1336,112 @@ function registerUserSchedulerSession(bot, options) {
     }
   }
 
-  async function getMtprotoAiKey() {
-    if (!AiKeys) return "";
-    const key = await AiKeys.findOne({ active: true });
-    if (!key?.keyEncrypted) return "";
-    try {
-      return decryptSecret(key.keyEncrypted);
-    } catch {
-      return "";
+  async function generateMtprotoAiAnswer(requestBody) {
+    if (!AiKeys) return null;
+    const keys = await AiKeys.find({ active: true }).toArray();
+    const now = new Date();
+    const available = keys
+      .filter((key) => !key.cooldownUntil || new Date(key.cooldownUntil) <= now)
+      .sort((left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0));
+    if (!available.length) {
+      if (keys.length) throw new Error("Barcha Gemini API kalitlari vaqtincha cooldown’da.");
+      return null;
     }
+
+    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(now);
+    const errors = [];
+    for (const key of available) {
+      let apiKey;
+      try {
+        apiKey = decryptSecret(key.keyEncrypted);
+      } catch (error) {
+        await AiKeys.updateOne({ _id: key._id }, {
+          $set: { active: false, lastError: "Kalitni ochib bo‘lmadi" },
+          $inc: { fails: 1 },
+        });
+        errors.push(error.message);
+        continue;
+      }
+
+      const response = await fetch(
+        `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      const data = await response.json().catch(() => null);
+      const errorReason = String(data?.error?.message || "");
+      const exhausted = response.status === 429 ||
+        /RESOURCE_EXHAUSTED|rate limit|quota exceeded/i.test(errorReason);
+      if (exhausted) {
+        const retryAfter = response.headers?.get?.("retry-after");
+        const bodyRetry = data?.error?.details
+          ?.map((detail) => detail.retryDelay)
+          .find((delay) => typeof delay === "string" && /^\d+(?:\.\d+)?s$/.test(delay));
+        const headerRetryMs = retryAfter
+          ? /^\d+(?:\.\d+)?$/.test(retryAfter)
+            ? Number(retryAfter) * 1000
+            : Date.parse(retryAfter) - Date.now()
+          : 0;
+        const retryMs = headerRetryMs > 0
+          ? headerRetryMs
+          : bodyRetry
+            ? Number.parseFloat(bodyRetry) * 1000
+            : 60_000;
+        const retryUntil = new Date(Date.now() + Math.max(1000, retryMs));
+        const reason = data?.error?.message || "Gemini quota/rate limit";
+        await AiKeys.updateOne({ _id: key._id }, {
+          $set: { cooldownUntil: retryUntil, lastError: String(reason).slice(0, 200) },
+          $inc: { fails: 1 },
+        });
+        errors.push(reason);
+        continue;
+      }
+      if (!response.ok) {
+        const reason = data?.error?.message || `Gemini xatosi: HTTP ${response.status}`;
+        const invalidKey = response.status === 401 ||
+          /API_KEY_INVALID|invalid api key|api key not valid/i.test(reason);
+        await AiKeys.updateOne({ _id: key._id }, {
+          $set: {
+            ...(invalidKey ? { active: false } : {}),
+            lastError: String(reason).slice(0, 200),
+          },
+          $inc: { fails: 1 },
+        });
+        if (invalidKey) {
+          errors.push(reason);
+          continue;
+        }
+        throw new Error(reason);
+      }
+
+      const tokenCount = Number(data?.usageMetadata?.totalTokenCount) || 0;
+      await AiKeys.updateOne(
+        { _id: key._id, usesDay: { $ne: today } },
+        { $set: { usesDay: today, usesToday: 0, tokensToday: 0 } },
+      );
+      await AiKeys.updateOne({ _id: key._id }, {
+        $set: {
+          tokensDay: today,
+          lastUsedAt: new Date(),
+          cooldownUntil: null,
+          lastError: null,
+        },
+        $inc: { uses: 1, tokens: tokenCount, usesToday: 1, tokensToday: tokenCount },
+      });
+      return data;
+    }
+    throw new Error(errors.join("; ") || "Barcha Gemini API kalitlari ishlamadi.");
   }
 
   async function replyToMtprotoMessage(event, text, media = null) {
     if (!userClient || aiEnabledForSession() === null) return;
-    const apiKey = await getMtprotoAiKey();
-    if (!apiKey) return;
     const chatId = event?.chatId ?? event?.message?.peerId?.chatId ?? event?.message?.peerId?.channelId ?? event?.message?.peerId?.userId;
     if (!chatId) return;
     const senderId = event?.message?.senderId ?? event?.senderId ?? event?.message?.peerId?.userId;
@@ -1375,34 +1466,20 @@ function registerUserSchedulerSession(bot, options) {
       ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
       { role: "user", parts: userParts },
     ];
-    const response = await fetch(
-      `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify({
-          contents,
-          systemInstruction: {
-            parts: [{
-              text: [
-                "Sen foydalanuvchining shaxsiy Telegram yordamchisisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
-                typeof doc.aiCensorship === "string" && doc.aiCensorship.trim()
-                  ? `Foydalanuvchi sensura va xavfsizlik sozlamasi:\n${doc.aiCensorship.trim().slice(0, 4000)}`
-                  : "",
-              ].filter(Boolean).join("\n\n"),
-            }],
-          },
-        }),
-        signal: AbortSignal.timeout(60_000),
+    const data = await generateMtprotoAiAnswer({
+      contents,
+      systemInstruction: {
+        parts: [{
+          text: [
+            "Sen foydalanuvchining shaxsiy Telegram yordamchisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
+            typeof doc.aiCensorship === "string" && doc.aiCensorship.trim()
+              ? "Foydalanuvchi sensura va xavfsizlik sozlamasi:\n" + doc.aiCensorship.trim().slice(0, 4000)
+              : "",
+          ].filter(Boolean).join("\n\n"),
+        }],
       },
-    );
-    const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      throw new Error(data?.error?.message || `Gemini xatosi: HTTP ${response.status}`);
-    }
+    });
+    if (!data) return;
     const answer = (data?.candidates?.[0]?.content?.parts || [])
       .filter((part) => typeof part.text === "string" && !part.thought)
       .map((part) => part.text)
@@ -3096,36 +3173,124 @@ function registerUserScheduler(bot, options) {
       .replace(/>/g, "&gt;");
   }
 
-  async function getUserbotAiKey() {
-    if (!AiKeys) return "";
-    const key = await AiKeys.findOne({ active: true });
-    if (!key?.keyEncrypted || typeof decryptSecret !== "function") return "";
-    try {
-      return decryptSecret(key.keyEncrypted);
-    } catch {
-      return "";
-    }
+  const aiUsageDay = (date = new Date()) =>
+    new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(date);
+
+  function nextAiUsageReset() {
+    const [year, month, day] = aiUsageDay().split("-").map(Number);
+    return new Date(Date.UTC(year, month - 1, day + 1) - 5 * 60 * 60 * 1000);
   }
 
-  async function showUserbotAiPanel(ctx) {
-    const key = await getUserbotAiKey();
+  function formatAiTime(date) {
+    return new Date(date).toLocaleString("uz-UZ", {
+      timeZone: "Asia/Tashkent",
+      dateStyle: "short",
+      timeStyle: "short",
+    });
+  }
+
+  async function addUserbotAiKey(rawKey) {
+    const key = String(rawKey || "").trim();
+    if (!/^[A-Za-z0-9_.\-]{20,200}$/.test(key)) return "format";
+    const hash = crypto.createHash("sha256").update(key).digest("hex");
+    if (await AiKeys.findOne({ hash })) return "duplicate";
+    const legacyKey = await AiKeys.findOne({ hash: { $exists: false } });
+    if (legacyKey?.keyEncrypted && typeof decryptSecret === "function") {
+      try {
+        if (decryptSecret(legacyKey.keyEncrypted) === key) return "duplicate";
+      } catch (error) {
+        throw new Error(`Avvalgi Gemini kalitini tekshirib bo‘lmadi: ${error.message}`);
+      }
+    }
+    const keyEncrypted = await encryptSecret(key);
+    if (typeof keyEncrypted !== "string" || !keyEncrypted) {
+      throw new Error("Gemini API kalitini shifrlab saqlab bo'lmadi.");
+    }
+    try {
+      await AiKeys.insertOne({
+        _id: crypto.randomBytes(6).toString("hex"),
+        hash,
+        keyEncrypted,
+        mask: `${key.slice(0, 6)}…${key.slice(-4)}`,
+        active: true,
+        priority: (await AiKeys.countDocuments({})) + 1,
+        uses: 0,
+        usesToday: 0,
+        usesDay: null,
+        tokens: 0,
+        tokensToday: 0,
+        tokensDay: null,
+        fails: 0,
+        cooldownUntil: null,
+        lastError: null,
+        lastUsedAt: new Date(0),
+        addedAt: new Date(),
+      });
+    } catch (error) {
+      if (error.code === 11000) return "duplicate";
+      throw error;
+    }
+    return "added";
+  }
+
+  async function showUserbotAiPanel(ctx, requestedPage = 0) {
+    const keys = AiKeys ? await AiKeys.find({}).toArray() : [];
+    keys.sort((left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0));
+    const pageSize = 10;
+    const pageCount = Math.max(1, Math.ceil(keys.length / pageSize));
+    const page = Math.max(0, Math.min(pageCount - 1, requestedPage));
+    const visibleKeys = keys.slice(page * pageSize, (page + 1) * pageSize);
+    const today = aiUsageDay();
+    const resetAt = formatAiTime(nextAiUsageReset());
+    const keyLines = keys.length
+      ? visibleKeys.map((key, index) => {
+          const cooldownUntil = key.cooldownUntil ? new Date(key.cooldownUntil) : null;
+          const cooling = cooldownUntil && cooldownUntil > new Date();
+          const status = key.active === false
+            ? "🔴 o‘chirilgan"
+            : cooling
+              ? `⏳ cooldown: ${formatAiTime(cooldownUntil)}`
+              : "🟢 faol";
+          const uses = key.usesDay === today ? Number(key.usesToday) || 0 : 0;
+          const tokens = key.tokensDay === today ? Number(key.tokensToday) || 0 : 0;
+          return (
+            `${page * pageSize + index + 1}. <code>${aiHtml(String(key.mask || key._id))}</code> — ${status}\n` +
+            `   Bugun: ${uses} so‘rov · ${tokens.toLocaleString("uz-UZ")} token\n` +
+            `   Jami: ${Number(key.uses) || 0} so‘rov · ${(Number(key.tokens) || 0).toLocaleString("uz-UZ")} token`
+          );
+        }).join("\n\n")
+      : "Hali Gemini API kaliti qo‘shilmagan.";
     const aiUsers = typeof AiUsers?.countDocuments === "function"
       ? await AiUsers.countDocuments({})
       : 0;
     await ctx.reply(
-      "🧠 <b>User Bot AI Chat</b>\n\n" +
+      "🧠 <b>User Bot AI sozlamalari</b>\n\n" +
         `Model: <code>${USERBOT_GEMINI_MODEL}</code>\n` +
-        `Gemini API kaliti: <b>${key ? "sozlangan" : "sozlanmagan"}</b>\n\n` +
-        `AI foydalanuvchilari: <b>${aiUsers}</b>\n` +
-        "AI ishlashi uchun har bir foydalanuvchi Telegram akkauntini ulashi va Premium olishi kerak.\n" +
-        "Birinchi Premium sinovi: <b>24 soat bepul</b>.",
+        `API kalitlar: <b>${keys.length}</b> · Sahifa ${page + 1}/${pageCount} · AI foydalanuvchilari: <b>${aiUsers}</b>\n\n` +
+        `${keyLines}\n\n` +
+        `📆 Lokal sarf hisobi Toshkent vaqti bilan ${resetAt} da yangilanadi.\n` +
+        "Google API aniq quota foizi/reset vaqtini bermaydi. 429 cooldown ko‘rsatiladi va limitga urilgan kalitdan keyingisiga avtomatik o‘tiladi.",
       {
         parse_mode: "HTML",
         reply_markup: {
           inline_keyboard: [
-            [{ text: key ? "🔄 API kalitni almashtirish" : "➕ API kalit qo‘shish", callback_data: "userbot:ai:key" }],
-            ...(key ? [[{ text: "🗑 API kalitni o‘chirish", callback_data: "userbot:ai:remove", style: "danger" }]] : []),
-            [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
+            [{ text: "➕ API kalit qo‘shish", callback_data: "userbot:ai:key" }],
+            ...visibleKeys.map((key) => [{
+              text: `🗑 ${String(key.mask || key._id).slice(0, 24)}`,
+              callback_data: `userbot:ai:remove:${key._id}`,
+              style: "danger",
+            }]),
+            ...(pageCount > 1
+              ? [[
+                  ...(page > 0 ? [{ text: "⬅️ Oldingi", callback_data: `userbot:ai:page:${page - 1}` }] : []),
+                  ...(page + 1 < pageCount ? [{ text: "Keyingi ➡️", callback_data: `userbot:ai:page:${page + 1}` }] : []),
+                ]]
+              : []),
+            ...(keys.length > 1
+              ? [[{ text: "🗑 Barcha kalitlarni o‘chirish", callback_data: "userbot:ai:remove-all", style: "danger" }]]
+              : []),
+            [{ text: "🔄 Yangilash", callback_data: "userbot:ai" }],
+            [{ text: "⬅️ Bosh menyu", callback_data: "userbot:home" }],
           ],
         },
       },
@@ -3425,10 +3590,15 @@ function registerUserScheduler(bot, options) {
     });
   }
 
-  bot.onCallbackData(/^userbot:ai(?::(key|remove))?$/, async (ctx, match) => {
+  bot.onCallbackData(/^userbot:ai(?::(key|remove-all|remove:[\w-]+|page:\d+))?$/, async (ctx, match) => {
     await ctx.answer();
     const action = match[1];
-    if (action === "key" || action === "remove") {
+    if (
+      action === "key" ||
+      action === "remove-all" ||
+      action?.startsWith("remove:") ||
+      action?.startsWith("page:")
+    ) {
       if (ctx.chat?.type !== "private" || ctx.from?.id !== doc.ownerId) {
         await ctx.answer({ text: "AI API kalitini faqat bot egasi sozlaydi." });
         return;
@@ -3444,10 +3614,22 @@ function registerUserScheduler(bot, options) {
       );
       return;
     }
-    if (action === "remove") {
+    if (action === "remove-all") {
       if (AiKeys) await AiKeys.deleteMany({});
       aiInputMode.delete(doc.ownerId);
-      await ctx.reply("🧠 Gemini API kaliti o‘chirildi.");
+      await ctx.reply("🧠 Barcha Gemini API kalitlari o‘chirildi.");
+      await showUserbotAiPanel(ctx);
+      return;
+    }
+    if (action?.startsWith("remove:")) {
+      const keyId = action.slice("remove:".length);
+      if (AiKeys) await AiKeys.deleteOne({ _id: keyId });
+      await ctx.reply("🧠 Tanlangan Gemini API kaliti o‘chirildi.");
+      await showUserbotAiPanel(ctx);
+      return;
+    }
+    if (action?.startsWith("page:")) {
+      await showUserbotAiPanel(ctx, Number(action.slice("page:".length)));
       return;
     }
     if (ctx.from?.id === doc.ownerId) {
@@ -3475,18 +3657,35 @@ function registerUserScheduler(bot, options) {
         await ctx.reply("API kalit kiritish bekor qilindi.");
         return;
       }
-      if (!/^[A-Za-z0-9_.\-]{20,200}$/.test(text) || !AiKeys || typeof encryptSecret !== "function") {
-        await ctx.reply("Gemini API kalit formati noto‘g‘ri.");
+      if (!AiKeys || typeof encryptSecret !== "function") {
+        await ctx.reply("Gemini API kalitlarini saqlash sozlanmagan.");
         return;
       }
-      await AiKeys.deleteMany({});
-      await AiKeys.insertOne({
-        _id: crypto.randomBytes(6).toString("hex"),
-        keyEncrypted: encryptSecret(text),
-        active: true,
-        addedAt: new Date(),
-      });
-      await ctx.reply("✅ Gemini API kaliti saqlandi.");
+      const submittedKeys = text.split(/[\r\n,;]+/).map((value) => value.trim()).filter(Boolean);
+      if (!submittedKeys.length) {
+        await ctx.reply("Gemini API kalit formatini tekshiring.");
+        return;
+      }
+      let added = 0;
+      let duplicates = 0;
+      let invalid = 0;
+      try {
+        for (const submittedKey of submittedKeys) {
+          const result = await addUserbotAiKey(submittedKey);
+          if (result === "added") added += 1;
+          else if (result === "duplicate") duplicates += 1;
+          else invalid += 1;
+        }
+      } catch (error) {
+        await ctx.reply(`Gemini kalitlarini saqlashda xatolik: ${error.message}`);
+        return;
+      }
+      await ctx.reply(
+        `✅ Qo‘shildi: ${added}\n` +
+        `♻️ Oldin bor: ${duplicates}\n` +
+        `⚠️ Noto‘g‘ri format: ${invalid}`,
+      );
+      await showUserbotAiPanel(ctx);
     }
   });
 

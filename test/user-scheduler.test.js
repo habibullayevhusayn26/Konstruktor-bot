@@ -1992,7 +1992,7 @@ test("text schedules send directly even if source MTProto copy validation fails"
   }
 });
 
-test("User Bot admin panel accepts Gemini API keys with dots", async () => {
+test("User Bot admin panel stores multiple Gemini API keys without replacing existing keys", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];
   bot.sendMessage = async (chatId, text, options) => {
@@ -2004,8 +2004,20 @@ test("User Bot admin panel accepts Gemini API keys with dots", async () => {
   };
   const aiKeys = {
     docs: [],
-    async deleteMany() { this.docs = []; },
+    async findOne(filter) {
+      return this.docs.find((doc) =>
+        Object.entries(filter).every(([key, value]) => doc[key] === value),
+      ) || null;
+    },
+    find() {
+      return { toArray: async () => this.docs.slice() };
+    },
+    async countDocuments() { return this.docs.length; },
     async insertOne(doc) { this.docs.push(doc); },
+    async deleteOne(filter) {
+      this.docs = this.docs.filter((doc) => doc._id !== filter._id);
+    },
+    async deleteMany() { this.docs = []; },
   };
   const { runtime } = registerTestScheduler(bot, {
     doc: { _id: 123456, ownerId: 77, username: "test_user_bot" },
@@ -2027,14 +2039,140 @@ test("User Bot admin panel accepts Gemini API keys with dots", async () => {
       message_id: 2,
       chat: { id: 77, type: "private" },
       from: { id: 77 },
-      text: "AQ.AbwTestKey_123456789012345678901234567890",
+      text: [
+        "AQ.AbwTestKey_123456789012345678901234567890",
+        "AQ.AbwTestKey_123456789012345678901234567891",
+        "AQ.AbwTestKey_123456789012345678901234567890",
+      ].join("\n"),
     },
   });
 
-  assert.equal(aiKeys.docs.length, 1);
+  assert.equal(aiKeys.docs.length, 2);
   assert.equal(aiKeys.docs[0].keyEncrypted, "encrypted:AQ.AbwTestKey_123456789012345678901234567890");
-  assert.ok(replies.some(({ text }) => /Gemini API kaliti saqlandi/.test(text)));
+  assert.equal(aiKeys.docs[1].keyEncrypted, "encrypted:AQ.AbwTestKey_123456789012345678901234567891");
+  assert.ok(aiKeys.docs.every((key) => key.hash && key.mask && key.active));
+  assert.ok(replies.some(({ text }) => /Qo‘shildi: 2/.test(text) && /Oldin bor: 1/.test(text)));
+  assert.ok(replies.some(({ text }) => /Bugun: 0 so‘rov/.test(text) && /Google API aniq quota/.test(text)));
   await runtime.stop();
+});
+
+test("User Bot AI falls back to another Gemini key after a rate limit", async () => {
+  const bot = new BotConstructor("test-token");
+  const originalFetch = global.fetch;
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  const handlers = [];
+  const sentMessages = [];
+  const keyDocs = [
+    { _id: "key-one", keyEncrypted: "encrypted:first-key", active: true, priority: 1 },
+    { _id: "key-two", keyEncrypted: "encrypted:second-key", active: true, priority: 2 },
+  ];
+  const aiKeys = {
+    find(filter) {
+      return {
+        toArray: async () => keyDocs.filter((key) =>
+          Object.entries(filter).every(([name, value]) => key[name] === value),
+        ),
+      };
+    },
+    async updateOne(filter, update) {
+      const key = keyDocs.find((item) => item._id === filter._id);
+      if (!key) return;
+      if (filter.usesDay?.$ne && key.usesDay === filter.usesDay.$ne) return;
+      Object.assign(key, update.$set || {});
+      for (const [field, value] of Object.entries(update.$inc || {})) {
+        key[field] = (Number(key[field]) || 0) + value;
+      }
+    },
+  };
+  const aiUsers = {
+    async findOne() { return null; },
+    async updateOne() {},
+  };
+  const client = {
+    connect: async () => {},
+    checkAuthorization: async () => true,
+    getMe: async () => ({ id: 77, username: "owner" }),
+    addEventHandler(handler) { handlers.push(handler); },
+    sendMessage: async (peer, params) => sentMessages.push({ peer, params }),
+    disconnect: async () => {},
+  };
+  let fetchCalls = 0;
+  global.fetch = async (_url, options) => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      assert.equal(options.headers["x-goog-api-key"], "first-key");
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: (name) => name === "retry-after" ? "2" : null },
+        json: async () => ({ error: { message: "rate limited" } }),
+      };
+    }
+    assert.equal(options.headers["x-goog-api-key"], "second-key");
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: "AI reply" }] } }],
+        usageMetadata: { totalTokenCount: 11 },
+      }),
+    };
+  };
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "owner" },
+    },
+    AiKeys: aiKeys,
+    AiUsers: aiUsers,
+    encryptSecret: (value) => `encrypted:${value}`,
+    decryptSecret: (value) => value.replace(/^encrypted:/, ""),
+    createTelegramClient: () => client,
+  });
+
+  try {
+    await bot.processUpdate({
+      message: {
+        message_id: 1,
+        chat: { id: 77, type: "private" },
+        from: { id: 77 },
+        text: "/start",
+      },
+    });
+    await waitForCondition(() => handlers.length > 0);
+    await handlers[handlers.length - 1]({
+      chatId: 88,
+      isPrivate: true,
+      message: {
+        peerId: { userId: 88 },
+        senderId: 88,
+        text: "Hello",
+        out: false,
+      },
+    });
+    await waitForCondition(() => sentMessages.length > 0);
+    assert.equal(fetchCalls, 2);
+    assert.equal(keyDocs[0].fails, 1);
+    assert.ok(new Date(keyDocs[0].cooldownUntil) > new Date());
+    assert.equal(keyDocs[1].uses, 1);
+    assert.equal(keyDocs[1].usesToday, 1);
+    assert.equal(keyDocs[1].tokensToday, 11);
+    assert.equal(sentMessages[0].params.message, "AI reply");
+  } finally {
+    global.fetch = originalFetch;
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
 });
 
 
