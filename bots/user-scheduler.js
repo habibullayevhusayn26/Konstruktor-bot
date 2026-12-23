@@ -3301,6 +3301,17 @@ function registerUserScheduler(bot, options) {
     }
   });
 
+  bot.onUpdate("message", async (ctx) => {
+    if (
+      ctx.chat?.type === "private" &&
+      ctx.from?.id === doc.ownerId &&
+      aiInputMode.get(doc.ownerId)
+    ) {
+      return;
+    }
+    await dispatchUpdate(ctx);
+  });
+
   bot.command("start", dispatchUpdate);
   bot.command("cancel", async (ctx) => {
     if (ctx.chat?.type === "private" && ctx.from?.id === doc.ownerId && aiInputMode.delete(doc.ownerId)) {
@@ -3535,7 +3546,7 @@ function registerUserScheduler(bot, options) {
         `Reklama o‘chirildi.`,
     );
   });
-  bot.onUpdate("message", dispatchUpdate);
+  // Oddiy xabarlar ishonchli tarzda ishlash uchun individual runtime'ga uzatiladi.
 
   async function start() {
     await migrateLegacyOwnerSession();

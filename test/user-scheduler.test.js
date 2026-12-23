@@ -1935,6 +1935,51 @@ test("text schedules send directly even if source MTProto copy validation fails"
   }
 });
 
+test("User Bot admin panel accepts Gemini API keys with dots", async () => {
+  const bot = new BotConstructor("test-token");
+  const replies = [];
+  bot.sendMessage = async (chatId, text, options) => {
+    replies.push({ chatId, text, options });
+  };
+  bot.api = async (method, payload) => {
+    if (method === "sendMessage") replies.push({ chatId: payload.chat_id, text: payload.text, options: payload });
+    return { message_id: 1 };
+  };
+  const aiKeys = {
+    docs: [],
+    async deleteMany() { this.docs = []; },
+    async insertOne(doc) { this.docs.push(doc); },
+  };
+  const { runtime } = registerTestScheduler(bot, {
+    doc: { _id: 123456, ownerId: 77, username: "test_user_bot" },
+    AiKeys: aiKeys,
+    encryptSecret: (value) => `encrypted:${value}`,
+    decryptSecret: (value) => value.replace(/^encrypted:/, ""),
+  });
+
+  await bot.processUpdate({
+    callback_query: {
+      id: "ai-key",
+      from: { id: 77 },
+      message: { chat: { id: 77, type: "private" }, message_id: 1 },
+      data: "userbot:ai:key",
+    },
+  });
+  await bot.processUpdate({
+    message: {
+      message_id: 2,
+      chat: { id: 77, type: "private" },
+      from: { id: 77 },
+      text: "AQ.AbwTestKey_123456789012345678901234567890",
+    },
+  });
+
+  assert.equal(aiKeys.docs.length, 1);
+  assert.equal(aiKeys.docs[0].keyEncrypted, "encrypted:AQ.AbwTestKey_123456789012345678901234567890");
+  assert.ok(replies.some(({ text }) => /Gemini API kaliti saqlandi/.test(text)));
+  await runtime.stop();
+});
+
 
 test("scheduled-send failures identify the selected chat and Telegram error", async () => {
   const oldApiId = process.env.TELEGRAM_API_ID;
