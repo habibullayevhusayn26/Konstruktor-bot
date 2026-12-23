@@ -2821,16 +2821,22 @@ function registerUserScheduler(bot, options) {
 
   async function showUserbotAiPanel(ctx) {
     const key = await getUserbotAiKey();
+    const aiUsers = typeof AiUsers?.countDocuments === "function"
+      ? await AiUsers.countDocuments({})
+      : 0;
     await ctx.reply(
       "🧠 <b>User Bot AI Chat</b>\n\n" +
         `Model: <code>${USERBOT_GEMINI_MODEL}</code>\n` +
         `Gemini API kaliti: <b>${key ? "sozlangan" : "sozlanmagan"}</b>\n\n` +
-        "AI barcha shaxsiy chatlar, guruhlar va kanal chatlarda mavjud.",
+        `AI foydalanuvchilari: <b>${aiUsers}</b>\n` +
+        "AI ishlashi uchun har bir foydalanuvchi Telegram akkauntini ulashi va Premium olishi kerak.\n" +
+        "Birinchi Premium sinovi: <b>24 soat bepul</b>.",
       {
         parse_mode: "HTML",
         reply_markup: {
           inline_keyboard: [
             [{ text: key ? "🔄 API kalitni almashtirish" : "➕ API kalit qo‘shish", callback_data: "userbot:ai:key" }],
+            ...(key ? [[{ text: "🗑 API kalitni o‘chirish", callback_data: "userbot:ai:remove", style: "danger" }]] : []),
             [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
           ],
         },
@@ -2896,6 +2902,48 @@ function registerUserScheduler(bot, options) {
     const record = await UserSchedulerUsers.findOne(filter);
     if (!record) throw new Error("Foydalanuvchi sozlamasini bazadan olib bo'lmadi.");
     return record;
+  }
+
+  async function getUserbotAiAccess(userId) {
+    await migrateLegacyOwnerSession();
+    const record = await loadOrCreateUserRecord(userId);
+    const accountLinked = Boolean(record.userSessionEncrypted || record.userAccount);
+    if (!accountLinked) {
+      return { allowed: false, reason: "account", record };
+    }
+
+    const premiumUntil = record.premiumUntil instanceof Date
+      ? record.premiumUntil
+      : record.premiumUntil
+        ? new Date(record.premiumUntil)
+        : null;
+    if (premiumUntil && premiumUntil > new Date()) {
+      return { allowed: true, reason: "premium", record, premiumUntil };
+    }
+
+    let trialUntil = record.aiTrialUntil instanceof Date
+      ? record.aiTrialUntil
+      : record.aiTrialUntil
+        ? new Date(record.aiTrialUntil)
+        : null;
+    if (!trialUntil) {
+      trialUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await UserSchedulerUsers.updateOne(
+        { botId: doc._id, userId },
+        {
+          $set: {
+            aiTrialStartedAt: new Date(),
+            aiTrialUntil: trialUntil,
+          },
+        },
+      );
+      record.aiTrialUntil = trialUntil;
+      record.aiTrialStartedAt = new Date();
+    }
+    if (trialUntil > new Date()) {
+      return { allowed: true, reason: "trial", record, trialUntil };
+    }
+    return { allowed: false, reason: "premium", record };
   }
 
   async function createUserRuntime(userId, startRuntime = true) {
@@ -3148,6 +3196,34 @@ function registerUserScheduler(bot, options) {
 
     if (ctx.chat.type === "private" && ctx.from.id === doc.ownerId) return;
     if (text.startsWith("/")) return;
+
+    const aiAccess = await getUserbotAiAccess(ctx.from.id);
+    if (!aiAccess.allowed) {
+      if (aiAccess.reason === "account") {
+        await ctx.reply(
+          "🧠 AI Chatdan foydalanish uchun avval Telegram akkauntingizni User Botga ulashing.",
+          {
+            reply_markup: {
+              inline_keyboard: [[
+                { text: "🔗 Akkauntni ulash", callback_data: "userbot:account" },
+              ]],
+            },
+          },
+        );
+      } else {
+        await ctx.reply(
+          "⭐ AI Chat Premium tarifga ulangan.\nHozir Premium imkoniyatlari tugagan yoki hali sotib olinmagan.",
+          {
+            reply_markup: {
+              inline_keyboard: [[
+                { text: "⭐ Premium sotib olish", callback_data: "premium:show" },
+              ]],
+            },
+          },
+        );
+      }
+      return;
+    }
 
     const conversationId = aiConversationId(ctx);
     if (!conversationId || aiInFlight.has(conversationId)) return;

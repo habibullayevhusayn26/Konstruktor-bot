@@ -54,10 +54,13 @@ function panelMarkup(doc) {
           { text: `🔒 Majburiy obuna (${count})`, callback_data: "admin:channels" },
         ],
         ...(doc.type === "user-scheduler"
-          ? [[
-              { text: "⭐ Premium", callback_data: "admin:premium" },
-              { text: "👥 Foydalanuvchilar", callback_data: "admin:user:search" },
-            ]]
+          ? [
+              [
+                { text: "⭐ Premium", callback_data: "admin:premium" },
+                { text: "👥 Foydalanuvchilar", callback_data: "admin:user:search" },
+              ],
+              [{ text: "🧠 AI Chat va API kalit", callback_data: "userbot:ai" }],
+            ]
           : []),
         ...(doc.type === "ai-chat"
           ? [[

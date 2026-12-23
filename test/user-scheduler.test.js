@@ -1935,6 +1935,7 @@ test("text schedules send directly even if source MTProto copy validation fails"
   }
 });
 
+
 test("scheduled-send failures identify the selected chat and Telegram error", async () => {
   const oldApiId = process.env.TELEGRAM_API_ID;
   const oldApiHash = process.env.TELEGRAM_API_HASH;
