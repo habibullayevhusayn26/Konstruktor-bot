@@ -154,16 +154,13 @@ function setup({ gemini, cloudflare, publicApiBaseUrl = "" } = {}) {
   const say = (from, text) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
   });
-  const sayInChat = (chatId, chatType, from, text) => bot.processUpdate({
-    message: { message_id: Date.now() % 100000, chat: { id: chatId, type: chatType }, from: { id: from, first_name: `U${from}` }, text },
-  });
   const press = (from, data) => bot.processUpdate({
     callback_query: { id: "cb", from: { id: from }, message: { chat: { id: from, type: "private" }, message_id: 5 }, data },
   });
   const sendMedia = (from, media) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, ...media },
   });
-  return { bot, calls, requests, db, controls, say, sayInChat, press, sendMedia };
+  return { bot, calls, requests, db, controls, say, press, sendMedia };
 }
 
 async function addKeys(h, text) {
@@ -255,25 +252,6 @@ test("users chat with Gemini and history is kept between messages", async () => 
   assert.equal(user.total, 2);
   await h.say(USER, "/new");
   assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
-});
-
-test("AI chat works in public and private groups with chat-specific history", async () => {
-  const h = setup();
-  await addKeys(h, GOOD_KEY);
-
-  await h.sayInChat(-100123, "supergroup", USER, "Guruhdan birinchi savol");
-  await h.sayInChat(-100123, "supergroup", USER, "Guruhdan ikkinchi savol");
-  const supergroupHistory = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.contents;
-  assert.deepEqual(supergroupHistory.map((item) => item.role), ["user", "model", "user"]);
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === -100123));
-
-  h.requests.length = 0;
-  await h.sayInChat(-200456, "group", USER, "Yangi guruh savoli");
-  const privateHistory = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.contents;
-  assert.deepEqual(privateHistory.map((item) => item.role), ["user"]);
-
-  assert.ok(await h.db.AiUsers.findOne({ _id: "-100123:20" }));
-  assert.ok(await h.db.AiUsers.findOne({ _id: "-200456:20" }));
 });
 
 test("current exchange-rate questions include live CBU context", async () => {

@@ -937,6 +937,7 @@ test("each private user gets an isolated panel and schedule", async () => {
     replies[0].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
     [
       ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["🧠 AI Chat"],
       ["⭐ Premium tarif"],
       ["⚙️ Akkaunt"],
     ],
@@ -946,6 +947,7 @@ test("each private user gets an isolated panel and schedule", async () => {
     replies[1].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
     [
       ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["🧠 AI Chat"],
       ["⭐ Premium tarif"],
       ["⚙️ Akkaunt"],
     ],
@@ -997,6 +999,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
       mainMenu.options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
       [
         ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+        ["🧠 AI Chat"],
         ["⭐ Premium tarif"],
         ["⚙️ Akkaunt"],
       ],
@@ -1005,7 +1008,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
       mainMenu.options.reply_markup.inline_keyboard.map((row) =>
         row.map((button) => button.style || "default"),
       ),
-      [["primary", "primary"], ["success"], ["default"]],
+      [["primary", "primary"], ["primary"], ["success"], ["default"]],
     );
 
     await bot.processUpdate({

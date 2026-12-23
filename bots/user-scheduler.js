@@ -26,6 +26,8 @@ const PREMIUM_PLANS = Object.freeze({
   12: Object.freeze({ months: 12, stars: 800, label: "12 oy" }),
 });
 const DEFAULT_TOLOV_PRICES = Object.freeze({ 1: 50000, 3: 120000, 12: 400000 });
+const USERBOT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const USERBOT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
 function getTolovPremiumPrices(settings) {
   const saved = settings?.tolovApiPrices || settings?.card || {};
@@ -414,6 +416,7 @@ function registerUserSchedulerSession(bot, options) {
           { text: "🤖 Auto xabar", callback_data: "userbot:auto", style: "primary" },
           { text: "✉️ Shaxsiydan xabar", callback_data: "userbot:personal", style: "primary" },
         ],
+        [{ text: "🧠 AI Chat", callback_data: "userbot:ai", style: "primary" }],
         [{ text: "⭐ Premium tarif", callback_data: "premium:show", style: "success" }],
         [{ text: "⚙️ Akkaunt", callback_data: "userbot:account" }],
       ],
@@ -2752,6 +2755,7 @@ function registerUserSchedulerSession(bot, options) {
 
 function registerUserScheduler(bot, options) {
   const { doc, Bots, UserSchedulerUsers } = options;
+  const encryptSecret = options.encryptSecret;
   const decryptSecret = options.decryptSecret;
   const createSessionBot = options.createSessionBot ||
     ((token, botOptions) => new BotConstructor(token, botOptions));
@@ -2785,6 +2789,54 @@ function registerUserScheduler(bot, options) {
     notifyUser: (userId, text) => bot.sendMessage(userId, text),
     onPaymentApplied: updateUserRuntime,
   });
+  const AiKeys = options.AiKeys;
+  const AiUsers = options.AiUsers;
+  const aiInputMode = new Map();
+  const aiInFlight = new Set();
+
+  function aiConversationId(ctx) {
+    const chatId = ctx.chat?.id;
+    const userId = ctx.from?.id;
+    if (!chatId || !userId) return null;
+    return ctx.chat?.type === "private" ? `private:${userId}` : `${chatId}:${userId}`;
+  }
+
+  function aiHtml(text) {
+    return text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  async function getUserbotAiKey() {
+    if (!AiKeys) return "";
+    const key = await AiKeys.findOne({ active: true });
+    if (!key?.keyEncrypted || typeof decryptSecret !== "function") return "";
+    try {
+      return decryptSecret(key.keyEncrypted);
+    } catch {
+      return "";
+    }
+  }
+
+  async function showUserbotAiPanel(ctx) {
+    const key = await getUserbotAiKey();
+    await ctx.reply(
+      "🧠 <b>User Bot AI Chat</b>\n\n" +
+        `Model: <code>${USERBOT_GEMINI_MODEL}</code>\n` +
+        `Gemini API kaliti: <b>${key ? "sozlangan" : "sozlanmagan"}</b>\n\n` +
+        "AI barcha shaxsiy chatlar, guruhlar va kanal chatlarda mavjud.",
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: key ? "🔄 API kalitni almashtirish" : "➕ API kalit qo‘shish", callback_data: "userbot:ai:key" }],
+            [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
+          ],
+        },
+      },
+    );
+  }
 
   async function migrateLegacyOwnerSession() {
     if (migrationPromise) return migrationPromise;
@@ -3033,7 +3085,154 @@ function registerUserScheduler(bot, options) {
     });
   }
 
+  bot.onCallbackData(/^userbot:ai(?::(key|remove))?$/, async (ctx, match) => {
+    if (ctx.chat?.type !== "private" || ctx.from?.id !== doc.ownerId) {
+      await ctx.answer({ text: "Bu sozlama faqat bot egasi uchun." });
+      return;
+    }
+    await ctx.answer();
+    const action = match[1];
+    if (action === "key") {
+      aiInputMode.set(doc.ownerId, true);
+      await ctx.reply(
+        "🔑 <b>Gemini API kalitini yuboring</b>\n\n" +
+          "Kalit Google AI Studio’dan olinadi. Xabar xavfsizlik uchun o‘chiriladi.\n" +
+          "Bekor qilish: /cancel",
+        { parse_mode: "HTML" },
+      );
+      return;
+    }
+    if (action === "remove") {
+      if (AiKeys) await AiKeys.deleteMany({});
+      aiInputMode.delete(doc.ownerId);
+      await ctx.reply("🧠 Gemini API kaliti o‘chirildi.");
+      return;
+    }
+    await showUserbotAiPanel(ctx);
+  });
+
+  bot.onText(/[\s\S]+/, async (ctx) => {
+    if (!ctx.chat || !ctx.from) return;
+    const text = typeof ctx.message?.text === "string" ? ctx.message.text.trim() : "";
+    if (!text) return;
+
+    if (
+      ctx.chat.type === "private" &&
+      ctx.from.id === doc.ownerId &&
+      aiInputMode.get(doc.ownerId)
+    ) {
+      aiInputMode.delete(doc.ownerId);
+      ctx.handled = true;
+      await bot.api("deleteMessage", {
+        chat_id: ctx.chat.id,
+        message_id: ctx.message.message_id,
+      }).catch(() => {});
+      if (text.startsWith("/")) {
+        await ctx.reply("API kalit kiritish bekor qilindi.");
+        return;
+      }
+      if (!/^[A-Za-z0-9_.\-]{20,200}$/.test(text) || !AiKeys || typeof encryptSecret !== "function") {
+        await ctx.reply("Gemini API kalit formati noto‘g‘ri.");
+        return;
+      }
+      await AiKeys.deleteMany({});
+      await AiKeys.insertOne({
+        _id: crypto.randomBytes(6).toString("hex"),
+        keyEncrypted: encryptSecret(text),
+        active: true,
+        addedAt: new Date(),
+      });
+      await ctx.reply("✅ Gemini API kaliti saqlandi.");
+      return;
+    }
+
+    if (ctx.chat.type === "private" && ctx.from.id === doc.ownerId) return;
+    if (text.startsWith("/")) return;
+
+    const conversationId = aiConversationId(ctx);
+    if (!conversationId || aiInFlight.has(conversationId)) return;
+    aiInFlight.add(conversationId);
+    try {
+      const apiKey = await getUserbotAiKey();
+      if (!apiKey) {
+        await ctx.reply("AI hali sozlanmagan. Birozdan so‘ng qayta urinib ko‘ring.");
+        return;
+      }
+      const user = (await AiUsers?.findOne?.({ _id: conversationId })) || {};
+      const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
+      const contents = [
+        ...history.map((item) => ({ role: item.role, parts: [{ text: item.text }] })),
+        { role: "user", parts: [{ text }] },
+      ];
+      let response;
+      try {
+        response = await fetch(
+          `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey,
+            },
+            body: JSON.stringify({
+              contents,
+              systemInstruction: {
+                parts: [{
+                  text: "Sen foydali, aniq va do‘stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, shu tilda javob ber. Javoblarni qisqa va tushunarli qil.",
+                }],
+              },
+            }),
+            signal: AbortSignal.timeout(60_000),
+          },
+        );
+      } catch (error) {
+        throw new Error(`Tarmoq xatosi: ${error.message}`);
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.error?.message || `Gemini xatosi: HTTP ${response.status}`);
+      }
+      const answer = (data?.candidates?.[0]?.content?.parts || [])
+        .filter((part) => typeof part.text === "string" && !part.thought)
+        .map((part) => part.text)
+        .join("")
+        .trim();
+      if (!answer) {
+        await ctx.reply("Javob bo‘sh qaytdi. Savolni boshqacha yozing.");
+        return;
+      }
+      await ctx.reply(aiHtml(answer));
+      if (AiUsers) {
+        await AiUsers.updateOne(
+          { _id: conversationId },
+          {
+            $set: {
+              history: [...history, { role: "user", text }, { role: "model", text: answer }].slice(-20),
+              firstName: ctx.from.first_name || "",
+              username: ctx.from.username || null,
+              lastAt: new Date(),
+            },
+            $setOnInsert: { firstAt: new Date() },
+          },
+          { upsert: true },
+        );
+      }
+    } catch (error) {
+      console.error(`User scheduler ${doc._id} AI Chat xatosi:`, error.message);
+      await ctx.reply("AI javob bera olmadi. API kalit va tarmoqni tekshirib, keyinroq qayta urinib ko‘ring.");
+    } finally {
+      aiInFlight.delete(conversationId);
+    }
+  });
+
   bot.command("start", dispatchUpdate);
+  bot.command("cancel", async (ctx) => {
+    if (ctx.chat?.type === "private" && ctx.from?.id === doc.ownerId && aiInputMode.delete(doc.ownerId)) {
+      await ctx.reply("🚫 AI API kalit kiritish bekor qilindi.");
+      return;
+    }
+    await dispatchUpdate(ctx);
+  });
   bot.onCallbackData(/^userbot:(.+)$/, dispatchUpdate);
   bot.onCallbackData(/^premium:(show|mine|history|duration|autopay|balance)$/, async (ctx, match) => {
     await ctx.answer();

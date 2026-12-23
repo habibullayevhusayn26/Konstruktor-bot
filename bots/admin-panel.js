@@ -110,7 +110,6 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
   const persistedSubscribers = new Map();
   const memberCache = new Map();
   const persistSubscriber = async (ctx) => {
-    if (ctx.chat?.type !== "private") return;
     const userId = ctx.from.id;
     const now = Date.now();
     if (now - (persistedSubscribers.get(userId) || 0) < 60_000) return;
@@ -138,7 +137,7 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
 
   bot.use(async (ctx) => {
     if (!ctx.from || !ctx.chat) return;
-    if (doc.type === "ai-chat") {
+    if (doc.type === "ai-chat" || doc.type === "user-scheduler") {
       ctx.handled = false;
       return;
     }
