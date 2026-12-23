@@ -458,6 +458,11 @@ function registerUserSchedulerSession(bot, options) {
     return {
       inline_keyboard: [
         [accountButton],
+        [
+          doc.aiEnabled === false
+            ? { text: "🟢 AI agentni yoqish", callback_data: "userbot:ai-toggle:on", style: "success" }
+            : { text: "🔴 AI agentni o‘chirish", callback_data: "userbot:ai-toggle:off", style: "danger" },
+        ],
         [{ text: "🛡 AI senzura sozlamalari", callback_data: "userbot:ai-censor", style: "primary" }],
         [{ text: "💳 Balansni to'ldirish", callback_data: "userbot:balance", style: "success" }],
         [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
@@ -547,6 +552,7 @@ function registerUserSchedulerSession(bot, options) {
         `👤 Holati: ${account}\n` +
         `🆔 Telegram ID: ${ownerId}\n` +
         `💰 Balans: ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm\n` +
+        `🤖 AI agent: ${doc.aiEnabled === false ? "o‘chirilgan" : "yoqilgan"}\n` +
         `🛡 AI senzura: ${censorship ? "sozlangan" : "standart"}`,
       { reply_markup: accountPanelKeyboard() },
     );
@@ -1232,6 +1238,7 @@ function registerUserSchedulerSession(bot, options) {
 
   function aiEnabledForSession() {
     if (!AiKeys || !AiUsers) return false;
+    if (doc.aiEnabled === false) return null;
     const premiumUntil = doc.premiumUntil instanceof Date
       ? doc.premiumUntil
       : doc.premiumUntil
@@ -2497,6 +2504,15 @@ function registerUserSchedulerSession(bot, options) {
         );
       } else if (action === "account") {
         await showAccountPanel(ctx);
+      } else if (action === "ai-toggle" && (args[0] === "on" || args[0] === "off")) {
+        const enabled = args[0] === "on";
+        await Bots.updateOne(
+          {},
+          { $set: { aiEnabled: enabled } },
+        );
+        doc.aiEnabled = enabled;
+        await showAccountPanel(ctx);
+        await ctx.reply(enabled ? "🟢 AI agent yoqildi." : "🔴 AI agent o‘chirildi.");
       } else if (action === "ai-censor") {
         inputModes.set(ownerId, { type: "ai-censorship" });
         await ctx.reply(
@@ -3157,6 +3173,8 @@ function registerUserScheduler(bot, options) {
       premiumUntil,
       aiTrialUntil: record.aiTrialUntil || null,
       aiTrialStartedAt: record.aiTrialStartedAt || null,
+      aiEnabled: record.aiEnabled !== false,
+      aiCensorship: typeof record.aiCensorship === "string" ? record.aiCensorship : "",
     };
     // Premium holati har safar muddatdan hisoblanadi: runtime uzoq ishlasa
     // ham muddati tugagan Premium avtomatik o'chadi.

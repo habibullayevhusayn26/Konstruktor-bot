@@ -688,6 +688,21 @@ test("each User Bot owner can set personal AI censorship", () => {
   assert.match(source, /aiCensorship/);
 });
 
+test("each User Bot owner can enable or disable their AI agent", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler.js"),
+    "utf8",
+  );
+  assert.match(source, /AI agentni yoqish/);
+  assert.match(source, /AI agentni o‘chirish/);
+  assert.match(source, /userbot:ai-toggle:on/);
+  assert.match(source, /\$set: \{ aiEnabled: enabled \}/);
+  assert.match(source, /if \(doc\.aiEnabled === false\) return null/);
+  assert.match(source, /aiEnabled: record\.aiEnabled !== false/);
+});
+
 test("preview shows the exact text before activation without sending to target chats", async () => {
   const bot = new BotConstructor("test-token");
   const replies = [];
