@@ -1942,7 +1942,6 @@ function registerUserSchedulerSession(bot, options) {
       personalTargetsCache = null;
       attachMtprotoSourceListener();
       attachMtprotoAiListener();
-      attachMtprotoAiListener();
       doc.userSessionEncrypted = encryptedSession;
       doc.userAccount = userAccount;
       if (!footerUsername) {
@@ -2240,6 +2239,7 @@ function registerUserSchedulerSession(bot, options) {
       sourceBotPeer = null;
       personalTargetsCache = null;
       attachMtprotoSourceListener();
+      attachMtprotoAiListener();
       doc.userAccount = { id: String(me.id), username: me.username || "" };
       if (!footerUsername) {
         try {
