@@ -458,6 +458,7 @@ function registerUserSchedulerSession(bot, options) {
     return {
       inline_keyboard: [
         [accountButton],
+        [{ text: "🛡 AI senzura sozlamalari", callback_data: "userbot:ai-censor", style: "primary" }],
         [{ text: "💳 Balansni to'ldirish", callback_data: "userbot:balance", style: "success" }],
         [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
       ],
@@ -540,11 +541,13 @@ function registerUserSchedulerSession(bot, options) {
       : userClient
         ? "Telegram akkaunt ulangan"
         : "Akkaunt ulanmagan";
+    const censorship = typeof doc.aiCensorship === "string" ? doc.aiCensorship.trim() : "";
     await ctx.reply(
       `⚙️ AKKAUNT\n\n` +
         `👤 Holati: ${account}\n` +
         `🆔 Telegram ID: ${ownerId}\n` +
-        `💰 Balans: ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm`,
+        `💰 Balans: ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm\n` +
+        `🛡 AI senzura: ${censorship ? "sozlangan" : "standart"}`,
       { reply_markup: accountPanelKeyboard() },
     );
   }
@@ -1301,7 +1304,12 @@ function registerUserSchedulerSession(bot, options) {
           contents,
           systemInstruction: {
             parts: [{
-              text: "Sen foydalanuvchining shaxsiy Telegram yordamchisisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
+              text: [
+                "Sen foydalanuvchining shaxsiy Telegram yordamchisisisan. Foydalanuvchi qaysi tilda yozsa, shu tilda qisqa, aniq va tabiiy javob ber.",
+                typeof doc.aiCensorship === "string" && doc.aiCensorship.trim()
+                  ? `Foydalanuvchi sensura va xavfsizlik sozlamasi:\n${doc.aiCensorship.trim().slice(0, 4000)}`
+                  : "",
+              ].filter(Boolean).join("\n\n"),
             }],
           },
         }),
@@ -1341,9 +1349,23 @@ function registerUserSchedulerSession(bot, options) {
         try {
           const message = event?.message;
           if (!message || message.out) return;
-          if (event.isPrivate !== true) return;
-          if (!message.peerId?.userId) return;
-          if (Number(message.fromId?.userId) === ownerId) return;
+          const peerUserId = message.peerId?.userId
+            ?? event?.chatId
+            ?? event?.senderId;
+          if (!peerUserId) return;
+          if (message.peerId?.chatId || message.peerId?.channelId) return;
+          if (event.isGroup === true || event.isChannel === true) return;
+          const senderId = message.senderId
+            ?? message.fromId?.userId
+            ?? peerUserId;
+          if (Number(senderId) === ownerId) return;
+          if (event.sender?.bot === true || message.sender?.bot === true) return;
+          if (typeof userClient.getEntity === "function") {
+            try {
+              const sender = await userClient.getEntity(Number(senderId));
+              if (sender?.bot === true) return;
+            } catch {}
+          }
           const text = typeof message.text === "string"
             ? message.text
             : typeof message.message === "string"
@@ -2475,6 +2497,15 @@ function registerUserSchedulerSession(bot, options) {
         );
       } else if (action === "account") {
         await showAccountPanel(ctx);
+      } else if (action === "ai-censor") {
+        inputModes.set(ownerId, { type: "ai-censorship" });
+        await ctx.reply(
+          "🛡 <b>AI senzura sozlamasi</b>\n\n" +
+            "AI qanday mavzularni cheklashi, qaysi tilda javob berishi yoki kim uchun javob berishni istaysiz — qisqa qilib yuboring.\n" +
+            "Masalan: «Qurama va haqoratli mavzularga javob berma; faqat ilimiy va qulay javob ber».\n\n" +
+            "Standartga qaytarish uchun «standart» deb yozing.\nBekor qilish: /cancel",
+          { parse_mode: "HTML" },
+        );
       } else if (action === "cancel-login") {
         await cancelMiniAppLogin();
         await ctx.reply("Mini App orqali akkaunt ulash bekor qilindi.");
@@ -2879,6 +2910,16 @@ function registerUserSchedulerSession(bot, options) {
         inputModes.delete(ownerId);
         await replyAutoPayment(ctx, result);
         return;
+      } else if (mode.type === "ai-censorship") {
+        if (value.length > 4000) {
+          throw new Error("Senzura matni 4000 belgidan oshmasin.");
+        }
+        const censorship = /^standart$/i.test(value) ? "" : value;
+        await Bots.updateOne(
+          {},
+          { $set: { aiCensorship: censorship } },
+        );
+        doc.aiCensorship = censorship;
       } else {
         return;
       }
@@ -3128,7 +3169,7 @@ function registerUserScheduler(bot, options) {
       },
       set() {},
     });
-    for (const field of ["userSessionEncrypted", "userAccount"]) {
+    for (const field of ["userSessionEncrypted", "userAccount", "aiCensorship"]) {
       if (record[field] !== undefined) sessionDoc[field] = record[field];
       else delete sessionDoc[field];
     }

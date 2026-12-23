@@ -668,9 +668,24 @@ test("MTProto AI listener is restricted to incoming private chats", () => {
     path.join(__dirname, "..", "bots", "user-scheduler.js"),
     "utf8",
   );
-  assert.match(source, /event\.isPrivate !== true/);
-  assert.match(source, /!message\.peerId\?\.userId/);
+  assert.match(source, /message\.peerId\?\.chatId/);
+  assert.match(source, /Number\(senderId\) === ownerId/);
+  assert.match(source, /sender\?\.bot === true/);
   assert.match(source, /NewMessage\(\{ incoming: true \}\)/);
+});
+
+test("each User Bot owner can set personal AI censorship", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "bots", "user-scheduler.js"),
+    "utf8",
+  );
+  assert.match(source, /AI senzura sozlamalari/);
+  assert.match(source, /mode\.type === "ai-censorship"/);
+  assert.match(source, /\$set: \{ aiCensorship: censorship \}/);
+  assert.match(source, /Foydalanuvchi sensura va xavfsizlik sozlamasi/);
+  assert.match(source, /aiCensorship/);
 });
 
 test("preview shows the exact text before activation without sending to target chats", async () => {
