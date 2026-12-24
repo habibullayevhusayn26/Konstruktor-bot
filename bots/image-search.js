@@ -224,7 +224,7 @@ async function findImage(fetchImpl, query, pick) {
     const chosen = ready.length ? await pick(ready) : null;
     if (!chosen) return null;
     const { source, background, preview, ...info } = chosen;
-    return { ...info, image: await toJpeg(source, background, 1280, 90).catch(() => preview) };
+    return { ...info, image: await toJpeg(source, background, 1280, 82).catch(() => preview) };
   };
 
   const isLogo = wantsLogo(query);

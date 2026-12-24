@@ -1924,3 +1924,18 @@ test("a blocked Flickr picture is replaced by its Openverse copy", async () => {
   }, "horse", (candidates) => candidates[0]);
   assert.equal(found.title, "Horse");
 });
+
+test("a heavy JPEG from Cloudflare is made light before it is uploaded", async () => {
+  const heavy = await sharp({ create: { width: 1024, height: 1024, channels: 3, background: "#777", noise: { type: "gaussian", mean: 128, sigma: 12 } } })
+    .jpeg({ quality: 98, chromaSubsampling: "4:4:4" }).toBuffer();
+  assert.ok(heavy.length > 700 * 1024);
+  const h = setup({ cloudflare: () => jsonResponse(200, { result: { image: heavy.toString("base64") } }) });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "ot rasmini chizib ber");
+  const { photo } = h.calls.find((c) => c.method === "sendPhoto").payload;
+  const meta = await sharp(photo).metadata();
+  assert.deepEqual([meta.format, meta.width, meta.height], ["jpeg", 1024, 1024]);
+  console.log("yengillashdi", heavy.length >> 10, "->", photo.length >> 10, "KB");
+  assert.ok(photo.length < heavy.length / 2);
+});

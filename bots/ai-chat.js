@@ -126,6 +126,7 @@ const CLOUDFLARE_BEST_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const FAST_MODEL_NEURONS = 96; // narxi: 4 ta 512x512 bo'lak va 8 qadam
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
+const LIGHT_IMAGE_BYTES = 250 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 const STREAM_TIMEOUT_MS = 120_000;
 const LIVE_SEARCH_TIMEOUT_MS = 3500;
@@ -1394,14 +1395,24 @@ function registerAiChat(bot, {
       .trim();
   }
 
-  /** JPEG PNG'dan bir necha barobar yengil: Telegram'ga tez yuklanadi va u baribir JPEG ko'rsatadi. */
+  /**
+   * Serverdan Telegram'ga yuklash sekin (926 KB rasm 39 soniya ketgan), shuning uchun
+   * har qanday og'ir rasm, jumladan Cloudflare bergan JPEG ham, yengil JPEG qilinadi.
+   */
   async function resizeGeneratedImage(image, size, fit = "cover") {
     const isJpeg = image[0] === 0xff && image[1] === 0xd8;
-    if (!size && isJpeg) return image;
-    const source = sharp(image, { limitInputPixels: 40_000_000 });
-    if (size) source.resize(size.width, size.height, { fit });
-    const converted = source.flatten({ background: "#ffffff" }).jpeg({ quality: 90 }).toBuffer();
-    return size ? converted : converted.catch(() => image);
+    if (!size && isJpeg && image.length <= LIGHT_IMAGE_BYTES) return image;
+    try {
+      const source = sharp(image, { limitInputPixels: 40_000_000 });
+      if (size) source.resize(size.width, size.height, { fit });
+      source.flatten({ background: "#ffffff" });
+      let light = await source.clone().jpeg({ quality: 82 }).toBuffer();
+      if (light.length > LIGHT_IMAGE_BYTES) light = await source.clone().jpeg({ quality: 70 }).toBuffer();
+      return !size && isJpeg && light.length >= image.length ? image : light;
+    } catch (error) {
+      if (size) throw error;
+      return image;
+    }
   }
 
   /**
