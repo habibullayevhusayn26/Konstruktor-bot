@@ -57,9 +57,13 @@ const MIN_IMAGE_SIZE = 64;
 const MAX_IMAGE_SIZE = 4096;
 const DEFAULT_API_DAILY_LIMIT = 200;
 
+// So'z boshidan tekshiriladi: "know" -> "now", "Ruby" -> "rub", "Europe" -> "eur"
+// kabi tasodifiy mosliklar jonli qidiruvni keraksiz ishga tushirmasin.
+// Qo'shimchali o'zbekcha shakllar (bugungi, dollarni, narxi) esa mos keladi.
 const CURRENT_INFO_PATTERN =
-  /hozir|bugun|kecha|kundalik|so'nggi|eng yangi|jonli|jahon yangilik|yangilik|dollar|kurs|kursi|valyuta|usd|eur|rub|narx|bahosi|ob-havo|weather|temperature|today|latest|current|now|breaking/i;
-const EXCHANGE_PATTERN = /dollar|kurs|kursi|valyuta|usd|eur|rub|exchange/i;
+  /(?<![\p{L}\d])(?:hozir|bugun|kecha|so['’ʻ]nggi|eng yangi|jonli|yangilik|dollar|kurs|valyuta|narx|ob-havo|weather|temperature|latest|current|breaking|(?:usd|eur|euro|rub|rubl|today|now)(?![\p{L}]))/iu;
+const EXCHANGE_PATTERN =
+  /(?<![\p{L}\d])(?:dollar|valyuta|exchange|(?:kurs|kursi)(?![\p{L}])|(?:usd|eur|euro|yevro|rub|rubl)(?![\p{L}]))/iu;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const esc = (value) =>
@@ -76,14 +80,16 @@ function markdownToHtml(markdown) {
     blocks.push(`<pre>${esc(code.replace(/\n$/, ""))}</pre>`);
     return `\u0000${blocks.length - 1}\u0000`;
   });
+  // Ro'yxat belgilari kursivdan oldin almashtiriladi, aks holda "* a * b"
+  // qatori noto'g'ri <i> tegiga aylanib qoladi.
   text = esc(text)
+    .replace(/^[ \t]*[-*][ \t]+/gm, "• ")
     .replace(/`([^`\n]+)`/g, (_match, code) => `<code>${code}</code>`)
     .replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/__([^_\n]+)__/g, "<u>$1</u>")
-    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>")
-    .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
-    .replace(/^\s*[-*]\s+/gm, "• ");
+    .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![\w*])/g, "$1<i>$2</i>")
+    .replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
   return text.replace(/\u0000(\d+)\u0000/g, (_match, index) => blocks[Number(index)]);
 }
 
@@ -203,9 +209,13 @@ async function fetchLiveExchange(fetchImpl) {
   if (!response.ok) return null;
   const rates = await response.json();
   if (!Array.isArray(rates)) return null;
-  const usd = rates.find((item) => item.Ccy === "USD");
-  if (!usd) return null;
-  return `Rasmiy valyuta kurs ma'lumoti: 1 USD = ${usd.Rate} UZS (${usd.Date || "sana ko'rsatilmagan"}).`;
+  // Faqat USD emas: foydalanuvchi EUR yoki RUB so'rasa ham javob to'g'ri bo'lsin.
+  const lines = ["USD", "EUR", "RUB"]
+    .map((code) => rates.find((item) => item.Ccy === code))
+    .filter(Boolean)
+    .map((item) => `1 ${item.Ccy} = ${item.Rate} UZS (${item.Date || "sana ko'rsatilmagan"})`);
+  if (!lines.length) return null;
+  return `Rasmiy valyuta kurs ma'lumoti:\n${lines.join("\n")}`;
 }
 
 async function fetchLiveSearch(fetchImpl, query) {
@@ -250,6 +260,11 @@ function registerAiChat(bot, {
   decryptSecret = (value) => value,
   fetchImpl = (...args) => fetch(...args),
   publicApiBaseUrl = "",
+  // Konstruktor update'larni ketma-ket qayta ishlaydi. Gemini/Cloudflare
+  // so'rovi 35-60 soniya davom etishi mumkin, shu vaqt ichida bot boshqa
+  // foydalanuvchilarga javob bermay qolmasligi uchun uzoq ishlar fonda yuradi.
+  // Testlar natijani kutishi uchun false beriladi.
+  background = true,
 }) {
   if (!AiKeys || !AiUsers || !AiSettings) {
     throw new Error("AI Chat bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
@@ -262,6 +277,30 @@ function registerAiChat(bot, {
   let settingsCache = { at: 0, value: null };
 
   const isOwner = (ctx) => Number(ctx.from?.id) === ownerId;
+
+  /**
+   * Bitta foydalanuvchining bir vaqtda faqat bitta uzoq so'rovi bo'lishi.
+   * Qulf sinxron olinadi, shuning uchun ketma-ket kelgan ikki xabar ikkalasi
+   * ham tekshiruvdan o'tib ketmaydi.
+   */
+  function runLocked(ctx, task) {
+    const userId = ctx.from.id;
+    if (inFlight.has(userId)) {
+      return ctx.reply("⏳ Oldingi so'rovingizga javob tayyorlanmoqda, biroz kuting.").catch(() => {});
+    }
+    inFlight.add(userId);
+    const running = (async () => {
+      try {
+        await task();
+      } catch (error) {
+        console.error(`@${doc.username} AI Chat so'rovi bajarilmadi:`, error.message);
+        await ctx.reply("❌ Javob olishda xatolik yuz berdi. Keyinroq qayta urinib ko'ring.").catch(() => {});
+      } finally {
+        inFlight.delete(userId);
+      }
+    })();
+    return background ? undefined : running;
+  }
   const html = (reply_markup) => ({
     parse_mode: "HTML",
     link_preview_options: { is_disabled: true },
@@ -271,13 +310,20 @@ function registerAiChat(bot, {
   async function getSettings() {
     if (settingsCache.value && Date.now() - settingsCache.at < 15_000) return settingsCache.value;
     const stored = (await AiSettings.findOne({ _id: "main" })) || {};
-    const customPrompt = typeof stored.systemPrompt === "string" ? stored.systemPrompt.trim() : "";
-    const basePrompt = customPrompt || DEFAULT_SYSTEM_PROMPT;
+    // undefined -> standart, "" -> egasi o'chirgan, boshqa matn -> maxsus.
+    // Doimiy xavfsizlik/uslub qoidalari har doim qo'shiladi.
+    const storedPrompt = typeof stored.systemPrompt === "string" ? stored.systemPrompt.trim() : null;
+    const promptMode = storedPrompt === null || storedPrompt === DEFAULT_SYSTEM_PROMPT
+      ? "default"
+      : storedPrompt === "" ? "off" : "custom";
+    const basePrompt = promptMode === "custom" ? storedPrompt : promptMode === "default" ? DEFAULT_SYSTEM_PROMPT : "";
     settingsCache = {
       at: Date.now(),
       value: {
         model: GEMINI_MODEL,
-        systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`,
+        promptMode,
+        basePrompt,
+        systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`.trim(),
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
         imageDailyLimit: Number.isSafeInteger(stored.imageDailyLimit) ? stored.imageDailyLimit : 0,
         cloudflareAccountId: typeof stored.cloudflareAccountId === "string" ? stored.cloudflareAccountId.trim() : "",
@@ -408,7 +454,7 @@ function registerAiChat(bot, {
             text: [
               systemPromptOverride || settings.systemPrompt,
               memories.length
-                ? `\n\nFoydalanuvchining saqlangan shaxsiy xotirasi (bu ma'lumotlardan kontekst sifatida foydalan, ularni user xabari emas deb hisoblama):\n${memories.map((item) => `- ${item}`).join("\n")}`
+                ? `\n\nFoydalanuvchining saqlangan shaxsiy xotirasi (bu ma'lumotlardan kontekst sifatida foydalan, ularni user xabari emas deb hisoblama):\n${memories.map((item, index) => `${index + 1}. ${item}`).join("\n")}`
                 : "",
             ].filter(Boolean).join(""),
           }],
@@ -562,6 +608,19 @@ function registerAiChat(bot, {
       throw error;
     }
 
+    try {
+      return await callProviderForApi({ user, model, body, keys, today });
+    } catch (error) {
+      // So'rov bajarilmadi: band qilingan kvota foydalanuvchiga qaytariladi.
+      await AiUsers.updateOne(
+        { _id: user._id, apiDay: today, apiTodayCount: { $gt: 0 } },
+        { $inc: { apiTodayCount: -1 } },
+      ).catch(() => {});
+      throw error;
+    }
+  }
+
+  async function callProviderForApi({ user, model, body, keys, today }) {
     let lastError = null;
     for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {
       let providerKey;
@@ -675,12 +734,9 @@ function registerAiChat(bot, {
   }
 
   async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
+    // Bir vaqtda bitta so'rov qulfi runLocked() ichida olinadi.
     const userId = ctx.from.id;
     await trackAiUser(ctx);
-    if (inFlight.has(userId)) {
-      await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
-      return;
-    }
     const settings = await getSettings();
     const today = tashkentDay();
     const user = (await AiUsers.findOne({ _id: userId })) || {};
@@ -690,7 +746,6 @@ function registerAiChat(bot, {
       return;
     }
 
-    inFlight.add(userId);
     const typing = { stopped: false };
     const typingDone = typingLoop(ctx.chat.id, typing);
     try {
@@ -735,6 +790,7 @@ function registerAiChat(bot, {
       }
       typing.stopped = true;
       let answerText = result.text;
+      let memoryChanged = false;
       if (memoryAssistant) {
         const saveMatch = answerText.match(/\[\[MEMORY_SAVE:([\s\S]*?)\]\]/);
         const deleteMatch = answerText.match(/\[\[MEMORY_DELETE:(\d+)\]\]/);
@@ -748,6 +804,7 @@ function registerAiChat(bot, {
               : typeof storedUser.memory === "string" && storedUser.memory.trim() ? [storedUser.memory.trim()] : [];
             if (!memories.includes(value)) {
               await AiUsers.updateOne({ _id: userId }, { $set: { memory: [...memories, value].slice(-MEMORY_ENTRIES) } }, { upsert: true });
+              memoryChanged = true;
             }
           }
         }
@@ -760,10 +817,12 @@ function registerAiChat(bot, {
           if (Number.isInteger(index) && index >= 0 && index < memories.length) {
             memories.splice(index, 1);
             await AiUsers.updateOne({ _id: userId }, { $set: { memory: memories } }, { upsert: true });
+            memoryChanged = true;
           }
         }
         if (clearMatch) {
           await AiUsers.updateOne({ _id: userId }, { $set: { memory: [] } }, { upsert: true });
+          memoryChanged = true;
         }
         answerText = answerText
           .replace(/\[\[MEMORY_SAVE:[\s\S]*?\]\]/g, "")
@@ -771,6 +830,9 @@ function registerAiChat(bot, {
           .replace(/\[\[MEMORY_CLEAR\]\]/g, "")
           .trim();
       }
+      // Model faqat xotira belgisini qaytargan bo'lsa, matn bo'sh qoladi va
+      // Telegram bo'sh xabarni rad etadi.
+      if (!answerText) answerText = memoryChanged ? "🧠 Xotira yangilandi." : "🤔 Javob tayyorlab bo'lmadi, savolni boshqacha yozib ko'ring.";
       await sendAnswer(ctx.chat.id, answerText);
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
@@ -797,7 +859,6 @@ function registerAiChat(bot, {
       );
     } finally {
       typing.stopped = true;
-      inFlight.delete(userId);
       await typingDone;
     }
   }
@@ -813,7 +874,7 @@ function registerAiChat(bot, {
 
   function ownerErrorText(error, settings) {
     if (error.kind === "nokeys") return "⚠️ <b>AI Chat</b>: hech qanday Gemini API token qo'shilmagan. Foydalanuvchilar javob ololmayapti.";
-    if (error.kind === "model") return `⚠️ <b>AI Chat</b>: <code>${esc(settings.model)}</code> modeli topilmadi. Admin paneldan modelni o'zgartiring.`;
+    if (error.kind === "model") return `⚠️ <b>AI Chat</b>: <code>${esc(settings.model)}</code> modeli Gemini tomonidan topilmadi yoki tokenlarda unga ruxsat yo'q. Tokenlar shu modelni qo'llashini tekshiring.`;
     if (error.kind === "fatal") return `⚠️ <b>AI Chat API xatosi</b>\n${esc(error.message).slice(0, 500)}`;
     return "⚠️ <b>AI Chat</b>: barcha Gemini API tokenlarning limiti tugadi yoki ular o'chirilgan. Yangi token qo'shing.";
   }
@@ -965,7 +1026,7 @@ function registerAiChat(bot, {
       `🧠 Model: <code>${esc(settings.model)}</code>\n` +
       `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
       `🎨 Rasm kunlik limiti: <b>${settings.imageDailyLimit ? `${settings.imageDailyLimit} ta rasm` : "cheksiz"}</b>\n` +
-      `📝 Tizim ko'rsatmasi: <b>${settings.systemPrompt ? (settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? "standart" : "maxsus") : "o'chirilgan"}</b>\n` +
+      `📝 Tizim ko'rsatmasi: <b>${{ default: "standart", custom: "maxsus", off: "o'chirilgan" }[settings.promptMode]}</b>\n` +
       `☁️ Cloudflare rasm generatsiyasi: <b>${settings.cloudflareAccountId && settings.cloudflareApiToken ? "sozlangan" : "sozlanmagan"}</b>\n` +
       `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
       (keys.length ? "" : "\n\n⚠️ Bot ishlashi uchun kamida bitta Gemini API token qo'shing.");
@@ -1117,7 +1178,7 @@ function registerAiChat(bot, {
     );
     const endpointUrl = apiEndpointUrl();
     await ctx.reply(
-      "✅ API kalit tayyor. Uni hoziroq xavfsiz joyga saqlang — keyin qayta ko'rsatib bo'lmaydi.\n\n" +
+      "✅ API kalit tayyor. Uni hech kimga bermang — /api bo'limida qayta ko'rishingiz mumkin.\n\n" +
         `API kalit: ${apiKey}\n` +
         `API manzili: ${apiPath()}\n` +
         `Endpoint: POST ${apiPath()}/v1beta/models/${GEMINI_MODEL}:generateContent\n` +
@@ -1277,11 +1338,16 @@ function registerAiChat(bot, {
     await ctx.reply("🧠 Xotiraga saqlandi. Bu ma'lumot keyingi javoblarda inobatga olinadi.");
   }
 
+  // Butun so'z sifatida: "saqlash", "saqlanadi", "saqlab qo'yaman?" kabi oddiy
+  // savollar xotiraga saqlash buyrug'i deb tushunilmasin.
+  const MEMORY_SAVE_PHRASE =
+    /(?<![\p{L}])(?:xotira(?:ga|mga)?\s+)?(?:saql?a?b\s*qo['’ʻ]?y(?:ing|gin)?|saqla(?:ng|gin)?)(?![\p{L}'’ʻ])/iu;
+
   function explicitMemorySaveText(text) {
     const source = String(text || "").trim();
-    if (!/(?:xotira(?:ga)?\s*)?(?:saqlab\s*qo['’]?y(?:ing)?|saql[a]?b\s*qoy(?:ing)?|saqla(?:b)?)/i.test(source)) return null;
-    const phrase = /(?:xotira(?:ga)?\s*)?(?:saqlab\s*qo['’]?y(?:ing)?|saql[a]?b\s*qoy(?:ing)?|saqla(?:b)?)/i;
-    const match = phrase.exec(source);
+    // Savol — bu buyruq emas ("buni saqlab qo'ysam bo'ladimi?").
+    if (/\?\s*$/.test(source)) return null;
+    const match = MEMORY_SAVE_PHRASE.exec(source);
     if (!match) return null;
     let before = source.slice(0, match.index).trim();
     let after = source.slice(match.index + match[0].length).trim();
@@ -1309,39 +1375,59 @@ function registerAiChat(bot, {
     return typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
   }
 
+  // Foydalanuvchining o'z xotirasi: "xotiram", "xotirani", "xotirangizdagi"...
+  // "xotirasini" (kompyuter/telefon xotirasi) ataylab kirmaydi.
+  const MEMORY_WORD = /(?<![\p{L}])(?:xotira(?:m|ng|ngiz)?(?:ni|dagi|da)?|memory)(?![\p{L}])/iu;
+  const MEMORY_SHOW = /(?<![\p{L}])(?:ko'?r(?:sat|ish)?|kur|ro'?yxat|list|show)|nimani saqlagan/iu;
+  const MEMORY_DELETE = /(?<![\p{L}])(?:o'?chir|delete|remove|unut)/iu;
+  const MEMORY_CLEAR = /(?<![\p{L}])(?:tozala|clear|hamma|barcha)|(?<![\p{L}])all(?![\p{L}])/iu;
+
+  /**
+   * Qisqa xotira buyruqlarini bajaradi (ko'rish, raqam bo'yicha o'chirish,
+   * tozalash). Buyruq bo'lmasa false qaytaradi va xabar oddiy AI suhbatiga
+   * o'tadi: tushunilmagan matn hech qachon avtomatik xotiraga yozilmaydi.
+   */
   async function manageUserMemory(ctx, rawText) {
+    const lower = String(rawText || "").trim().toLowerCase().replace(/[’‘ʻʼ`]/g, "'");
+    const wordCount = lower.split(/\s+/).filter(Boolean).length;
+    if (wordCount > 6 || !MEMORY_WORD.test(lower)) return false;
+
+    const wantsDelete = MEMORY_DELETE.test(lower);
+    const wantsClear = MEMORY_CLEAR.test(lower);
+    const number = lower.match(/(?<!\d)(\d{1,3})(?!\d)/);
+    if (!wantsDelete && !wantsClear && !MEMORY_SHOW.test(lower)) return false;
+
     await trackAiUser(ctx);
-    let text = String(rawText || "").trim();
-    const lower = text.toLowerCase();
-    let memories = await getUserMemories(ctx.from.id);
+    const memories = await getUserMemories(ctx.from.id);
 
-    if (/^(xotira(ni)?\s*)?(ko'?r|kur|ro'?yxat|list|show)|nimani saqlagan|xotiramni ko'?r/.test(lower)) {
-      await ctx.reply(`🧠 <b>Saqlangan xotira</b>\n\n${esc(memoryList(memories))}`, html());
-      return;
-    }
-
-    if (/^(xotira(ni)?\s*)?(hamma(sin)?|barcha(sini)?|all).*(o'chir|tozal|delete|clear)|^(o'chir|tozal|delete|clear)\s+(hamma|barcha|all)/.test(lower)) {
-      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
-      await ctx.reply("🧠 Barcha saqlangan xotira o'chirildi.");
-      return;
-    }
-
-    const deleteMatch = lower.match(/(?:o'chir|ochir|delete|remove)\s*(?:raqam|nomer|#)?\s*(\d+)/)
-      || lower.match(/(\d+)[^\d]*(?:xotira|memory)[^\d]*(?:o'chir|ochir|delete|remove)/);
-    if (deleteMatch) {
-      const index = Number(deleteMatch[1]) - 1;
-      if (!Number.isInteger(index) || index < 0 || index >= memories.length) {
+    if (wantsDelete && number) {
+      const index = Number(number[1]) - 1;
+      if (index < 0 || index >= memories.length) {
         await ctx.reply("🧠 Bunday raqamdagi xotira topilmadi.");
-        return;
+        return true;
       }
       const removed = memories.splice(index, 1)[0];
       await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: memories } });
       await ctx.reply(`🧠 O'chirildi: ${removed}`);
-      return;
+      return true;
     }
 
-    const explicitSave = text.match(/^saqla\s*:\s*(.+)$/i);
-    await saveUserMemory(ctx, explicitSave ? explicitSave[1].trim() : text);
+    if (wantsClear) {
+      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { memory: [] } });
+      await ctx.reply("🧠 Barcha saqlangan xotira o'chirildi.");
+      return true;
+    }
+
+    if (wantsDelete) {
+      await ctx.reply(
+        `🧠 Qaysi birini o'chiray? Raqamini yozing (masalan: «2-xotirani o'chir») yoki «xotirani tozala».\n\n${esc(memoryList(memories))}`,
+        html(),
+      );
+      return true;
+    }
+
+    await ctx.reply(`🧠 <b>Saqlangan xotira</b>\n\n${esc(memoryList(memories))}`, html());
+    return true;
   }
 
   bot.command("xotira", async (ctx) => {
@@ -1532,7 +1618,13 @@ function registerAiChat(bot, {
         states.set(ctx.from.id, { type: "prompt" });
         await ctx.reply(
           "📝 <b>Tizim ko'rsatmasi</b> — AI'ning xulq-atvori (masalan: «Sen matematika o'qituvchisisan»).\n\n" +
-            `Hozirgi:\n<blockquote>${esc(settings.systemPrompt || "o'chirilgan")}</blockquote>\n\n` +
+            // Faqat egasining matni ko'rsatiladi: doimiy qoidalar bilan birga
+            // Telegram'ning 4096 belgi chegarasidan oshib, xabar yuborilmay qolardi.
+            `Hozirgi:\n<blockquote>${esc(
+              settings.basePrompt
+                ? settings.basePrompt.length > 3000 ? `${settings.basePrompt.slice(0, 3000)}…` : settings.basePrompt
+                : "o'chirilgan",
+            )}</blockquote>\n\n` +
             "Yangi matnni yuboring (4000 belgigacha).\nBekor qilish: /cancel",
           html({
             inline_keyboard: [[
@@ -1615,8 +1707,8 @@ function registerAiChat(bot, {
         await saveUserMemory(ctx, explicitSave);
         return;
       }
-      await handleChat(ctx, {
-        text,
+      return runLocked(ctx, () => handleChat(ctx, {
+        text: text.slice(0, MAX_INPUT_CHARS),
         includeMemory: true,
         systemPromptOverride:
           "Sen foydalanuvchining shaxsiy xotira boshqaruvi yordamchisan. " +
@@ -1625,8 +1717,7 @@ function registerAiChat(bot, {
           "Saqlash uchun [[MEMORY_SAVE:matn]], o'chirish uchun [[MEMORY_DELETE:raqam]], hammasini tozalash uchun [[MEMORY_CLEAR]]. " +
           "Bu belgilardan foydalanuvchiga ko'rsatiladigan javobda foydalanma.",
         memoryAssistant: true,
-      });
-      return;
+      }));
     }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
     if (!state) return;
@@ -1654,17 +1745,6 @@ function registerAiChat(bot, {
       ];
       const panel = await keysPanel(0);
       await ctx.reply(`🔑 <b>Natija</b>\n\n${lines.join("\n")}`, html(panel.markup));
-      return;
-    }
-    if (state.type === "model") {
-      if (!/^[\w.\-]{3,80}$/.test(text)) {
-        await ctx.reply("Model nomi noto'g'ri. Masalan: gemini-2.5-flash");
-        return;
-      }
-      states.delete(ctx.from.id);
-      await saveSettings({ model: text.replace(/^models\//, "") });
-      const panel = await aiPanel();
-      await ctx.reply(`✅ Model saqlandi.\n\n${panel.text}`, html(panel.markup));
       return;
     }
     if (state.type === "prompt") {
@@ -1766,25 +1846,27 @@ function registerAiChat(bot, {
               : null;
     if (!media) return;
 
-    await trackAiUser(ctx);
     ctx.handled = true;
-    let downloaded;
-    try {
-      downloaded = await (media.photo
-        ? downloadPhoto(media.fileId)
-        : downloadMedia(media.fileId, media.mimeHint, media.kind));
-    } catch (error) {
-      console.error(`@${doc.username} mediani yuklab bo'lmadi:`, error.message);
-    }
-    if (!downloaded) {
-      await ctx.reply(media.photo
-        ? "Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring)."
-        : "Media faylni o'qib bo'lmadi (20 MB dan kichik fayl yuboring).");
-      return;
-    }
-    await handleChat(ctx, {
-      text: (message.caption || "").slice(0, MAX_INPUT_CHARS),
-      media: [downloaded],
+    return runLocked(ctx, async () => {
+      await trackAiUser(ctx);
+      let downloaded;
+      try {
+        downloaded = await (media.photo
+          ? downloadPhoto(media.fileId)
+          : downloadMedia(media.fileId, media.mimeHint, media.kind));
+      } catch (error) {
+        console.error(`@${doc.username} mediani yuklab bo'lmadi:`, error.message);
+      }
+      if (!downloaded) {
+        await ctx.reply(media.photo
+          ? "Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring)."
+          : "Media faylni o'qib bo'lmadi (20 MB dan kichik fayl yuboring).");
+        return;
+      }
+      await handleChat(ctx, {
+        text: (message.caption || "").slice(0, MAX_INPUT_CHARS),
+        media: [downloaded],
+      });
     });
   });
 
@@ -1796,87 +1878,19 @@ function registerAiChat(bot, {
       await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
       return;
     }
-    const imageIntent =
-      /(?:rasm|surat|tasvir|picture|image).*(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat|yubor)/i.test(text) ||
-      /(?:yarat|yasa|yasa[b]?|chiz|hosil qil|generat|yubor).*(?:rasm|surat|tasvir|picture|image)/i.test(text) ||
-      /\b(?:app\s*icon|avatar\s*logo|logo|illustration|render)\b/i.test(text) ||
-      /generate\s+(?:an?\s+)?image|image\s*:/i.test(text);
-    if (imageIntent) {
-      await trackAiUser(ctx);
-      const prompt = text
-        .replace(/^(?:menga\s+)?/i, "")
-        .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*/i, "")
-        .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
-        .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
-        .replace(/^image\s*:\s*/i, "")
-        .trim();
-      if (!prompt) {
-        await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
-        return;
-      }
-      const requestedSize = parseRequestedImageSize(prompt) || parseRequestedAspectRatio(prompt);
-      const imagePrompt = removeImageSizeFromPrompt(prompt, requestedSize) || prompt;
-      const settings = await getSettings();
-      const today = tashkentDay();
-      const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
-      const imageDay = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
-      if (settings.imageDailyLimit > 0 && imageDay >= settings.imageDailyLimit && ctx.from.id !== ownerId) {
-        await ctx.reply(`🚫 Bugungi rasm limiti tugadi (${settings.imageDailyLimit} ta rasm). Ertaga yana urinib ko'ring.`);
-        return;
-      }
-      const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
-      const generationStartedAt = Date.now();
-      const progressTimer = setInterval(async () => {
-        const elapsed = Date.now() - generationStartedAt;
-        const percent = Math.min(92, 10 + Math.floor(elapsed / 600));
-        await bot.api("editMessageText", {
-          chat_id: ctx.chat.id,
-          message_id: progressMessage.message_id,
-          text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
-        }).catch(() => {});
-      }, 600);
-      try {
-        let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
-        image = await resizeGeneratedImage(image, requestedSize);
-        clearInterval(progressTimer);
-        await bot.api("editMessageText", {
-          chat_id: ctx.chat.id,
-          message_id: progressMessage.message_id,
-          text: "✅ Rasm tayyor! Yuborilmoqda...",
-        }).catch(() => {});
-        await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", {
-          caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(imagePrompt.slice(0, 500))}`,
-          parse_mode: "HTML",
-        });
-        await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
-        await AiUsers.updateOne(
-          { _id: ctx.from.id },
-          { $set: { imageDay: today, imageCount: imageDay + 1 } },
-          { upsert: true },
-        );
-      } catch (error) {
-        clearInterval(progressTimer);
-        await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
-        console.error("Cloudflare rasm xatosi:", error.message);
-        await ctx.reply("🎨 Rasm yaratib bo'lmadi. Iltimos, bir ozdan so'ng qayta urinib ko'ring.");
-      }
-      return;
+    const settings = await getSettings();
+    // Cloudflare sozlanmagan bo'lsa rasm so'rovi ham oddiy AI suhbatiga o'tadi:
+    // foydalanuvchi "0%" dan keyin xato ko'rmaydi, AI o'zi javob beradi.
+    const imageReady = Boolean(settings.cloudflareAccountId && settings.cloudflareApiToken);
+    if (imageReady && isImageRequest(text)) {
+      return runLocked(ctx, () => handleImageRequest(ctx, text, settings));
     }
     const explicitSave = explicitMemorySaveText(text);
     if (explicitSave) {
       await saveUserMemory(ctx, explicitSave);
       return;
     }
-    const memoryIntent =
-      /(?:xotira|xotiram|memory).*(?:ko'?rsat|ko'?r|ro'yxat|o'chir|ochir|tozal|saqla|delete|clear|show|remove)/i.test(text) ||
-      /(?:ko'?rsat|ko'?r|ro'yxat).*(?:xotira|xotiram|memory)/i.test(text) ||
-      /(?:o'chir|ochir|tozal|delete|clear|remove).*(?:xotira|xotiram|memory)/i.test(text) ||
-      /^saqla\s*:/i.test(text) ||
-      /\b(?:1|2|3|4|5|6|7|8|9|10)[^\d]*(?:xotira|memory).*(?:o'chir|ochir|delete|remove)/i.test(text);
-    if (memoryIntent) {
-      await manageUserMemory(ctx, text);
-      return;
-    }
+    if (await manageUserMemory(ctx, text)) return;
     if (/mendan\s+(?:ma'?lumotlarimni|malumotlarimni|ma'?lumot so'?ra)|ma'?lumotlarimni\s+so'?ra|men\s+haqimda\s+so'?ra/i.test(text)) {
       await ctx.reply(
         "🧠 Ma'lumotlaringizni aniqroq saqlay olaman. Iltimos, qisqa qilib yuboring:\n" +
@@ -1885,8 +1899,89 @@ function registerAiChat(bot, {
       );
       return;
     }
-    await handleChat(ctx, { text });
+    return runLocked(ctx, () => handleChat(ctx, { text }));
   });
+
+  // "rasmiy", "yaratilgan", "chiziq", "generation" kabi so'zlar rasm buyrug'i
+  // emas; "Rasm qanday yaratiladi?" kabi savollar ham AI suhbatiga ketadi.
+  const IMAGE_NOUN =
+    /(?<![\p{L}])(?:rasm(?!iy)|surat|tasvir|picture|image|logo|icon|ikonka|avatar|illustration|wallpaper|poster)/iu;
+  const IMAGE_VERB =
+    /(?<![\p{L}])(?:yarat(?!il|ish|uvchi)|yasa(?!l|sh)|chiz(?!iq|ma|gich|il)|hosil\s+qil|generat(?!ion|or)|create|make|draw|design)/iu;
+  const QUESTION_WORD =
+    /(?<![\p{L}])(?:qanday|qanaqa|nima|nega|nimaga|qaysi|how|what|why|which)(?![\p{L}])/iu;
+
+  function isImageRequest(text) {
+    if (/\?\s*$/.test(text) && QUESTION_WORD.test(text)) return false;
+    const noun = IMAGE_NOUN.exec(text);
+    const verb = IMAGE_VERB.exec(text);
+    return Boolean(noun && verb) ||
+      /(?<![\p{L}])(?:rasm(?!iy)|surat|tasvir)\p{L}*\s+yubor/iu.test(text) ||
+      /\b(?:app\s*icon|avatar\s*logo)\b/i.test(text) ||
+      /generate\s+(?:an?\s+)?image|^image\s*:/i.test(text);
+  }
+
+  async function handleImageRequest(ctx, text, settings) {
+    await trackAiUser(ctx);
+    const prompt = text
+      .replace(/^(?:menga\s+)?/i, "")
+      .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*/i, "")
+      .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
+      .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
+      .replace(/^image\s*:\s*/i, "")
+      .trim();
+    if (!prompt) {
+      await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
+      return;
+    }
+    const requestedSize = parseRequestedImageSize(prompt) || parseRequestedAspectRatio(prompt);
+    const imagePrompt = removeImageSizeFromPrompt(prompt, requestedSize) || prompt;
+    const today = tashkentDay();
+    const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
+    const imageDay = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
+    if (settings.imageDailyLimit > 0 && imageDay >= settings.imageDailyLimit && ctx.from.id !== ownerId) {
+      await ctx.reply(`🚫 Bugungi rasm limiti tugadi (${settings.imageDailyLimit} ta rasm). Ertaga yana urinib ko'ring.`);
+      return;
+    }
+    const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
+    const generationStartedAt = Date.now();
+    // Telegram bitta chatda tez-tez tahrirlashni cheklaydi (429), shuning
+    // uchun foiz har 1.5 soniyada yangilanadi.
+    const progressTimer = setInterval(() => {
+      const elapsed = Date.now() - generationStartedAt;
+      const percent = Math.min(92, 10 + Math.floor(elapsed / 400));
+      bot.api("editMessageText", {
+        chat_id: ctx.chat.id,
+        message_id: progressMessage.message_id,
+        text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
+      }).catch(() => {});
+    }, 1500);
+    try {
+      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
+      image = await resizeGeneratedImage(image, requestedSize);
+      clearInterval(progressTimer);
+      await bot.api("editMessageText", {
+        chat_id: ctx.chat.id,
+        message_id: progressMessage.message_id,
+        text: "✅ Rasm tayyor! Yuborilmoqda...",
+      }).catch(() => {});
+      await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", {
+        caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(imagePrompt.slice(0, 500))}`,
+        parse_mode: "HTML",
+      });
+      await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
+      await AiUsers.updateOne(
+        { _id: ctx.from.id },
+        { $set: { imageDay: today, imageCount: imageDay + 1 } },
+        { upsert: true },
+      );
+    } catch (error) {
+      clearInterval(progressTimer);
+      await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
+      console.error("Cloudflare rasm xatosi:", error.message);
+      await ctx.reply("🎨 Rasm yaratib bo'lmadi. Iltimos, bir ozdan so'ng qayta urinib ko'ring.");
+    }
+  }
 
   return {
     handleApiRequest,

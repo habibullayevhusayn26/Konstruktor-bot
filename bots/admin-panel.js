@@ -373,19 +373,14 @@ function registerAdminPanel(bot, {
   });
 
   bot.command("cancel", async (ctx) => {
-    if (!isOwner(ctx)) {
-      if (await onCancel?.(ctx)) {
-        await ctx.reply("Amal bekor qilindi.");
-      }
-      return;
-    }
-    const footerCancelled = await onCancel?.(ctx);
-    if (pendingAction) {
-      pendingAction = null;
-      await ctx.reply("Amal bekor qilindi.");
-    } else if (footerCancelled) {
-      await ctx.reply("Amal bekor qilindi.");
-    }
+    // Konstruktor komandadan oldin cancelPending'ni chaqirib bo'lgan bo'ladi
+    // (ctx.pendingCancelled), shuning uchun qayta chaqiruv false qaytaradi.
+    const templateCancelled = Boolean(ctx.pendingCancelled) || Boolean(await onCancel?.(ctx));
+    const adminCancelled = isOwner(ctx) && Boolean(pendingAction);
+    if (adminCancelled) pendingAction = null;
+    await ctx.reply(
+      templateCancelled || adminCancelled ? "Amal bekor qilindi." : "Bekor qilinadigan amal yo'q.",
+    );
   });
 
   bot.use(async (ctx) => {

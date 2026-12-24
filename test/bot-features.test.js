@@ -2518,3 +2518,25 @@ test("'message is not modified' never downgrades premium emoji to plain", async 
   await bot.api("sendMessage", { chat_id: 1, text: "✅ Tayyor" });
   assert.equal(sent.at(-1).entities[0].type, "custom_emoji");
 });
+
+test("/cancel confirms input already cleared by the constructor's cancelPending", async () => {
+  const bot = new BotConstructor("test-token");
+  const replies = [];
+  bot.sendMessage = async (_chatId, text) => replies.push(text);
+  const pending = new Set([90]);
+  const cancelPending = async (ctx) => pending.delete(ctx.from.id);
+  bot.templateControls = { cancelPending };
+  registerAdminPanel(bot, {
+    doc: { _id: 790, ownerId: 55, username: "ai_bot", type: "ai-chat" },
+    Bots: { updateOne: async () => ({ matchedCount: 1 }) },
+    Subs: { countDocuments: async () => 0 },
+    onCancel: cancelPending,
+  });
+  const send = () => bot.processUpdate({
+    message: { chat: { id: 90, type: "private" }, from: { id: 90 }, text: "/cancel" },
+  });
+
+  await send();
+  await send();
+  assert.deepEqual(replies, ["Amal bekor qilindi.", "Bekor qilinadigan amal yo'q."]);
+});

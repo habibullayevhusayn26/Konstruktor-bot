@@ -111,7 +111,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, publicApiBaseUrl = "" } = {}) {
+function setup({ gemini, cloudflare, publicApiBaseUrl = "", background = false } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -152,6 +152,7 @@ function setup({ gemini, cloudflare, publicApiBaseUrl = "" } = {}) {
     decryptSecret: decryptTestSecret,
     fetchImpl,
     publicApiBaseUrl,
+    background,
   });
   const say = (from, text) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
@@ -790,4 +791,109 @@ test("token panel shows bot-limit usage percent and cooldown countdown", async (
     || h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text;
   assert.match(panelText || "", /40%/);
   assert.match(panelText || "", /Limit ochilishi/);
+});
+
+test("questions containing 'saqlash' or device memory are answered, not stored", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Python'da faylni qanday saqlash mumkin");
+  await h.say(USER, "Kompyuter xotirasini qanday tozalash mumkin");
+  await h.say(USER, "Buni saqlab qo'ysam bo'ladimi?");
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.equal(user.memory, undefined);
+  assert.equal(h.requests.filter((r) => r.url.includes("generateContent")).length, 3);
+});
+
+test("memory commands: clear without 'hamma', and delete without number asks which", async () => {
+  const h = setup();
+  await h.say(USER, "saqla: birinchi");
+  await h.say(USER, "saqla: ikkinchi");
+  await h.say(USER, "xotirani o'chir");
+  assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).memory, ["birinchi", "ikkinchi"]);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /Qaysi birini/);
+  await h.say(USER, "xotirani tozala");
+  assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).memory, []);
+});
+
+test("memory assistant numbers memories and never sends an empty answer", async () => {
+  const h = setup({
+    gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "[[MEMORY_DELETE:1]]" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { memory: ["eski", "yangi"] } }, { upsert: true });
+  await h.say(USER, "/xotira");
+  await h.say(USER, "eskisini unut");
+  const request = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  assert.match(request.body.systemInstruction.parts[0].text, /1\. eski\n2\. yangi/);
+  assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).memory, ["yangi"]);
+  const last = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1);
+  assert.match(last.payload.text, /Xotira yangilandi/);
+});
+
+test("live search is not triggered by substrings like know/Ruby/Europe", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Do you know Ruby or Europe history");
+  assert.equal(h.requests.some((r) => /duckduckgo|cbu\.uz/.test(r.url)), false);
+  await h.say(USER, "Bugungi dollar kursi qancha");
+  assert.ok(h.requests.some((r) => r.url.includes("cbu.uz")));
+});
+
+test("system prompt panel reports standart / maxsus / o'chirilgan correctly", async () => {
+  const h = setup();
+  const panelText = () => h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text;
+  await h.press(OWNER, "aik:home");
+  assert.match(panelText(), /Tizim ko'rsatmasi: <b>standart/);
+  await h.press(OWNER, "aik:poff");
+  assert.match(panelText(), /Tizim ko'rsatmasi: <b>o'chirilgan/);
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Salom");
+  const prompt = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
+  assert.doesNotMatch(prompt, /Sen foydali, aniq/);
+  assert.match(prompt, /Doimiy qoidalar/);
+});
+
+test("API quota is refunded when every provider key fails", async () => {
+  const h = setup({ gemini: () => jsonResponse(500, { error: { message: "server down" } }) });
+  await addKeys(h, GOOD_KEY);
+  const apiKey = await createUserApiKey(h);
+  await assert.rejects(
+    h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body: { contents: [] } }),
+    (error) => error.statusCode === 503,
+  );
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, 0);
+});
+
+test("image-like text goes to normal chat when Cloudflare is not configured", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Menga mushukcha rasm yasab ber");
+  assert.equal(h.calls.some((c) => c.method === "sendMessage" && /Rasm yaratilmoqda/.test(c.payload.text)), false);
+  assert.ok(h.requests.some((r) => r.url.includes("generateContent")));
+});
+
+test("slow AI answers do not block the update loop", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const h = setup({
+    background: true,
+    gemini: async () => {
+      await gate;
+      return jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Kechikkan javob" }] } }] });
+    },
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Uzoq savol");
+  await h.say(USER, "Ikkinchi savol");
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Oldingi so'rovingizga/.test(c.payload.text)));
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Kechikkan javob/.test(c.payload.text)));
+});
+
+test("markdown list bullets are not turned into italics", () => {
+  const { markdownToHtml } = registerAiChat;
+  assert.equal(markdownToHtml("* a * b\n* c"), "• a * b\n• c");
+  assert.equal(markdownToHtml("2 * 3 * 4"), "2 * 3 * 4");
+  assert.equal(markdownToHtml("bu *muhim* gap"), "bu <i>muhim</i> gap");
 });

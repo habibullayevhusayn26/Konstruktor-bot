@@ -556,7 +556,11 @@ class BotConstructor {
       const handler = this.commands.get(command);
       if (handler) {
         if (typeof this.templateControls?.cancelPending === "function") {
-          await Promise.resolve(this.templateControls.cancelPending(context)).catch(() => {});
+          // Natija saqlanadi: /cancel handleri kutilayotgan amal allaqachon
+          // bekor qilinganini bilib, foydalanuvchiga javob bera olsin.
+          context.pendingCancelled = Boolean(
+            await Promise.resolve(this.templateControls.cancelPending(context)).catch(() => false),
+          );
         }
         await this._runWithLoading(handler, context);
         return;
