@@ -9,7 +9,7 @@
 
 const crypto = require("node:crypto");
 const { describe, minGapMinutes, nextRun, parseCron } = require("./cron-job/schedule");
-const { parseTargetUrl, runRequest } = require("./cron-job/request");
+const { parseHeaders, parseTargetUrl, runRequest } = require("./cron-job/request");
 const { CRON_LOGO } = require("./premium-emojis");
 
 const TICK_MS = 15_000;
@@ -22,6 +22,7 @@ const LOG_PAGE_SIZE = 10;
 const MAX_FAILURES = 25;
 const MANUAL_COOLDOWN_MS = 10_000;
 const MAX_POST_BODY = 2000;
+const TIMEOUTS = [10, 30]; // soniya
 const OWNER_MIN_JOBS = 50;
 const DEFAULT_SETTINGS = Object.freeze({ maxJobs: 5, minInterval: 5 });
 const INTERVALS = [1, 5, 10, 15, 30, 60, 120, 360, 720, 1440];
@@ -91,7 +92,9 @@ const logLine = (log) =>
   `${log.ok ? "✅" : "❌"} <code>${fmtDate(log.at).slice(5)}</code> · ${esc(short(resultLabel(log), 45))} · ${log.ms} ms` +
   (log.manual ? " · qo'lda" : "");
 
-function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runRequest }) {
+function registerCronJob(bot, {
+  doc, CronJobs, CronSettings, encryptSecret, decryptSecret, request = runRequest,
+}) {
   if (!CronJobs || !CronSettings) {
     throw new Error("Cron Job bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
   }
@@ -182,6 +185,19 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     return log;
   }
 
+  async function sendRequest(job, signal) {
+    let headers = {};
+    try {
+      if (job.headers) headers = JSON.parse(decryptSecret(job.headers));
+    } catch {
+      return { ok: false, status: null, ms: 0, error: "Headerlarni o'qib bo'lmadi, qayta kiriting", body: "" };
+    }
+    return request(
+      { url: job.url, method: job.method, body: job.body, headers },
+      { signal, timeoutMs: (job.timeout || TIMEOUTS[0]) * 1000 },
+    );
+  }
+
   /** Ishni umumiy navbat orqali bajaradi; bitta ish bir vaqtda ikki marta ketmaydi. */
   function execute(jobId, { manual = false, dueAt = null } = {}) {
     if (inFlight.has(jobId)) return inFlight.get(jobId);
@@ -200,7 +216,7 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
         );
         if (!claimed.modifiedCount) return null;
       }
-      const result = await request({ url: job.url, method: job.method, body: job.body }, { signal });
+      const result = await sendRequest(job, signal);
       if (signal.aborted) return null;
       return record(job, result, manual);
     }).finally(() => inFlight.delete(jobId));
@@ -298,6 +314,8 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     };
   }
 
+  const otherTimeout = (job) => TIMEOUTS.find((value) => value !== (job.timeout || TIMEOUTS[0]));
+
   function jobPage(job) {
     const runs = job.runs || 0;
     const active = job.enabled && !job.blocked;
@@ -315,6 +333,8 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
         `⏰ <b>${esc(job.title)}</b>\n\n` +
         `🔗 <code>${esc(job.url)}</code>\n` +
         `📨 So'rov: <b>${job.method}</b>${job.method === "POST" && job.body ? ` · ${job.body.length} belgi ma'lumot` : ""}\n` +
+        (job.headerNames?.length ? `🔑 Headerlar: <code>${esc(job.headerNames.join(", "))}</code>\n` : "") +
+        `⏳ Kutish: <b>${job.timeout || TIMEOUTS[0]} soniya</b>\n` +
         `🗓 Jadval: <b>${esc(describe(job.schedule))}</b>\n` +
         `Holat: <b>${jobStatus(job)}</b>\n\n` +
         `📊 Jami: <b>${runs}</b>` +
@@ -345,6 +365,13 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
           job.notify === false
             ? { text: "🔔 Xabarni yoqish", callback_data: `cr:notify:${id}` }
             : { text: "🔕 Xabarni o'chirish", callback_data: `cr:notify:${id}` },
+        ],
+        [
+          { text: "🔑 Headerlar", callback_data: `cr:headers:${id}` },
+          {
+            text: `⏳ Kutish: ${otherTimeout(job)} soniya qilish`,
+            callback_data: `cr:timeout:${id}`,
+          },
         ],
         ...(job.method === "POST" ? [[{ text: "📦 POST ma'lumoti", callback_data: `cr:body:${id}` }]] : []),
         [{ text: "🔄 Yangilash", callback_data: `cr:j:${id}` }, { text: "🗑 O'chirish", callback_data: `cr:del:${id}` }],
@@ -433,7 +460,9 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
       "Bot siz bergan havolaga jadval bo'yicha o'zi so'rov yuboradi: skript ishga tushirish, " +
       "saytni uyg'oq saqlash yoki ishlayotganini tekshirish uchun.\n\n" +
       "1) «➕ Cron ish yaratish» ni bosib havolani yuboring\n2) Jadvalni tanlang — tamom.\n\n" +
-      "✅ 200-299 kodli javob muvaffaqiyatli hisoblanadi. Server 10 soniyada javob berishi kerak.\n" +
+      "✅ 200-299 kodli javob muvaffaqiyatli hisoblanadi. Server 10 soniyada javob berishi kerak, " +
+      "ish sahifasida buni 30 soniyaga oshirish mumkin.\n" +
+      "🔑 API kalit kerak bo'lsa, ish sahifasidagi «Headerlar» ga kiriting.\n" +
       "🔔 Birinchi xatoda va qayta tiklanganda xabar keladi.\n" +
       `⏸ Ketma-ket ${MAX_FAILURES} ta xatodan keyin ish o'zi to'xtaydi.\n\n` +
       "<b>Cron ifoda</b> (Toshkent vaqti): <code>daqiqa soat kun oy hafta-kuni</code>\n" +
@@ -536,6 +565,14 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
       set.title = text.replace(/\s+/g, " ");
     } else if (state.type === "url") {
       set.url = parseTargetUrl(text).href;
+    } else if (state.type === "headers") {
+      const headers = text === "-" ? null : parseHeaders(text);
+      set.headers = headers ? encryptSecret(JSON.stringify(headers)) : null;
+      set.headerNames = Object.keys(headers || {});
+      // Kalit yozilgan xabar chatda qolmasin.
+      ctx.api("deleteMessage", { chat_id: ctx.chat.id, message_id: ctx.message.message_id }).catch((error) => {
+        console.error(`@${doc.username} header xabarini o'chirib bo'lmadi:`, error.message);
+      });
     } else {
       if (text.length > MAX_POST_BODY) throw new Error(`Ma'lumot ${MAX_POST_BODY} belgidan oshmasin.`);
       set.body = text === "-" ? "" : text;
@@ -589,6 +626,9 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     title: "✏️ Ishning yangi nomini yuboring.",
     url: "🔗 Yangi havolani yuboring.",
     body: "📦 POST ma'lumotini yuboring (JSON yoki a=1&b=2). Tozalash uchun «-» yuboring.",
+    headers:
+      "🔑 Headerlarni yuboring, har biri alohida qatorda:\nAuthorization: Bearer KALIT\nX-Api-Key: 12345\n\n" +
+      "Eski headerlar to'liq almashadi. Ular shifrlab saqlanadi, xabaringiz esa o'chiriladi. Tozalash uchun «-» yuboring.",
     daily: "🗓 Vaqtni yuboring, masalan: 09:30 (Toshkent vaqti).",
     expr: "⚙️ Cron ifodani yuboring, masalan: 0 9 * * 1-5\n(daqiqa soat kun oy hafta-kuni, Toshkent vaqti)",
   };
@@ -664,6 +704,8 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
         return update({ notify: job.notify === false }, job.notify === false ? "Xabarlar yoqildi" : "Xabarlar o'chirildi");
       case "method":
         return update({ method: job.method === "GET" ? "POST" : "GET" }, "Saqlandi");
+      case "timeout":
+        return update({ timeout: otherTimeout(job) }, `Kutish vaqti: ${otherTimeout(job)} soniya`);
       case "run": {
         if (job.blocked) return ctx.answer({ text: "Bu ishni bot admini bloklagan.", show_alert: true });
         if (!takeManualRun(userId)) return ctx.answer(COOLDOWN_ANSWER);
@@ -704,6 +746,7 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
       case "title":
       case "url":
       case "body":
+      case "headers":
         states.set(userId, { type: action, target: arg, ...(isDraft ? { url: states.get(userId).url } : {}) });
         await ctx.answer().catch(() => {});
         return ctx.reply(`${PROMPTS[action]}\nBekor qilish: /cancel`);

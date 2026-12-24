@@ -6,7 +6,7 @@ const { BotConstructor } = require("../bot-constructor");
 const registerCronJob = require("../bots/cron-job");
 const { registerAdminPanel } = require("../bots/admin-panel");
 const { describe, minGapMinutes, nextRun, parseCron } = require("../bots/cron-job/schedule");
-const { isPublicAddress, parseTargetUrl, runRequest, send } = require("../bots/cron-job/request");
+const { isPublicAddress, parseHeaders, parseTargetUrl, runRequest, send } = require("../bots/cron-job/request");
 const { BOT_TYPES } = require("../bots/generated-file");
 const { getBillingSettings } = require("../billing");
 
@@ -80,7 +80,13 @@ function setup() {
   const state = { result: OK, requests: [] };
   const controls = registerCronJob(bot, {
     doc, ...db,
-    request: async (target) => { state.requests.push(target); return state.result; },
+    encryptSecret: (text) => Buffer.from(text).toString("base64"),
+    decryptSecret: (text) => Buffer.from(text, "base64").toString(),
+    request: async (target, options) => {
+      state.requests.push(target);
+      state.options = options;
+      return state.result;
+    },
   });
   bot.templateControls = controls;
   registerAdminPanel(bot, {
@@ -349,6 +355,39 @@ test("a link can be tested before the job is saved", async () => {
   await s.say("https://example.com", 701);
   await s.press("cr:test:new", 701);
   assert.match(s.last("editMessageText").text, /❌ <b>HTTP 500<\/b> · 20 ms/);
+});
+
+test("headers are validated and never follow a redirect to another site", async () => {
+  assert.deepEqual(parseHeaders("Authorization: Bearer a:b\nX-Key: 1"), { authorization: "Bearer a:b", "x-key": "1" });
+  for (const bad of ["", "nope", "X:", "Host: a.com", "Content-Length: 5", "Proxy-Auth: 1", "Bad Name: 1", "X-A: салом",
+    Array.from({ length: 11 }, (_, i) => `X-${i}: 1`).join("\n")]) {
+    assert.throws(() => parseHeaders(bad), undefined, bad);
+  }
+  const seen = [];
+  const replies = [{ status: 302, location: "/same" }, { status: 302, location: "https://other.example/" }, { status: 200, body: "" }];
+  await runRequest({ url: "https://site.example", headers: { authorization: "k" } }, {
+    resolve: async () => ["8.8.8.8"],
+    transport: async (url, _ip, { headers }) => { seen.push([url.host, headers.authorization]); return replies.shift(); },
+  });
+  assert.deepEqual(seen, [["site.example", "k"], ["site.example", "k"], ["other.example", undefined]]);
+});
+
+test("job headers are stored encrypted, hidden, and sent with the chosen timeout", async () => {
+  const s = setup();
+  const job = await s.create();
+  await s.press(`cr:headers:${job._id}`);
+  await s.say("Authorization: Bearer topsecret");
+  assert.ok(s.calls.some((call) => call.method === "deleteMessage"));
+  assert.match(s.last("sendMessage").text, /authorization/);
+  await s.press(`cr:timeout:${job._id}`);
+  const saved = await s.runDue(job);
+  assert.doesNotMatch(JSON.stringify([saved, s.calls]), /topsecret/);
+  assert.deepEqual(s.state.requests[0].headers, { authorization: "Bearer topsecret" });
+  assert.equal(s.state.options.timeoutMs, 30_000);
+  await s.press(`cr:headers:${job._id}`);
+  await s.say("-");
+  await s.runDue(job);
+  assert.deepEqual(s.state.requests[1].headers, {});
 });
 
 test("bot logo replaces the clock in messages and the admin button", async () => {

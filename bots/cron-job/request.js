@@ -16,6 +16,13 @@ const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
 const MAX_BODY_BYTES = 2048;
 const MAX_URL_LENGTH = 1000;
+const MAX_HEADERS = 10;
+const MAX_HEADERS_LENGTH = 2000;
+// Ulanishning o'ziga ta'sir qiladigan headerlar foydalanuvchidan olinmaydi.
+const FORBIDDEN_HEADERS = new Set([
+  "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade",
+  "te", "trailer", "expect", "accept-encoding",
+]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const blockedV4 = new net.BlockList();
@@ -65,6 +72,33 @@ function parseTargetUrl(input) {
   return url;
 }
 
+/** «Nomi: qiymati» qatorlarini { nomi: qiymati } ga aylantiradi. */
+function parseHeaders(input) {
+  const text = String(input || "").trim();
+  if (text.length > MAX_HEADERS_LENGTH) throw new Error(`Headerlar ${MAX_HEADERS_LENGTH} belgidan oshmasin.`);
+  const headers = {};
+  for (const line of text.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
+    const split = line.indexOf(":");
+    const name = line.slice(0, Math.max(0, split)).trim().toLowerCase();
+    const value = line.slice(split + 1).trim();
+    if (!name || !value) throw new Error("Har bir qator «Nomi: qiymati» ko'rinishida bo'lsin.");
+    if (FORBIDDEN_HEADERS.has(name) || name.startsWith("proxy-")) {
+      throw new Error(`«${name}» headerini o'zgartirib bo'lmaydi.`);
+    }
+    try {
+      http.validateHeaderName(name);
+      http.validateHeaderValue(name, value);
+    } catch {
+      throw new Error(`«${name.slice(0, 40)}» headerida ruxsat etilmagan belgi bor.`);
+    }
+    headers[name] = value;
+  }
+  const count = Object.keys(headers).length;
+  if (!count) throw new Error("Kamida bitta header yuboring.");
+  if (count > MAX_HEADERS) throw new Error(`Ko'pi bilan ${MAX_HEADERS} ta header qo'shish mumkin.`);
+  return headers;
+}
+
 const hostOf = (url) => url.hostname.replace(/^\[|\]$/g, "");
 
 // Alohida resolver: dns.lookup umumiy threadpool'ni band qilib,
@@ -89,7 +123,7 @@ async function pickAddress(url, resolve) {
   return addresses[0];
 }
 
-function send(url, address, { method, body, signal }) {
+function send(url, address, { method, body, headers, signal }) {
   return new Promise((resolve, reject) => {
     const payload = method === "POST" ? Buffer.from(body || "") : null;
     const family = net.isIP(address);
@@ -101,15 +135,16 @@ function send(url, address, { method, body, signal }) {
         ? callback(null, [{ address, family }])
         : callback(null, address, family),
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; CronJobBot/1.0)",
-        Accept: "*/*",
-        "Accept-Encoding": "identity",
+        "user-agent": "Mozilla/5.0 (compatible; CronJobBot/1.0)",
+        accept: "*/*",
+        "accept-encoding": "identity",
         ...(payload
           ? {
-              "Content-Type": isJson(body) ? "application/json" : "application/x-www-form-urlencoded",
-              "Content-Length": payload.length,
+              "content-type": isJson(body) ? "application/json" : "application/x-www-form-urlencoded",
+              "content-length": payload.length,
             }
           : {}),
+        ...headers,
       },
     }, (response) => {
       const chunks = [];
@@ -158,7 +193,7 @@ function describeError(error) {
  * So'rovni bajaradi va hech qachon xato otmaydi:
  * { ok, status, ms, error, body }. Butun ish (DNS, redirectlar) timeoutMs ichida.
  */
-async function runRequest({ url, method = "GET", body = "" }, options = {}) {
+async function runRequest({ url, method = "GET", body = "", headers = {} }, options = {}) {
   const { timeoutMs = TIMEOUT_MS, signal, resolve = resolveHost, transport = send } = options;
   const startedAt = Date.now();
   const deadline = new AbortController();
@@ -176,15 +211,19 @@ async function runRequest({ url, method = "GET", body = "" }, options = {}) {
   const follow = async () => {
     let target = parseTargetUrl(url);
     let currentMethod = method;
+    let currentHeaders = headers;
     for (let hop = 0; ; hop++) {
       const address = await pickAddress(target, resolve);
       deadline.signal.throwIfAborted();
       const response = await transport(target, address, {
-        method: currentMethod, body, signal: deadline.signal,
+        method: currentMethod, body, headers: currentHeaders, signal: deadline.signal,
       });
       if (!REDIRECT_STATUSES.has(response.status) || !response.location) return response;
       if (hop >= MAX_REDIRECTS) throw new Error("Redirectlar juda ko'p");
-      target = parseTargetUrl(new URL(response.location, target).href);
+      const next = parseTargetUrl(new URL(response.location, target).href);
+      // Maxfiy kalit (Authorization va h.k.) boshqa saytga o'tib ketmasligi kerak.
+      if (next.origin !== target.origin) currentHeaders = {};
+      target = next;
       if (response.status <= 303) currentMethod = "GET";
     }
   };
@@ -207,4 +246,4 @@ async function runRequest({ url, method = "GET", body = "" }, options = {}) {
   }
 }
 
-module.exports = { isPublicAddress, parseTargetUrl, runRequest, send };
+module.exports = { isPublicAddress, parseHeaders, parseTargetUrl, runRequest, send };

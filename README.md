@@ -37,8 +37,9 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
 - Cron Job bot: foydalanuvchi bergan havolaga jadval bo'yicha GET yoki POST
   so'rov yuboradi (interval, har kuni belgilangan vaqtda yoki cron ifoda,
   Toshkent vaqti). Har bir ishning oxirgi 50 ta logi saqlanadi, sayt xato bersa
-  va qayta tiklansa xabar keladi, ketma-ket 25 xatodan keyin ish to'xtaydi. Bot
-  egasi `/admin` → **Cron ishlar** bo'limida barcha ishlar, loglar va limitlarni
+  va qayta tiklansa xabar keladi, ketma-ket 25 xatodan keyin ish to'xtaydi. Ish
+  egasi har bir ishga header (shifrlab saqlanadi) qo'shib, kutish vaqtini 10 yoki
+  30 soniya qilishi mumkin. Bot egasi `/admin` → **Cron ishlar** bo'limida barcha ishlar, loglar va limitlarni
   boshqaradi. Ichki tarmoq manzillariga so'rov yuborilmaydi. Render'ning bepul
   tarifida server uxlab qolsa ishlar kechikadi: `/health` manziliga tashqi
   ping sozlang yoki pullik tarifdan foydalaning.
