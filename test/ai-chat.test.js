@@ -111,7 +111,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, publicApiBaseUrl = "", background = false } = {}) {
+function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = false } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -128,6 +128,9 @@ function setup({ gemini, cloudflare, publicApiBaseUrl = "", background = false }
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
     requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
+    if (/wikimedia\.org|wikipedia\.org|openverse\.org|staticflickr\.com/.test(url)) {
+      return web ? web(url) : jsonResponse(404, {});
+    }
     if (url.includes("cbu.uz/")) {
       return jsonResponse(200, [{ Ccy: "USD", Rate: "12540.00", Date: "21.12.2026" }]);
     }
@@ -521,7 +524,7 @@ test("16:9 image request is routed and uses landscape dimensions", async () => {
     { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
     { upsert: true },
   );
-  await h.say(USER, "16:9 o'lchamda tabiat rasmini yubor");
+  await h.say(USER, "16:9 o'lchamda tabiat rasmini yasab ber");
   const sent = h.calls.find((c) => c.method === "sendPhoto");
   assert.ok(sent);
   assert.match(sent.payload.caption, /1280×720/);
@@ -1008,4 +1011,112 @@ test("AI is told not to draw ASCII art when images are disabled", async () => {
   const prompt = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
   assert.match(prompt, /yoqilmagan/);
   assert.doesNotMatch(prompt, /\[\[IMAGE:/);
+});
+
+async function searchWeb() {
+  const make = (color) => sharp(Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="${color}"/><circle cx="4" cy="4" r="3"/></svg>`,
+  )).png().toBuffer();
+  const files = { wrong: await make("#ff0000"), right: await make("#00ff00") };
+  return (url) => {
+    if (url.includes("en.wikipedia.org/w/api.php")) {
+      return jsonResponse(200, { query: { pages: { 1: {
+        index: 1, title: "GitHub", pageimage: "Wrong.png", thumbnail: { source: "https://upload.wikimedia.org/wrong.png" },
+      } } } });
+    }
+    if (url.includes("commons.wikimedia.org/w/api.php")) {
+      return jsonResponse(200, { query: { pages: { 2: {
+        index: 1, title: "File:GitHub logo.svg",
+        imageinfo: [{
+          mime: "image/svg+xml", thumburl: "https://upload.wikimedia.org/right.png",
+          descriptionurl: "https://commons.wikimedia.org/wiki/File:GitHub_logo.svg",
+          extmetadata: { Artist: { value: "<a href='x'>GitHub</a>" }, LicenseShortName: { value: "Public domain" } },
+        }],
+      } } } });
+    }
+    const file = files[url.match(/(wrong|right)\.png/)?.[1]];
+    return file ? { ok: true, status: 200, arrayBuffer: async () => file } : jsonResponse(404, {});
+  };
+}
+
+const geminiReplies = (...texts) => () =>
+  jsonResponse(200, { candidates: [{ content: { parts: [{ text: texts.length > 1 ? texts.shift() : texts[0] }] } }] });
+
+test("'yubor' finds a real picture online and sends the one the AI picked", async () => {
+  const h = setup({ web: await searchWeb(), gemini: geminiReplies("GitHub logo", "2") });
+  await addKeys(h, GOOD_KEY);
+  await enableCloudflare(h);
+  await h.say(USER, "salom github logosini rasmini yubor");
+  assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), false);
+  assert.ok(h.requests.some((r) => r.url.includes("commons.wikimedia.org") && /gsrsearch=GitHub\+logo/.test(r.url)));
+  const sent = h.calls.find((c) => c.method === "sendPhoto");
+  const { channels } = await sharp(sent.payload.photo).stats();
+  assert.ok(channels[1].mean > 200 && channels[0].mean < 60, "the green (second) candidate is sent");
+  assert.match(sent.payload.caption, /GitHub logo/);
+  assert.match(sent.payload.caption, /href="https:\/\/commons\.wikimedia\.org\/wiki\/File:GitHub_logo\.svg">Manba<\/a>: GitHub, Public domain/);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).imageCount, 1);
+});
+
+test("find verbs search the web while create verbs generate", async () => {
+  const web = await searchWeb();
+  for (const [text, searched] of [
+    ["mushuk rasmini topib ber", true],
+    ["Registon rasmini ko'rsat", true],
+    ["send me a picture of a cat", true],
+    ["github logosini yasab ber", false],
+    ["mushuk rasmini chizib yubor", false],
+  ]) {
+    const h = setup({ web });
+    await enableCloudflare(h);
+    await h.say(USER, text);
+    assert.equal(h.requests.some((r) => r.url.includes("wikipedia.org")), searched, text);
+    assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), !searched, text);
+    assert.ok(h.calls.some((c) => c.method === "sendPhoto"), text);
+  }
+  for (const text of ["Rasmdagi matnni yozib yubor", "Rasmiy xat yozib ber", "Logo qanday topiladi?"]) {
+    const h = setup({ web });
+    await addKeys(h, GOOD_KEY);
+    await h.say(USER, text);
+    assert.equal(h.calls.some((c) => c.method === "sendPhoto"), false, text);
+  }
+});
+
+test("image search reports when nothing fits instead of sending a wrong picture", async () => {
+  const h = setup({ web: await searchWeb(), gemini: geminiReplies("rare thing", "0") });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "noyob narsa rasmini topib ber");
+  assert.equal(h.calls.some((c) => c.method === "sendPhoto"), false);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /mos rasm topilmadi/);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).imageCount, undefined);
+});
+
+test("AI can request a web image with its marker and the image limit applies", async () => {
+  const h = setup({ web: await searchWeb(), gemini: geminiReplies("[[FIND_IMAGE:GitHub logo]]", "1") });
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { imageDailyLimit: 1 } }, { upsert: true });
+  await h.say(USER, "Гитхаб логосини юбор");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
+  await h.say(USER, "github logosini yubor");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /rasm limiti tugadi/);
+});
+
+test("white transparent logos get a dark background and busy search is retried", async () => {
+  const { findImage } = require("../bots/image-search");
+  const logo = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><circle cx="30" cy="30" r="20" fill="#fff"/></svg>');
+  let commonsCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url.includes("commons.wikimedia.org/w/api.php")) {
+      commonsCalls++;
+      return jsonResponse(200, commonsCalls === 1
+        ? { error: { code: "cirrussearch-too-busy-error" } }
+        : { query: { pages: { 1: { index: 1, title: "File:Logo.svg", imageinfo: [{ mime: "image/svg+xml", thumburl: "https://upload.wikimedia.org/logo.svg" }] } } } });
+    }
+    if (url.endsWith("logo.svg")) return { ok: true, status: 200, arrayBuffer: async () => logo };
+    return jsonResponse(200, {});
+  };
+  const found = await findImage(fetchImpl, "logo", (candidates) => candidates[0]);
+  assert.equal(commonsCalls, 2);
+  const { channels } = await sharp(found.image).stats();
+  assert.ok(channels[0].min < 60 && channels[0].max > 240);
 });
