@@ -553,8 +553,8 @@ test("image generation shows progress and never exposes Cloudflare errors", asyn
   );
   await h.say(USER, "Menga mushukcha rasm yasab ber");
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Rasm yaratilmoqda/.test(c.payload.text)));
-  const ownerErrorReplies = h.calls.filter((c) => c.method === "sendMessage" && /Cloudflare|Account|token|api/i.test(c.payload.text));
-  assert.equal(ownerErrorReplies.length, 0);
+  const userErrorReplies = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /Cloudflare|Account|token|api/i.test(c.payload.text));
+  assert.equal(userErrorReplies.length, 0);
 });
 
 test("AI prompt adapts tone and avoids robotic answers", async () => {
@@ -853,27 +853,27 @@ test("image requests without a subject ask what to draw", async () => {
   assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /Qanday rasm/);
 });
 
-test("FLUX is used first and SDXL only when FLUX fails", async () => {
+test("the fast model is used only when the best one fails", async () => {
   const used = [];
+  let bestWorks = false;
   const h = setup({
     cloudflare: (url) => {
-      used.push(url.includes("flux") ? "flux" : "sdxl");
-      return url.includes("flux")
+      const best = url.includes("flux-2-klein");
+      used.push(best ? "best" : "fast");
+      return best && !bestWorks
         ? jsonResponse(500, { errors: [{ message: "flux down" }] })
         : jsonResponse(200, { result: { image: "iVBORw0KGgo=" } });
     },
   });
   await enableCloudflare(h);
   await h.say(USER, "Mushuk rasmini chizib ber");
-  assert.deepEqual(used, ["flux", "flux", "sdxl"]);
-  assert.equal(h.requests.find((r) => r.url.includes("stable-diffusion")).body.num_steps, 20);
+  assert.deepEqual(used, ["best", "fast"]);
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 
   used.length = 0;
-  const ok = setup();
-  await enableCloudflare(ok);
-  await ok.say(USER, "Mushuk rasmini chizib ber");
-  assert.equal(ok.requests.filter((r) => r.url.includes("stable-diffusion")).length, 0);
+  bestWorks = true;
+  await h.say(USER, "Mushuk rasmini chizib ber");
+  assert.deepEqual(used, ["best"]);
 });
 
 test("misspelled image requests still generate an image", async () => {
@@ -1726,4 +1726,76 @@ test("new users get two answers before the required subscription is asked", asyn
   status = "member";
   await h.say(USER, "to'rtinchi");
   assert.match(last().text, /Salom!/);
+});
+
+test("a used-up image quota is explained to the user and the owner", async () => {
+  let response = jsonResponse(429, { errors: [{ code: 3036, message: "You have used up your daily free allocation of 10,000 neurons." }] });
+  const run = async () => {
+    const h = setup({ cloudflare: () => response });
+    await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } }, { upsert: true });
+    await addKeys(h, GOOD_KEY);
+    h.calls.length = 0;
+    await h.say(USER, "menga mushuk rasmini chiz");
+    await h.say(USER, "menga mushuk rasmini chiz");
+    const texts = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).map((c) => c.payload.text);
+    return { user: texts(USER).at(-1), owner: texts(OWNER).filter((text) => /Rasm yasash ishlamadi/.test(text)), h };
+  };
+  const quota = await run();
+  assert.match(quota.user, /Soat 05:00 dan keyin/);
+  assert.equal(quota.owner.length, 1);
+  assert.match(quota.owner[0], /10 000 neyron/);
+  assert.equal(quota.h.requests.filter((r) => r.url.includes("cloudflare")).length, 1, "after the first refusal nothing more is sent");
+  assert.equal((await quota.h.db.AiUsers.findOne({ _id: USER })).imageCount, undefined);
+
+  response = jsonResponse(403, { errors: [{ code: 10000, message: "Authentication error" }] });
+  assert.match((await run()).owner[0], /API token qabul qilinmadi/);
+  response = jsonResponse(500, { errors: [{ message: "boom <x>" }] });
+  assert.match((await run()).owner[0], /boom &lt;x&gt;/);
+});
+
+test("the admin panel shows the remaining images and a used-up quota pauses them until the reset", async () => {
+  let ok = true;
+  const h = setup({ cloudflare: () => (ok
+    ? jsonResponse(200, { result: { image: "iVBORw0KGgo=" } })
+    : jsonResponse(429, { errors: [{ code: 4006, message: "you have used up your daily free allocation of 10,000 neurons" }] })) });
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } }, { upsert: true });
+  await addKeys(h, GOOD_KEY);
+  const panel = async () => {
+    await h.press(OWNER, "aik:home");
+    return h.calls.filter((c) => c.method === "editMessageText" && c.payload.chat_id === OWNER).at(-1).payload;
+  };
+  const cloudflareCalls = () => h.requests.filter((r) => r.url.includes("cloudflare")).length;
+  const lastText = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text;
+  assert.match((await panel()).text, /taxminan 95 ta qoldi<\/b> \(0 ta yasaldi\)/);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.match((await panel()).text, /taxminan 94 ta qoldi<\/b> \(1 ta yasaldi\)/);
+
+  ok = false;
+  await h.say(USER, "ot rasmini chizib ber");
+  const used = cloudflareCalls();
+  await h.say(USER, "it rasmini chizib ber");
+  assert.match(lastText(), /Soat 05:00 dan keyin/);
+  assert.equal(cloudflareCalls(), used);
+  await h.say(USER, "salom");
+  assert.match(h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text, /rasm yaratish imkoniyati tugagan/);
+  const paused = await panel();
+  assert.match(paused.text, /⛔ o'chirilgan/);
+  assert.ok(paused.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "aik:imageon"));
+  assert.equal((await h.db.AiSettings.findOne({ _id: "image-usage" })).paused, true, "survives a restart");
+
+  ok = true;
+  await h.press(OWNER, "aik:imageon");
+  const photos = () => h.calls.filter((c) => c.method === "sendPhoto").length;
+  const before = photos();
+  await h.say(USER, "it rasmini chizib ber");
+  assert.equal(photos(), before + 1);
+});
+
+test("a pause from an earlier UTC day ends by itself", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } }, { upsert: true });
+  await h.db.AiSettings.updateOne({ _id: "image-usage" }, { $set: { day: "2020-01-01", neurons: 10_000, images: 96, paused: true } }, { upsert: true });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });

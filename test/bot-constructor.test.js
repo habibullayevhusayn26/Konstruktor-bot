@@ -57,7 +57,7 @@ test("the number of parallel actions is limited and an error does not block the 
     if (ctx.text === "1") throw new Error("sinov");
   });
   const running = bot.launch();
-  await tick(60);
+  for (let i = 0; i < 200 && done < 5; i++) await tick();
   assert.equal(peak, 2);
   assert.equal(done, 5);
   bot.stop();

@@ -111,6 +111,9 @@ const GROUP_RULE =
 // Majburiy obunadan oldin yangi foydalanuvchi sinab ko'radigan savollar soni.
 const FREE_TRIAL_MESSAGES = 2;
 const ANONYMOUS_ADMIN_ID = 1087968824;
+const IMAGE_PAUSED_RULE =
+  "\n\nBugungi rasm yaratish imkoniyati tugagan: foydalanuvchi rasm chizishni so'rasa, soat 05:00 dan keyin (Toshkent vaqti) qayta urinishni va " +
+  "hozircha tayyor rasm topib bera olishingni qisqa ayt. Hech qachon belgilardan (ASCII) rasm chizma va rasm chizganingni aytma.";
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
 const MEMORY_ENTRIES = 20;
@@ -120,7 +123,11 @@ const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const CLOUDFLARE_BEST_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
-const CLOUDFLARE_IMAGE_FALLBACK_MODEL = "@cf/stabilityai/stable-diffusion-xl-base-1.0";
+// Bepul kunlik kvota (UTC kuni bo'yicha) va rasm narxi, neyronlarda.
+// Manba: developers.cloudflare.com/workers-ai/platform/pricing
+const DAILY_NEURONS = 10_000;
+const NEURONS_PER_IMAGE = 104.2;
+const FAST_MODEL_NEURONS = 96; // 4 ta 512x512 bo'lak va 8 qadam
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const STREAM_TIMEOUT_MS = 120_000;
@@ -263,6 +270,13 @@ class GeminiError extends Error {
     this.reason = reason;
     this.kind = kind; // rate | invalid | retry | model | fatal | blocked
   }
+}
+
+/** Boshqa model yoki qayta urinish yordam bermaydigan Cloudflare xatosi. */
+function imageProblem(status, detail) {
+  if (/daily free allocation|neurons/i.test(detail)) return "quota";
+  if (status === 401 || status === 403) return "auth";
+  return null;
 }
 
 function classifyGeminiError(status, body) {
@@ -1024,7 +1038,8 @@ function registerAiChat(bot, {
       return;
     }
 
-    const imageReady = isImageReady(settings);
+    const imagesOff = isImageReady(settings) && await imagesPaused();
+    const imageReady = isImageReady(settings) && !imagesOff;
     const stickers = systemPromptOverride || inGroup ? new Map() : readyStickers(settings.stickerSet);
     const sinceSticker = answersSinceSticker.get(userId) ?? STICKER_EVERY_ANSWERS;
     const stickerAllowed = stickers.size > 0 && sinceSticker >= STICKER_EVERY_ANSWERS;
@@ -1072,7 +1087,7 @@ function registerAiChat(bot, {
           contents,
           memories,
           systemPromptOverride ||
-            `${settings.systemPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}${SEARCH_RULE}${chatExtras}${chatContext}`,
+            `${settings.systemPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : imagesOff ? IMAGE_PAUSED_RULE : IMAGE_OFF_RULE}${SEARCH_RULE}${chatExtras}${chatContext}`,
           onText(),
         );
         const searchQuery = canSearch && SEARCH_MARKER.exec(result.text)?.[1].replace(/\s+/g, " ").trim().slice(0, 200);
@@ -1266,6 +1281,25 @@ function registerAiChat(bot, {
     return { width: round(1024 * Math.sqrt(ratio)), height: round(1024 / Math.sqrt(ratio)) };
   }
 
+  /* Kunlik rasm zaxirasi: Cloudflare qoldiqni aytmaydi, shuning uchun bot o'zi hisoblaydi. */
+  let imageUsage = null;
+  async function getImageUsage() {
+    imageUsage ||= (await AiSettings.findOne({ _id: "image-usage" })) || {};
+    const day = new Date().toISOString().slice(0, 10);
+    if (imageUsage.day !== day) imageUsage = { day, neurons: 0, images: 0, paused: false };
+    return imageUsage;
+  }
+  async function saveImageUsage(changes) {
+    const { _id, ...usage } = Object.assign(await getImageUsage(), changes);
+    await AiSettings.updateOne({ _id: "image-usage" }, { $set: usage }, { upsert: true })
+      .catch((error) => console.error(`@${doc.username} rasm hisobi saqlanmadi:`, error.message));
+  }
+  async function countImage(neurons) {
+    const usage = await getImageUsage();
+    await saveImageUsage({ neurons: usage.neurons + neurons, images: usage.images + 1 });
+  }
+  const imagesPaused = async () => (await getImageUsage()).paused;
+
   async function generateCloudflareImage(prompt, size = null) {
     const settings = await getSettings();
     if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
@@ -1289,7 +1323,9 @@ function registerAiChat(bot, {
       if (!response.ok) {
         let detail = "";
         try { detail = JSON.stringify(await response.json()); } catch {}
-        throw new Error(`Cloudflare rasm xatosi (${response.status}) ${detail}`.slice(0, 500));
+        const error = new Error(`Cloudflare rasm xatosi (${response.status}) ${detail}`.slice(0, 500));
+        error.imageProblem = imageProblem(response.status, detail);
+        throw error;
       }
       if (/^image\//i.test(contentType) && typeof response.arrayBuffer === "function") {
         return Buffer.from(await response.arrayBuffer());
@@ -1309,17 +1345,20 @@ function registerAiChat(bot, {
     form.append("width", String(native.width));
     form.append("height", String(native.height));
     const attempts = [
-      [CLOUDFLARE_BEST_IMAGE_MODEL, form],
-      [CLOUDFLARE_IMAGE_MODEL, { prompt, steps: 8 }],
-      [CLOUDFLARE_IMAGE_FALLBACK_MODEL, { prompt, num_steps: 20 }],
+      [CLOUDFLARE_BEST_IMAGE_MODEL, form, NEURONS_PER_IMAGE * Math.max(1, native.width * native.height / 1024 ** 2)],
+      [CLOUDFLARE_IMAGE_MODEL, { prompt, steps: 8 }, FAST_MODEL_NEURONS],
     ];
     let lastError;
-    for (const [model, payload] of attempts) {
+    for (const [model, payload, neurons] of attempts) {
       try {
-        return await runModel(model, payload);
+        const image = await runModel(model, payload);
+        await countImage(neurons);
+        return image;
       } catch (error) {
         lastError = error;
         console.error(`Rasm modeli ishlamadi (${model}):`, error.message);
+        // Kvota va token hamma model uchun umumiy: qolganlarini sinash behuda.
+        if (error.imageProblem) break;
       }
     }
     throw lastError;
@@ -1503,8 +1542,15 @@ function registerAiChat(bot, {
   }
 
   /* ---------- Admin: AI sozlamalari ---------- */
+  function imageUsageText(usage) {
+    if (usage.paused) return `🖼 Rasm yasash: <b>⛔ o'chirilgan</b>, kunlik limit tugadi (${usage.images} ta yasaldi). Soat 05:00 da o'zi yoqiladi\n`;
+    const left = Math.max(0, Math.floor((DAILY_NEURONS - usage.neurons) / NEURONS_PER_IMAGE));
+    return `🖼 Bugungi rasm zaxirasi: <b>${left ? `taxminan ${left} ta qoldi` : "bepul qismi tugadi"}</b> (${usage.images} ta yasaldi)\n`;
+  }
+
   async function aiPanel() {
     const settings = await getSettings();
+    const imageUsageNow = isImageReady(settings) ? await getImageUsage() : null;
     const keys = await AiKeys.find({}).toArray();
     const now = Date.now();
     const active = keys.filter((key) => key.active).length;
@@ -1518,6 +1564,7 @@ function registerAiChat(bot, {
       `🎨 Rasm kunlik limiti: <b>${settings.imageDailyLimit ? `${settings.imageDailyLimit} ta rasm` : "cheksiz"}</b>\n` +
       `📝 Tizim ko'rsatmasi: <b>${{ default: "standart", custom: "maxsus", off: "o'chirilgan" }[settings.promptMode]}</b>\n` +
       `☁️ Cloudflare rasm generatsiyasi: <b>${settings.cloudflareAccountId && settings.cloudflareApiToken ? "sozlangan" : "sozlanmagan"}</b>\n` +
+      (imageUsageNow ? imageUsageText(imageUsageNow) : "") +
       `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
       (keys.length ? "" : "\n\n⚠️ Bot ishlashi uchun kamida bitta Gemini API token qo'shing.");
     return {
@@ -1541,6 +1588,7 @@ function registerAiChat(bot, {
             { text: "🎨 Cloudflare rasm", callback_data: "aik:cf" },
             { text: `🎭 Stikerlar: ${settings.stickerSet ? "yoqiq" : "o'chiq"}`, callback_data: "aik:stickers" },
           ],
+          ...(imageUsageNow?.paused ? [[{ text: "🔄 Rasm yasashni yoqish", callback_data: "aik:imageon" }]] : []),
           ...(plus ? [[{ text: `⭐ ${PLUS_NAME} tarifi`, callback_data: "aik:plus" }]] : []),
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
@@ -2135,6 +2183,11 @@ function registerAiChat(bot, {
         );
         return;
       }
+      case "imageon":
+        await saveImageUsage({ paused: false });
+        await ctx.answer({ text: "Yoqildi. Limit hali tugagan bo'lsa, yana o'zi o'chadi.", show_alert: true });
+        await show(await aiPanel());
+        return;
       case "cf": {
         await ctx.answer();
         states.set(ctx.from.id, { type: "cf-account" });
@@ -2389,6 +2442,8 @@ function registerAiChat(bot, {
         return;
       }
       states.delete(ctx.from.id);
+      // Boshqa akkauntning kvotasi ham alohida.
+      if (text !== (await getSettings()).cloudflareAccountId) await saveImageUsage({ neurons: 0, images: 0, paused: false });
       await saveSettings({ cloudflareAccountId: text });
       states.set(ctx.from.id, { type: "cf-token", cfAccountId: text });
       await ctx.reply(
@@ -2672,7 +2727,7 @@ function registerAiChat(bot, {
         await closeProgress();
         await ctx.reply(
           "🔎 Internetdan mos rasm topilmadi. Aniqroq yozib ko'ring" +
-            (isImageReady(settings) ? " yoki «... rasmini yasab ber» desangiz, o'zim yasab beraman." : "."),
+            (isImageReady(settings) && !await imagesPaused() ? " yoki «... rasmini yasab ber» desangiz, o'zim yasab beraman." : "."),
         );
         return;
       }
@@ -2698,9 +2753,35 @@ function registerAiChat(bot, {
     }
   }
 
+  const IMAGES_PAUSED_TEXT =
+    "🎨 Botning bugungi rasm yasash imkoniyati tugadi. Soat 05:00 dan keyin (Toshkent vaqti) qayta urinib ko'ring.\n\n" +
+    "Hozircha tayyor rasm topib bera olaman, masalan: «mushuk rasmini topib ber».";
+  let lastImageAlert = 0;
+  /** Egasi sababni loglarsiz bilsin; soatiga ko'pi bilan bitta xabar. */
+  async function alertImageFailure(error) {
+    if (error.imageProblem === "quota") {
+      if (await imagesPaused()) return; // egasiga allaqachon aytilgan
+      await saveImageUsage({ paused: true });
+    } else {
+      if (Date.now() - lastImageAlert < 60 * 60_000) return;
+      lastImageAlert = Date.now();
+    }
+    const reason = {
+      quota: "Cloudflare'ning kunlik bepul limiti (10 000 neyron) tugadi. Rasm yasash o'chirildi va soat 05:00 da (Toshkent) o'zi yoqiladi. " +
+        "Uzluksiz ishlashi uchun Cloudflare'da Workers Paid tarifini yoqing, so'ng AI sozlamalarida «Rasm yasashni yoqish»ni bosing.",
+      auth: "Cloudflare Account ID yoki API token qabul qilinmadi. Token o'chirilmaganini va Workers AI ruxsati borligini tekshiring, " +
+        "kerak bo'lsa AI sozlamalarida yangisini kiriting.",
+    }[error.imageProblem] || `Xato matni:\n<code>${esc(String(error.message).slice(0, 400))}</code>`;
+    await bot.sendMessage(ownerId, `⚠️ <b>Rasm yasash ishlamadi</b>\n\n${reason}`, html()).catch(() => {});
+  }
+
   /** englishPrompt — AI suhbati tayyorlagan prompt; bo'lsa qayta tarjima qilinmaydi. */
   async function handleImageRequest(ctx, text, settings, englishPrompt = "") {
     await trackAiUser(ctx);
+    if (await imagesPaused()) {
+      await ctx.reply(IMAGES_PAUSED_TEXT);
+      return;
+    }
     const requestedSize = parseRequestedImageSize(text) || parseRequestedAspectRatio(text);
     const request = removeImageSizeFromPrompt(text, requestedSize) || text;
     const subject = englishPrompt || extractImageSubject(fixImageTypos(request));
@@ -2749,7 +2830,10 @@ function registerAiChat(bot, {
       clearInterval(progressTimer);
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
       console.error("Cloudflare rasm xatosi:", error.message);
-      await ctx.reply("🎨 Rasm yaratib bo'lmadi. Iltimos, bir ozdan so'ng qayta urinib ko'ring.");
+      await ctx.reply(error.imageProblem === "quota"
+        ? IMAGES_PAUSED_TEXT
+        : "🎨 Rasm yaratib bo'lmadi. Iltimos, bir ozdan so'ng qayta urinib ko'ring.");
+      await alertImageFailure(error);
     }
   }
 
