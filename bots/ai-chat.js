@@ -706,6 +706,35 @@ function registerAiChat(bot, {
     });
   }
 
+  /* ---------- Doimiy pastki tugmalar ---------- */
+  const MENU_VERSION = 1; // tugmalar o'zgarsa oshiriladi: hammaga bir marta qayta yuboriladi
+  const bottomMenu = {
+    keyboard: [[
+      { text: "🆕 Yangi chat", style: "primary" },
+      ...(plus ? [{ text: "⭐ AI Plus", style: "success" }] : []),
+    ]],
+    resize_keyboard: true,
+    is_persistent: true,
+    input_field_placeholder: "Savolingizni yozing",
+  };
+  // Premium emoji ikonka bo'lganda Telegram matnni emojisiz qaytaradi, shuning uchun ikkalasi ham taniladi.
+  bot.use(async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.message?.text) return;
+    const label = /^(?:🆕\s*)?yangi chat$/i.test(ctx.message.text.trim())
+      ? "/new"
+      : plus && /^(?:⭐\uFE0F?\s*)?ai plus$/i.test(ctx.message.text.trim()) ? "/plus" : "";
+    if (label) ctx.text = ctx.message.text = label;
+  });
+
+  async function sendBottomMenu(ctx) {
+    try {
+      await ctx.reply("👇 Tezkor tugmalar pastda, istalgan payt bosing.", { reply_markup: bottomMenu });
+      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { menuVersion: MENU_VERSION } });
+    } catch (error) {
+      console.error(`@${doc.username} pastki tugmalar yuborilmadi:`, error.message);
+    }
+  }
+
   /** Rich Message (sarlavha, jadval); Telegram qabul qilmasa, oddiy matn yuboriladi. */
   async function sendRich(ctx, richHtml, plainText, reply_markup) {
     try {
@@ -1190,6 +1219,8 @@ function registerAiChat(bot, {
     ]);
     const today = tashkentDay();
     const user = storedUser || {};
+    // Eski foydalanuvchilar /start bosmasdan ham tugmalarni bir marta oladi; javob buni kutmaydi.
+    if (!inGroup && user.menuVersion !== MENU_VERSION) sendBottomMenu(ctx);
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
     const dailyLimit = userLimit(settings.dailyLimit, user, INVITE_BONUS_REQUESTS);
     const overLimit = dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId;
@@ -1970,6 +2001,7 @@ function registerAiChat(bot, {
         [inviteButton],
       ] } },
     );
+    await sendBottomMenu(ctx);
   });
 
   bot.command("taklif", async (ctx) => {
@@ -2050,7 +2082,10 @@ function registerAiChat(bot, {
     states.delete(ctx.from?.id);
     if (inFlight.has(ctx.from.id)) resetWhileBusy.add(ctx.from.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
-    await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
+    await ctx.reply(
+      "🆕 Yangi suhbat boshlandi. Savolingizni yozing.",
+      ctx.chat?.type === "private" ? { reply_markup: bottomMenu } : {},
+    );
   });
 
   async function saveUserMemory(ctx, rawText) {

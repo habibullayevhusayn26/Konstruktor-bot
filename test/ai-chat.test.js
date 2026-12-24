@@ -146,6 +146,9 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
   return { bot, calls, requests, db, controls, say, press, sendMedia };
 }
 
+// Bir marta yuboriladigan "pastki tugmalar" xabari.
+const isMenu = (call) => /^👇 Tezkor tugmalar/.test(call.payload.text || "");
+
 async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
   await h.say(OWNER, text);
@@ -611,7 +614,7 @@ test("the user API section is gone, also from welcome texts saved earlier", asyn
   }
   h.bot.config = { welcome: "👋 Salom!\n🔑 Shaxsiy API kaliti: /api\n🆕 Yangi suhbat: /new" };
   await h.say(USER, "/start");
-  assert.equal(last(), "👋 Salom!\n🆕 Yangi suhbat: /new");
+  assert.equal(h.calls.filter((c) => c.method === "sendMessage" && !isMenu(c)).at(-1).payload.text, "👋 Salom!\n🆕 Yangi suhbat: /new");
   await h.press(OWNER, "aik:home");
   const panel = h.calls.filter((c) => c.payload.reply_markup?.inline_keyboard).at(-1).payload;
   assert.doesNotMatch(JSON.stringify(panel), /apiquota|kvotasi/);
@@ -735,7 +738,7 @@ test("changing facts are looked up on the web before answering", async () => {
   assert.match(second.systemInstruction.parts[0].text, /Bugungi sana: \d{4}[\s\S]*holatiga ko'ra» deb yozma/);
   assert.match(second.contents.at(-1).parts[0].text, /PSG won their second title\.[\s\S]*2026-05-30: PSG win again & celebrate/);
   assert.doesNotMatch(second.contents.at(-1).parts[0].text, /Eslatma/);
-  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
   assert.deepEqual(sent.map((c) => c.payload.text), ["PSJ 2 marta yutgan: 2025 va 2026."]);
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.equal(user.tokens, 20);
@@ -1114,7 +1117,7 @@ test("answers appear while being written and end as one complete message", async
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "O'zbekiston haqida gapir");
   assert.ok(h.requests.some((r) => r.url.includes(":streamGenerateContent?alt=sse")));
-  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
   assert.equal(sent.length, 1);
   assert.match(sent[0].payload.text, /^Oʻzbekiston haqida.* …$/);
   const final = h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text;
@@ -1711,7 +1714,7 @@ test("new users get two answers before the required subscription is asked", asyn
   require("../bots/admin-panel").registerSubscriptionGate(h.bot, {
     doc: { _id: 1, ownerId: OWNER, type: "ai-chat", username: "ai_bot" }, Subs: fakeCollection(), freeAccess: h.controls.freeAccess,
   });
-  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c)).at(-1).payload;
   await h.say(USER, "/start");
   assert.match(last().text, /Assalomu alaykum/);
   for (const question of ["birinchi", "ikkinchi"]) {
@@ -2022,7 +2025,7 @@ test("invite button goes under the last part of a long answer, under images, and
   assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 4, "group answers are not counted");
   h.calls.length = 0;
   await h.say(USER, "salom");
-  const parts = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  const parts = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
   assert.ok(parts.length > 1);
   assert.deepEqual(parts.map((c) => Boolean(c.payload.reply_markup)), parts.map((_c, i) => i === parts.length - 1));
   await set(9);
@@ -2098,4 +2101,38 @@ test("image bonus is spent only after the daily image limit", async () => {
   }
   assert.deepEqual(left, [1, 0, 0]);
   assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 2);
+});
+
+test("permanent bottom buttons are colored, sent once and work with or without the emoji", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const menus = () => h.calls.filter((c) => isMenu(c) && c.payload.chat_id === USER);
+  await h.say(USER, "salom");
+  await h.say(USER, "yana salom");
+  assert.equal(menus().length, 1, "existing users get the buttons once without /start");
+  const markup = menus()[0].payload.reply_markup;
+  assert.equal(markup.is_persistent, true);
+  assert.deepEqual(markup.keyboard, [[
+    { text: "🆕 Yangi chat", style: "primary" }, { text: "⭐ AI Plus", style: "success" },
+  ]]);
+  const { decoratePayload } = require("../bots/premium-emojis");
+  const shown = decoratePayload("sendMessage", { text: "x", reply_markup: markup }, { onReplyLabel() {} }).reply_markup.keyboard[0];
+  assert.deepEqual(shown.map((b) => [b.text, b.style, Boolean(b.icon_custom_emoji_id)]), [["Yangi chat", "primary", true], ["AI Plus", "success", true]]);
+
+  const asked = () => h.requests.filter((r) => r.url.includes("generateContent")).length;
+  const before = asked();
+  for (const label of ["🆕 Yangi chat", "Yangi chat"]) {
+    await h.db.AiUsers.updateOne({ _id: USER }, { $set: { history: [{ role: "user", text: "eski" }] } });
+    await h.say(USER, label);
+    assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
+  }
+  for (const label of ["⭐ AI Plus", "AI Plus"]) {
+    h.calls.length = 0;
+    await h.say(USER, label);
+    assert.ok(h.calls.some((c) => c.method === "sendRichMessage" && /Astra Plus/.test(c.payload.rich_message.html)));
+  }
+  assert.equal(asked(), before, "buttons are not sent to the AI");
+  h.calls.length = 0;
+  await groupMessage(h, "/ai salom");
+  assert.equal(h.calls.some((c) => c.payload.reply_markup?.keyboard), false);
 });
