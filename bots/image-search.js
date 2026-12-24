@@ -16,6 +16,7 @@ const DEFAULT_COOLDOWN_MS = 60_000;
 const RETRY_DELAY_MS = 1500;
 // Rasm faqat shu ishonchli serverlardan yuklanadi.
 const IMAGE_HOSTS = new Set([
+  "commons.wikimedia.org",
   "upload.wikimedia.org",
   "thumb.wikimedia.org",
   "live.staticflickr.com",
@@ -49,14 +50,50 @@ async function getJson(fetchImpl, provider, url, retry = true) {
 const sortedPages = (data) =>
   Object.values(data?.query?.pages || {}).sort((left, right) => left.index - right.index);
 
+// "ChatGPT logo" deb qidirilsa Wikipedia ChatGPT sahifasini bermay, Copilot va
+// Gemini'ni qaytaradi. Shuning uchun bunday so'zlarsiz, faqat nom qidiriladi.
+const PICTURE_WORDS = /(?<![\p{L}])(?:logos?|logotype|icons?|pictures?|photos?|images?)(?![\p{L}])/giu;
+const subjectOf = (query) => query.replace(PICTURE_WORDS, " ").replace(/\s+/g, " ").trim() || query;
+const wantsLogo = (query) => /(?<![\p{L}])(?:logos?|logotype|icons?)(?![\p{L}])/iu.test(query);
+
+/** Brendning Wikidata'da qayd etilgan amaldagi rasmiy logosi (P154). */
+async function searchWikidataLogo(fetchImpl, query) {
+  const api = "https://www.wikidata.org/w/api.php?";
+  const search = await getJson(fetchImpl, "wikidata", api + new URLSearchParams({
+    action: "wbsearchentities", format: "json", language: "en", type: "item", limit: "5", search: subjectOf(query),
+  }));
+  const items = search?.search || [];
+  if (!items.length) return [];
+  const data = await getJson(fetchImpl, "wikidata", api + new URLSearchParams({
+    action: "wbgetentities", format: "json", props: "claims", ids: items.map((item) => item.id).join("|"),
+  }));
+  return items.flatMap((item) => {
+    const logos = (data?.entities?.[item.id]?.claims?.P154 || [])
+      .filter((claim) => claim.rank !== "deprecated" && typeof claim.mainsnak?.datavalue?.value === "string");
+    // Eski logolarda "tugash sanasi" (P582) bo'ladi.
+    const current = logos.find((claim) => claim.rank === "preferred") ||
+      logos.find((claim) => !claim.qualifiers?.P582) || logos[0];
+    if (!current) return [];
+    const file = encodeURIComponent(current.mainsnak.datavalue.value);
+    return [{
+      title: `${item.label || subjectOf(query)} logo`,
+      url: `https://commons.wikimedia.org/wiki/Special:FilePath/${file}?width=960`,
+      pageUrl: `https://commons.wikimedia.org/wiki/File:${file}`,
+      credit: "",
+    }];
+  });
+}
+
 async function searchWikipedia(fetchImpl, query) {
   const params = new URLSearchParams({
-    action: "query", format: "json", generator: "search", gsrsearch: query, gsrlimit: "3",
+    action: "query", format: "json", generator: "search", gsrsearch: subjectOf(query), gsrlimit: "5",
     prop: "pageimages", piprop: "thumbnail|name", pilicense: "any", pithumbsize: "960",
   });
   const data = await getJson(fetchImpl, "wikipedia", `https://en.wikipedia.org/w/api.php?${params}`);
   return sortedPages(data).filter((page) => page.thumbnail?.source).map((page) => ({
     title: page.title,
+    // Tanlovchi AI uchun: sahifa nomi rasmda nima borligini har doim ham aytmaydi.
+    file: page.pageimage || "",
     url: page.thumbnail.source,
     pageUrl: `https://en.wikipedia.org/wiki/File:${encodeURIComponent(page.pageimage || page.title)}`,
     credit: "",
@@ -140,8 +177,12 @@ async function findImage(fetchImpl, query, pick) {
   });
   const sources = [
     async () => {
-      const [wiki, commons] = await settled([searchWikipedia(fetchImpl, query), searchCommons(fetchImpl, query)]);
-      const mixed = [];
+      const [logos, wiki, commons] = await settled([
+        wantsLogo(query) ? searchWikidataLogo(fetchImpl, query) : [],
+        searchWikipedia(fetchImpl, query),
+        searchCommons(fetchImpl, query),
+      ]);
+      const mixed = logos.slice(0, 2);
       for (let i = 0; i < Math.max(wiki.length, commons.length); i++) {
         mixed.push(...[wiki[i], commons[i]].filter(Boolean));
       }

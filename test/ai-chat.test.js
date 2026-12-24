@@ -128,7 +128,7 @@ function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = fa
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
     requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
-    if (/wikimedia\.org|wikipedia\.org|openverse\.org|staticflickr\.com/.test(url)) {
+    if (/wikimedia\.org|wikipedia\.org|wikidata\.org|openverse\.org|staticflickr\.com/.test(url)) {
       return web ? web(url) : jsonResponse(404, {});
     }
     if (url.includes("cbu.uz/")) {
@@ -1071,7 +1071,8 @@ test("find verbs search the web while create verbs generate", async () => {
     await h.say(USER, text);
     assert.equal(h.requests.some((r) => r.url.includes("wikipedia.org")), searched, text);
     assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), !searched, text);
-    assert.ok(h.calls.some((c) => c.method === "sendPhoto"), text);
+    // Gemini'siz nomi mos kelmagan rasm yuborilmaydi.
+    assert.equal(h.calls.some((c) => c.method === "sendPhoto"), !searched, text);
   }
   for (const text of ["Rasmdagi matnni yozib yubor", "Rasmiy xat yozib ber", "Logo qanday topiladi?"]) {
     const h = setup({ web });
@@ -1119,4 +1120,27 @@ test("white transparent logos get a dark background and busy search is retried",
   assert.equal(commonsCalls, 2);
   const { channels } = await sharp(found.image).stats();
   assert.ok(channels[0].min < 60 && channels[0].max > 240);
+});
+
+test("ChatGPT logo search uses the official current logo and drops the word 'logo' for Wikipedia", async () => {
+  const { findImage } = require("../bots/image-search");
+  const urls = [];
+  const claim = (value, rank, ended) => ({ rank, mainsnak: { datavalue: { value } }, ...(ended ? { qualifiers: { P582: [{}] } } : {}) });
+  const png = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="9"/></svg>')).png().toBuffer();
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    if (url.includes("wbsearchentities")) return jsonResponse(200, { search: [{ id: "Q1", label: "ChatGPT" }] });
+    if (url.includes("wbgetentities")) {
+      return jsonResponse(200, { entities: { Q1: { claims: { P154: [claim("Old.svg", "normal", true), claim("New logo.svg", "normal")] } } } });
+    }
+    if (url.includes("Special:FilePath")) return { ok: true, status: 200, arrayBuffer: async () => png };
+    return jsonResponse(200, {});
+  };
+  const found = await findImage(fetchImpl, "ChatGPT logo", (candidates) => candidates[0]);
+  assert.equal(found.title, "ChatGPT logo");
+  assert.equal(found.pageUrl, "https://commons.wikimedia.org/wiki/File:New%20logo.svg");
+  assert.ok(urls.some((url) => url.includes("en.wikipedia.org") && /gsrsearch=ChatGPT&/.test(url)));
+  urls.length = 0;
+  await findImage(fetchImpl, "white horse", () => null);
+  assert.equal(urls.some((url) => url.includes("wikidata.org")), false);
 });
