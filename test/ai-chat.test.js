@@ -129,7 +129,7 @@ function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = fa
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
     requests.push({ url, key, body: init.body instanceof FormData ? Object.fromEntries(init.body) : init.body ? JSON.parse(init.body) : null });
-    if (/wikimedia\.org|wikipedia\.org|wikidata\.org|openverse\.org|staticflickr\.com/.test(url)) {
+    if (/news\.google\.com|wikimedia\.org|wikipedia\.org|wikidata\.org|openverse\.org|staticflickr\.com/.test(url)) {
       return web ? web(url) : jsonResponse(404, {});
     }
     if (url.includes("cbu.uz/")) {
@@ -836,11 +836,51 @@ test("memory assistant numbers memories and never sends an empty answer", async 
   assert.match(last.payload.text, /Xotira yangilandi/);
 });
 
+test("changing facts are looked up on the web before answering", async () => {
+  const answers = ["[[SEARCH:PSG Champions League titles]]", "PSJ 2 marta yutgan: 2025 va 2026."];
+  const h = setup({
+    gemini: () => jsonResponse(200, {
+      candidates: [{ content: { parts: [{ text: answers.shift() }] } }], usageMetadata: { totalTokenCount: 10 },
+    }),
+    web: (url) => url.includes("news.google.com")
+      ? { ok: true, status: 200, text: async () => "<rss><item><title>PSG win again &amp; celebrate</title><pubDate>Sat, 30 May 2026 07:00:00 GMT</pubDate></item></rss>" }
+      : jsonResponse(200, { query: { pages: { 1: { index: 1, title: "2026 final", extract: "PSG won their second title." } } } }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Psg da nechta chempionlar ligasi bor");
+  const [first, second] = h.requests.filter((r) => r.url.includes("generateContent")).map((r) => r.body);
+  assert.match(first.systemInstruction.parts[0].text, /Bugungi sana: \d{4}-\d\d-\d\d/);
+  assert.match(first.contents.at(-1).parts[0].text, /avval \[\[SEARCH/);
+  assert.match(second.systemInstruction.parts[0].text, /Bugungi sana: \d{4}[\s\S]*bugungi sana holatiga ko'ra/);
+  assert.match(second.contents.at(-1).parts[0].text, /PSG won their second title\.[\s\S]*2026-05-30: PSG win again & celebrate/);
+  assert.doesNotMatch(second.contents.at(-1).parts[0].text, /Eslatma/);
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  assert.deepEqual(sent.map((c) => c.payload.text), ["PSJ 2 marta yutgan: 2025 va 2026."]);
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.equal(user.tokens, 20);
+  assert.equal(user.history[0].text, "Psg da nechta chempionlar ligasi bor");
+});
+
+test("a failed web search is reported to the model and its marker never reaches the user", async () => {
+  const h = setup({
+    gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "[[SEARCH:x]]" }] } }] }),
+    web: () => { throw new Error("offline"); },
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Hozirgi prezident kim");
+  const bodies = h.requests.filter((r) => r.url.includes("generateContent")).map((r) => r.body);
+  assert.equal(bodies.length, 2);
+  assert.match(bodies[1].contents.at(-1).parts[0].text, /Hech narsa topilmadi/);
+  const last = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text;
+  assert.doesNotMatch(last, /SEARCH/);
+});
+
 test("live search is not triggered by substrings like know/Ruby/Europe", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "Do you know Ruby or Europe history");
-  assert.equal(h.requests.some((r) => /duckduckgo|cbu\.uz/.test(r.url)), false);
+  assert.equal(h.requests.some((r) => /wikipedia|news\.google|cbu\.uz/.test(r.url)), false);
+  assert.doesNotMatch(h.requests.at(-1).body.contents.at(-1).parts[0].text, /Eslatma/);
   await h.say(USER, "Bugungi dollar kursi qancha");
   assert.ok(h.requests.some((r) => r.url.includes("cbu.uz")));
 });
