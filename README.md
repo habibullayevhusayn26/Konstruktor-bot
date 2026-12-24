@@ -11,8 +11,6 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
 
 - QR generator / scanner: standart qora-oq QR-kod yaratadi va rasm ichidagi
   QR-kodni ham o'qiydi.
-- Nakrutka / SMM bot: SMM panel API orqali xizmatlar ro'yxatini, so'mdagi
-  narxlarni, balans va cheklar orqali to'lovni hamda buyurtma holatini boshqaradi.
 - Nickname shrift generator: 17 xil Unicode variantini alohida bosiladigan,
   clipboard'ga nusxa oluvchi tugmalar bilan ko'rsatadi.
 - Kanal postiga matn qo'shish: havola, format va emoji mavjud matnni tanlangan

@@ -23,7 +23,6 @@ const { createWatermarkedImage } = require("../bots/watermark");
 const registerFileEditor = require("../bots/file-editor");
 const registerImageTextEditor = require("../bots/image-text-editor");
 const { replaceTemplateTitle } = require("../bots/image-text-editor");
-const registerSmmPanel = require("../bots/smm-panel");
 const {
   isMp3,
   mp3Filename,
@@ -37,253 +36,6 @@ const {
   removeGeneratedBotFile,
   writeGeneratedBotFile,
 } = require("../bots/generated-file");
-
-test("SMM panel start sends a visible reply keyboard", async () => {
-  const collection = {
-    createIndex: async () => "index",
-  };
-  const bot = new BotConstructor("test-token");
-  bot.config = { _id: 123456, ownerId: 77, welcome: "Nakrutka/SMM xush kelibsiz" };
-  registerSmmPanel(bot, {
-    SmmUsers: collection,
-    SmmOrders: collection,
-    SmmTopups: collection,
-    Bots: collection,
-  });
-
-  const replies = [];
-  bot.sendMessage = async (chatId, text, options) =>
-    replies.push({ chatId, text, options });
-
-  await bot.processUpdate({
-    message: {
-      chat: { id: 77, type: "private" },
-      from: { id: 77 },
-      text: "/start",
-    },
-  });
-
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0].text, "Nakrutka/SMM xush kelibsiz");
-  assert.equal(replies[0].options.reply_markup.resize_keyboard, true);
-  assert.equal(replies[0].options.reply_markup.keyboard[0][0].text, "🛒 Buyurtma berish");
-});
-
-test("SMM top-up receipt sends its Telegram file ID to admins", async () => {
-  const collection = {
-    createIndex: async () => "index",
-    insertOne: async () => ({ insertedId: "topup-1" }),
-  };
-  const bot = new BotConstructor("test-token");
-  bot.config = { _id: 123456, ownerId: 77 };
-  registerSmmPanel(bot, {
-    SmmUsers: collection,
-    SmmOrders: collection,
-    SmmTopups: collection,
-    Bots: collection,
-  });
-
-  const replies = [];
-  const apiCalls = [];
-  bot.sendMessage = async (chatId, text, options) => {
-    replies.push({ chatId, text, options });
-  };
-  bot.api = async (method, payload) => {
-    apiCalls.push({ method, payload });
-    return { message_id: 1 };
-  };
-
-  const chat = { id: 88, type: "private" };
-  const from = { id: 88 };
-  await bot.processUpdate({ message: { chat, from, text: "💳 Hisobni to‘ldirish" } });
-  await bot.processUpdate({ message: { chat, from, text: "5000" } });
-  await bot.processUpdate({
-    message: { chat, from, photo: [{ file_id: "telegram-photo-id" }] },
-  });
-
-  assert.equal(apiCalls[0].method, "sendPhoto");
-  assert.equal(apiCalls[0].payload.chat_id, 77);
-  assert.equal(apiCalls[0].payload.photo, "telegram-photo-id");
-  assert.match(replies.at(-1).text, /adminga yuborildi/);
-});
-
-test("SMM API keys map users to their separate bot balances", async () => {
-  const userDocs = new Map();
-  userDocs.set(88, { _id: 88, botId: 123456, balance: 100000 });
-  userDocs.set(99, { _id: 99, botId: 123456, balance: 100000 });
-  const orderDocs = [];
-  const users = {
-    createIndex: async () => "index",
-    findOne: async (filter) => filter.smmApiKeyHash
-      ? [...userDocs.values()].find((user) =>
-          user.botId === filter.botId && user.smmApiKeyHash === filter.smmApiKeyHash) || null
-      : userDocs.get(filter._id) || null,
-    updateOne: async (filter, update) => {
-      const exists = userDocs.has(filter._id);
-      const current = userDocs.get(filter._id) || {};
-      const next = {
-        ...current,
-        ...(exists ? {} : update.$setOnInsert),
-        ...update.$set,
-      };
-      for (const field of Object.keys(update.$unset || {})) delete next[field];
-      userDocs.set(filter._id, next);
-      return { matchedCount: 1 };
-    },
-    findOneAndUpdate: async (filter, update) => {
-      const current = userDocs.get(filter._id);
-      if (!current || current.balance < filter.balance.$gte) return null;
-      const updated = { ...current, balance: current.balance + update.$inc.balance };
-      userDocs.set(filter._id, updated);
-      return updated;
-    },
-  };
-  const orders = {
-    createIndex: async () => "index",
-    insertOne: async (order) => {
-      orderDocs.push(order);
-      return { insertedId: orderDocs.length };
-    },
-    find: (filter) => ({
-      toArray: async () => orderDocs.filter((order) =>
-        order.botId === filter.botId &&
-        order.userId === filter.userId &&
-        filter.providerOrderId.$in.includes(order.providerOrderId)),
-    }),
-  };
-  const topups = { createIndex: async () => "index" };
-  const requests = [];
-  const bot = new BotConstructor("test-token");
-  bot.config = {
-    _id: 123456,
-    ownerId: 77,
-    smmApiUrl: "https://prm4u.com/api/v2",
-    smmApiKey: "OWNER_PROVIDER_KEY",
-  };
-  const controls = registerSmmPanel(bot, {
-    SmmUsers: users,
-    SmmOrders: orders,
-    SmmTopups: topups,
-    encryptSecret: (value) => `encrypted:${value}`,
-    decryptSecret: (value) => value.replace(/^encrypted:/, ""),
-    publicApiBaseUrl: "https://bots.example",
-    fetch: async (url, options) => {
-      const params = new URLSearchParams(options.body);
-      const key = params.get("key");
-      const action = params.get("action");
-      requests.push({ url, key, action });
-      const payload = action === "services"
-        ? [{
-            service: 101,
-            name: "Provider service",
-            category: "Category",
-            rate: 0.0001,
-            min: 100,
-            max: 10000,
-          }]
-        : action === "status"
-          ? { status: "Completed", start_count: 100, remains: 0 }
-          : { order: `provider-order-${requests.filter((request) => request.action === "add").length}` };
-      return { ok: true, json: async () => payload };
-    },
-  });
-  const replies = [];
-  bot.sendMessage = async (chatId, text, options) => {
-    replies.push({ chatId, text, options });
-    return { message_id: replies.length };
-  };
-  bot.api = async () => ({ message_id: 1 });
-
-  const sendCallback = async (userId, data) => {
-    const chat = { id: userId, type: "private" };
-    await bot.processUpdate({
-      callback_query: {
-        id: `${userId}-${data}`,
-        data,
-        from: { id: userId },
-        message: { chat, message_id: 1 },
-      },
-    });
-  };
-  const sendApiInfoRequest = async (userId) => {
-    const chat = { id: userId, type: "private" };
-    await bot.processUpdate({
-      message: {
-        chat,
-        from: { id: userId },
-        text: "🌐 API ma’lumotlari",
-        message_id: 2,
-      },
-    });
-  };
-  const getApiKey = (userId) => {
-    const message = replies.filter((reply) => reply.chatId === userId).at(-1).text;
-    return message.match(/API key: (smm_[a-f\d]+)/)[1];
-  };
-
-  await sendApiInfoRequest(88);
-  assert.match(replies.at(-1).text, /https:\/\/bots\.example\/api\/smm\/123456\/v2/);
-  await sendCallback(88, "smmuserapi:generate");
-  await sendApiInfoRequest(99);
-  await sendCallback(99, "smmuserapi:generate");
-  const keyA = getApiKey(88);
-  const keyB = getApiKey(99);
-
-  assert.notEqual(keyA, keyB);
-  assert.notEqual(userDocs.get(88).smmApiKeyHash, keyA);
-  assert.notEqual(userDocs.get(99).smmApiKeyHash, keyB);
-  assert.deepEqual(await controls.handleApiRequest({ key: keyA, action: "balance" }), {
-    balance: 100000,
-    currency: "UZS",
-  });
-  assert.deepEqual(await controls.handleApiRequest({ key: keyB, action: "balance" }), {
-    balance: 100000,
-    currency: "UZS",
-  });
-
-  const catalog = await controls.handleApiRequest({ key: keyA, action: "services" });
-  assert.equal(catalog[0].service, 101);
-  const firstOrder = await controls.handleApiRequest({
-    key: keyA,
-    action: "add",
-    service: "101",
-    link: "https://example.com/a",
-    quantity: "1000",
-  });
-  const secondOrder = await controls.handleApiRequest({
-    key: keyB,
-    action: "add",
-    service: "101",
-    link: "https://example.com/b",
-    quantity: "1000",
-  });
-
-  assert.deepEqual(firstOrder, { order: "provider-order-1" });
-  assert.deepEqual(secondOrder, { order: "provider-order-2" });
-  assert.equal(userDocs.get(88).balance, 99998);
-  assert.equal(userDocs.get(99).balance, 99998);
-  assert.deepEqual(orderDocs.map((order) => order.userId), [88, 99]);
-  assert.ok(requests.filter((request) => request.action === "add")
-    .every((request) => request.url === "https://prm4u.com/api/v2" && request.key === "OWNER_PROVIDER_KEY"));
-  assert.deepEqual(await controls.handleApiRequest({
-    key: keyA,
-    action: "status",
-    order: "provider-order-1",
-  }), {
-    "provider-order-1": {
-      charge: 2,
-      start_count: 100,
-      status: "Completed",
-      remains: 0,
-      currency: "UZS",
-    },
-  });
-  assert.deepEqual(await controls.handleApiRequest({
-    key: keyB,
-    action: "status",
-    order: "provider-order-1",
-  }), { error: "Order not found." });
-});
 
 test("bot constructor dispatches messages, photos, callbacks and middleware", async () => {
   const bot = new BotConstructor("test-token");
@@ -895,6 +647,7 @@ test("billing defaults and calendar monthly due dates are correct", () => {
     enabled: true,
   });
   assert.equal(Object.hasOwn(settings.prices, "music"), false);
+  assert.equal(Object.hasOwn(settings.prices, "smm"), false);
   assert.equal(Object.hasOwn(settings.sampleBots, "music"), false);
   assert.equal(settings.sampleBots.qr, "sample_qr_bot");
   assert.equal(settings.sampleBots.watermark, "");
@@ -946,6 +699,7 @@ test("bot prepayment debits atomically and leaves bot unchanged when balance is 
     _id: 57,
     ownerId: 8,
     username: "prepaid_bot",
+    type: "qr",
     initialFeePaid: true,
     billingStatus: "suspended",
     nextBillingAt: new Date("2026-03-01T00:00:00.000Z"),
@@ -1000,6 +754,11 @@ test("bot prepayment debits atomically and leaves bot unchanged when balance is 
   assert.equal(bot.nextBillingAt.toISOString(), "2026-07-01T00:00:00.000Z");
   assert.equal(transactions[0].amount, -6000);
   assert.equal(transactions[0].months, 3);
+
+  bot.type = "smm"; // olib tashlangan tur: pul yechilmaydi
+  assert.deepEqual(await service.purchaseBotMonths(bot._id, bot.ownerId, 1, now), { status: "unavailable" });
+  assert.equal(balance, 4000);
+  bot.type = "qr";
 
   const duplicate = await service.purchaseBotMonths(
     bot._id,
@@ -1493,7 +1252,6 @@ test("subscription gate blocks non-members and lets members continue", async () 
 
 test("each bot instance gets the correct token-free JavaScript file", async () => {
   for (const [type, moduleName] of [
-    ["smm", "smm-panel"],
     ["qr", "qr-generator"],
     ["nickname", "nickname-font"],
     ["footer", "channel-footer"],
@@ -2282,66 +2040,6 @@ test("non-owner users can cancel their own User Bot input", async () => {
 
   assert.deepEqual(cancelledUsers, [90]);
   assert.deepEqual(replies, ["Amal bekor qilindi."]);
-});
-
-test("SMM API keeps the charge when the provider accepted the order", async () => {
-  const crypto = require("node:crypto");
-  const key = "smm_test_key";
-  const user = {
-    _id: 5,
-    botId: 321,
-    balance: 100000,
-    smmApiKeyHash: crypto.createHash("sha256").update(key).digest("hex"),
-  };
-  const users = {
-    createIndex: async () => "index",
-    findOne: async (filter) => (filter.smmApiKeyHash === user.smmApiKeyHash || filter._id === user._id ? { ...user } : null),
-    updateOne: async (filter, update) => {
-      if (filter._id !== user._id) return { matchedCount: 0 };
-      user.balance += update.$inc?.balance || 0;
-      return { matchedCount: 1 };
-    },
-    findOneAndUpdate: async (filter, update) => {
-      if (filter._id !== user._id || user.balance < filter.balance.$gte) return null;
-      user.balance += update.$inc.balance;
-      return { ...user };
-    },
-  };
-  let providerOrder = { order: 777 };
-  const bot = new BotConstructor("test-token");
-  bot.config = { _id: 321, ownerId: 1, smmApiUrl: "https://provider.example/api/v2", smmApiKey: "PROVIDER" };
-  bot.api = async () => ({ message_id: 1 });
-  const controls = registerSmmPanel(bot, {
-    SmmUsers: users,
-    SmmOrders: {
-      createIndex: async () => "index",
-      insertOne: async () => { throw new Error("db down"); },
-    },
-    SmmTopups: { createIndex: async () => "index" },
-    fetch: async (_url, options) => {
-      const action = new URLSearchParams(options.body).get("action");
-      const payload = action === "services"
-        ? [{ service: 1, name: "Likes", category: "IG", rate: 1, min: 10, max: 1000 }]
-        : providerOrder;
-      return { ok: true, json: async () => payload };
-    },
-  });
-  const originalError = console.error;
-  console.error = () => {};
-  try {
-    const before = user.balance;
-    const ok = await controls.handleApiRequest({ key, action: "add", service: 1, link: "https://x.com/p", quantity: 100 });
-    assert.equal(ok.order, 777);
-    assert.ok(user.balance < before, "charge must stay when the provider accepted the order");
-
-    providerOrder = {};
-    const afterFirst = user.balance;
-    const failed = await controls.handleApiRequest({ key, action: "add", service: 1, link: "https://x.com/p", quantity: 100 });
-    assert.match(failed.error, /buyurtma raqamini qaytarmadi/);
-    assert.equal(user.balance, afterFirst, "charge must be refunded when no order was created");
-  } finally {
-    console.error = originalError;
-  }
 });
 
 test("unknown callback buttons are answered instead of spinning forever", async () => {

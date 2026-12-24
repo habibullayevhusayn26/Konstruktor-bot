@@ -186,9 +186,6 @@ async function buildChild(doc) {
     Subs,
     Settings: FooterSettings,
     WatermarkProfiles,
-    SmmUsers: ConstructorDb.collection(`smm_users_${doc._id}`),
-    SmmOrders: ConstructorDb.collection(`smm_orders_${doc._id}`),
-    SmmTopups: ConstructorDb.collection(`smm_topups_${doc._id}`),
     JoinChats: ConstructorDb.collection(`join_chats_${doc._id}`),
     JoinRequests: ConstructorDb.collection(`join_requests_${doc._id}`),
     JoinSettings: ConstructorDb.collection(`join_settings_${doc._id}`),
@@ -201,9 +198,6 @@ async function buildChild(doc) {
     publicApiBaseUrl: PUBLIC_API_URL,
   });
   child.templateControls = templateControls;
-  if (typeof templateControls?.handleApiRequest === "function" && doc.type === "smm") {
-    child.handleSmmApiRequest = templateControls.handleApiRequest;
-  }
   if (typeof templateControls?.handleApiRequest === "function" && doc.type === "user-scheduler") {
     child.handleUserSchedulerApiRequest = templateControls.handleApiRequest;
   }
@@ -343,9 +337,7 @@ async function createBot(ownerId, botType, token) {
       ? { webhookSecret: crypto.randomBytes(32).toString("hex") }
       : {}),
     welcome:
-      botType === "smm"
-        ? "Nakrutka/SMM xizmatlariga buyurtma berish botiga xush kelibsiz!"
-        : botType === "qr"
+      botType === "qr"
         ? "Matn yoki havola yuboring — QR-kod yarataman. QR-kodni rasm sifatida yuborsangiz, ichidagi matnni o'qiyman."
         : botType === "nickname"
           ? "Nickname yoki matn yuboring — 17 xil bezatilgan yozuv variantini tayyorlayman."
@@ -371,16 +363,6 @@ async function createBot(ownerId, botType, token) {
       initial: billingSettings.prices[botType].initial,
       monthly: billingSettings.prices[botType].monthly,
     },
-    ...(botType === "smm"
-      ? {
-          smmApiUrl: process.env.SMM_API_URL || "",
-          smmApiKey: process.env.SMM_API_KEY || "",
-          smmUsdRate: Number(process.env.SMM_USD_RATE || 12700),
-          smmMarkupPercent: Number(process.env.SMM_MARKUP_PERCENT || 30),
-          smmCardNumber: process.env.SMM_CARD_NUMBER || "",
-          smmCardOwner: process.env.SMM_CARD_OWNER || "",
-        }
-      : {}),
     createdAt: new Date(),
   };
   await Bots.insertOne(doc);
@@ -410,43 +392,6 @@ async function broadcast(bot, coll, filter, field, text) {
     await sleep(50); // Telegram limiti: ~30 xabar/soniya
   }
   return { ok, fail };
-}
-
-async function readSmmApiBody(request) {
-  const contentType = String(request.headers["content-type"] || "")
-    .split(";", 1)[0].trim().toLowerCase();
-  if (!["application/json", "application/x-www-form-urlencoded"].includes(contentType)) {
-    const error = new Error("Content-Type JSON yoki form-urlencoded bo'lishi kerak.");
-    error.statusCode = 415;
-    throw error;
-  }
-
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 16 * 1024) {
-      const error = new Error("So'rov hajmi juda katta.");
-      error.statusCode = 413;
-      throw error;
-    }
-    chunks.push(chunk);
-  }
-
-  const raw = Buffer.concat(chunks).toString("utf8");
-  try {
-    const value = contentType === "application/json"
-      ? JSON.parse(raw)
-      : Object.fromEntries(new URLSearchParams(raw));
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("Object expected.");
-    }
-    return value;
-  } catch {
-    const error = new Error("So'rov tanasi noto'g'ri formatda.");
-    error.statusCode = 400;
-    throw error;
-  }
 }
 
 async function readUserSchedulerApiBody(request) {
@@ -658,42 +603,6 @@ async function startHealthServer(mother) {
       return;
     }
 
-    const smmApiMatch = pathname.match(/^\/api\/smm\/(\d+)\/v2$/);
-    if (smmApiMatch) {
-      if (request.method !== "POST") {
-        response.writeHead(405, { Allow: "POST" });
-        response.end();
-        return;
-      }
-      const child = children.get(Number(smmApiMatch[1]));
-      if (typeof child?.handleSmmApiRequest !== "function") {
-        response.writeHead(404, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ error: "SMM API topilmadi yoki bot ishlamayapti." }));
-        return;
-      }
-      try {
-        const params = await readSmmApiBody(request);
-        const result = await child.handleSmmApiRequest(params);
-        response.writeHead(200, {
-          "Content-Type": "application/json",
-          "Cache-Control": "no-store",
-        });
-        response.end(JSON.stringify(result));
-      } catch (error) {
-        const statusCode = error.statusCode || 500;
-        if (statusCode >= 500) {
-          console.error("SMM tashqi API xatosi:", error.message);
-        }
-        response.writeHead(statusCode, {
-          "Content-Type": "application/json",
-          "Cache-Control": "no-store",
-        });
-        response.end(JSON.stringify({
-          error: error.statusCode ? error.message : "Ichki server xatosi.",
-        }));
-      }
-      return;
-    }
     if (request.method !== "GET") {
       response.writeHead(405, { Allow: "GET" });
       response.end();
@@ -781,7 +690,15 @@ const mainMenu = (id) => [
   ]),
 ];
 
-const botPanel = (b) => [
+// Turi konstruktordan olib tashlangan eski botlar ishga tushmaydi: ular uchun
+// to'lov olinmaydi, egasi faqat o'chira oladi.
+const retiredBotPanel = (b) => [
+  `🤖 @${b.username}\nHolati: ⛔ ishlamaydi\n\n` +
+    "Bu bot turi konstruktordan olib tashlangan. Endi undan to'lov olinmaydi, botni ro'yxatdan o'chirishingiz mumkin.",
+  kb([[{ text: "🗑 O'chirish", callback_data: `del:${b._id}` }], back("my")]),
+];
+
+const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
   `🤖 @${b.username}\n` +
     `Holati: ${b.banned ? "🚫 bloklangan" : children.has(b._id) ? "✅ ishlayapti" : "⏸ to'xtagan"}\n` +
     `Turi: ${BOT_TYPES[b.type]?.label || "Noma'lum"}\n\n` +
@@ -1670,6 +1587,7 @@ async function main() {
     const bot = await getOwned(ctx, match[1]);
     if (!bot || bot.banned) return;
     states.delete(ctx.from.id);
+    if (!BOT_TYPES[bot.type]) return show(ctx, ...botPanel(bot));
     await show(
       ctx,
       `@${bot.username} uchun necha oylik to'lov qilmoqchisiz? ` +
@@ -2245,50 +2163,18 @@ async function main() {
     const b = await Bots.findOne({ _id: Number(m[1]) });
     if (!b) return;
     const subs = await Subs.countDocuments({ botId: b._id });
-    const smmButtons = b.type === "smm"
-      ? [
-          [{ text: "🌐 SMM API havolasi", callback_data: `adm_smm:url:${b._id}` }, { text: "🔑 SMM API kaliti", callback_data: `adm_smm:key:${b._id}` }],
-          [{ text: "💱 USD kursi", callback_data: `adm_smm:rate:${b._id}` }, { text: "📈 Ustama", callback_data: `adm_smm:markup:${b._id}` }],
-          [{ text: "🏦 Karta raqami", callback_data: `adm_smm:card:${b._id}` }, { text: "👤 Karta egasi", callback_data: `adm_smm:cardowner:${b._id}` }],
-        ]
-      : [];
     await show(
       ctx,
       `🤖 @${b.username}\n` +
         `Turi: ${BOT_TYPES[b.type]?.label || "Eski bot"}\n` +
         `Egasi (ID): ${b.ownerId}\nObunachilar: ${subs}\n` +
-        `Holati: ${b.banned ? "🚫 bloklangan" : "✅ faol"}` +
-        (b.type === "smm"
-          ? `\n\nSMM API: ${b.smmApiUrl ? "✅ ulangan" : "❌ ulanmagan"}\nUSD kursi: ${Number(b.smmUsdRate || 12700).toLocaleString("uz-UZ")} so'm\nUstama: ${Number(b.smmMarkupPercent || 30)}%`
-          : ""),
+        `Holati: ${b.banned ? "🚫 bloklangan" : BOT_TYPES[b.type] ? "✅ faol" : "⛔ bu tur olib tashlangan"}`,
       kb([
-        ...smmButtons,
         [{ text: b.banned ? "♻️ Blokdan chiqarish" : "🚫 Bloklash", callback_data: `adm_ban:${b._id}` }],
         [{ text: "🗑 O'chirish", callback_data: `del:${b._id}` }],
         [{ text: "👤 Egasi profilini ko'rish", callback_data: `adm_user:${b.ownerId}` }],
         back("adm_bots:0"),
       ]),
-    );
-  }, true);
-
-  cb(/^adm_smm:(url|key|rate|markup|card|cardowner):(\d+)$/, async (ctx, match) => {
-    const field = match[1];
-    const botId = Number(match[2]);
-    const b = await Bots.findOne({ _id: botId, type: "smm" });
-    if (!b) return show(ctx, "SMM bot topilmadi.", kb([back("adm_bots:0")]));
-    states.set(ctx.from.id, { type: `adm_smm:${field}`, botId });
-    const prompts = {
-      url: "SMM API havolasini https://.../api/v2 ko'rinishida yuboring:",
-      key: "SMM provider API kalitini yuboring:",
-      rate: "1 USD uchun kursni so'mda yuboring:",
-      markup: "Narx ustamasini foizda yuboring:",
-      card: "Hisob to'ldirish uchun karta raqamini yuboring:",
-      cardowner: "Karta egasi nomini yuboring:",
-    };
-    await show(
-      ctx,
-      prompts[field],
-      kb([back(`adm_bot:${botId}`)]),
     );
   }, true);
 
@@ -2299,7 +2185,7 @@ async function main() {
     await Bots.updateOne({ _id: b._id }, { $set: { banned } });
     if (banned) {
       stopChild(b._id);
-    } else {
+    } else if (BOT_TYPES[b.type]) {
       await startChild({ ...b, banned });
     }
     mother
@@ -2567,51 +2453,6 @@ async function main() {
           if (view) await ctx.reply(...view);
           break;
         }
-        case "adm_smm:url":
-        case "adm_smm:key":
-        case "adm_smm:rate":
-        case "adm_smm:markup":
-        case "adm_smm:card":
-        case "adm_smm:cardowner": {
-          if (!isAdmin(uid)) return;
-          const field = st.type.split(":")[2];
-          const text = ctx.text.trim();
-          let update;
-          try {
-            if (field === "url") {
-              if (!/^https?:\/\//i.test(text)) throw new Error("API havolasi http:// yoki https:// bilan boshlansin.");
-              update = { smmApiUrl: text };
-            } else if (field === "key") {
-              if (text.length < 8) throw new Error("API kaliti juda qisqa.");
-              update = { smmApiKey: text };
-            } else if (field === "rate") {
-              const rate = Number(text.replace(/[^\d.]/g, ""));
-              if (!Number.isFinite(rate) || rate <= 0) throw new Error("USD kursi musbat son bo'lsin.");
-              update = { smmUsdRate: rate };
-            } else if (field === "markup") {
-              const markup = Number(text.replace(/[^\d.-]/g, ""));
-              if (!Number.isFinite(markup) || markup < 0 || markup > 500) throw new Error("Ustama 0–500% oralig'ida bo'lsin.");
-              update = { smmMarkupPercent: markup };
-            } else if (field === "card") {
-              const card = text.replace(/\D/g, "");
-              if (card.length < 12 || card.length > 23) throw new Error("Karta raqami noto'g'ri.");
-              update = { smmCardNumber: text };
-            } else {
-              if (text.length < 2 || text.length > 80) throw new Error("Karta egasi nomi noto'g'ri.");
-              update = { smmCardOwner: text };
-            }
-          } catch (error) {
-            await ctx.reply(`❌ ${error.message}`);
-            break;
-          }
-          await Bots.updateOne({ _id: st.botId, type: "smm" }, { $set: update });
-          const child = children.get(st.botId);
-          if (child) Object.assign(child.config, update);
-          states.delete(uid);
-          await ctx.reply("✅ SMM API sozlamasi saqlandi.");
-          await ctx.reply(...botPanel(await Bots.findOne({ _id: st.botId })));
-          break;
-        }
         case "token": {
           ctx.loadingText = "API token tekshirilmoqda, bot tayyorlanmoqda";
           ctx.api("deleteMessage", {
@@ -2624,9 +2465,7 @@ async function main() {
             const doc = await createBot(uid, st.botType, ctx.text.trim());
             states.delete(uid);
             await ctx.reply(
-              doc.type === "smm"
-                ? "✅ Nakrutka/SMM bot yaratildi. 3 kunlik bepul sinov boshlandi. Provayder va karta sozlamalari uchun .env fayliga SMM_* qiymatlarini kiriting."
-                : doc.type === "footer"
+              doc.type === "footer"
                 ? "✅ Kanal footer boti yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start yuborib tag matni va kanalingizni sozlang."
                 : doc.type === "watermark"
                   ? "✅ Watermark bot yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start yuborib logo va rasm sozlamalarini tanlang."

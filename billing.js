@@ -1,7 +1,6 @@
 const crypto = require("node:crypto");
 
 const BOT_TYPES = [
-  "smm",
   "qr",
   "nickname",
   "footer",
@@ -314,7 +313,8 @@ class BillingService {
         { _id: botId, ownerId },
         { session },
       );
-      if (!bot || bot.banned) return { status: "unavailable" };
+      // Konstruktordan olib tashlangan turdagi bot ishlamaydi, unga pul olinmaydi.
+      if (!bot || bot.banned || !BOT_TYPES.includes(bot.type)) return { status: "unavailable" };
       const prior = await this.BalanceTransactions.findOne(
         { reference },
         { session },
