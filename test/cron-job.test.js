@@ -330,6 +330,27 @@ test("admin manages limits, sees logs without secrets and blocks jobs", async ()
   assert.equal(s.db.CronJobs.docs.size, 3);
 });
 
+test("a link can be tested before the job is saved", async () => {
+  const s = setup();
+  await s.press("cr:test:new");
+  assert.equal(s.state.requests.length, 0);
+  await s.press("cr:new");
+  await s.say("https://example.com/cron.php");
+  await s.press("cr:test:new");
+  assert.match(s.last("editMessageText").text, /✅ <b>200 OK<\/b> · 12 ms/);
+  await s.press("cr:test:new");
+  assert.equal(s.state.requests.length, 1);
+  assert.equal(s.db.CronJobs.docs.size, 0);
+  await s.press("cr:int:new:5");
+  assert.equal(s.db.CronJobs.docs.size, 1);
+
+  s.state.result = FAIL;
+  await s.press("cr:new", 701);
+  await s.say("https://example.com", 701);
+  await s.press("cr:test:new", 701);
+  assert.match(s.last("editMessageText").text, /❌ <b>HTTP 500<\/b> · 20 ms/);
+});
+
 test("bot logo replaces the clock in messages and the admin button", async () => {
   const s = setup();
   const id = "5291757144440356478";

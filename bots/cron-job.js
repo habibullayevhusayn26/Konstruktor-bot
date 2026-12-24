@@ -408,11 +408,12 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     };
   }
 
-  async function schedulePage(target, title) {
+  async function schedulePage(target, title, testResult = "") {
     const { minInterval } = await getSettings();
     return {
-      text: `🗓 <b>${esc(title)}</b>\n\nQanchalik tez-tez ishlasin?`,
+      text: `🗓 <b>${esc(title)}</b>\n\n${testResult ? `${testResult}\n\n` : ""}Qanchalik tez-tez ishlasin?`,
       rows: [
+        ...(target === "new" ? [[{ text: "🧪 Test qilish", callback_data: "cr:test:new" }]] : []),
         ...chunk(INTERVALS.filter((minutes) => minutes >= minInterval).map((minutes) => ({
           text: intervalLabel(minutes),
           callback_data: `cr:int:${target}:${minutes}`,
@@ -574,6 +575,16 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     }
   });
 
+  /** Qo'lda yuboriladigan so'rovlar orasida tanaffus bo'lishi shart. */
+  function takeManualRun(userId) {
+    const now = Date.now();
+    if (now - (manualRuns.get(userId) || 0) < MANUAL_COOLDOWN_MS) return false;
+    manualRuns.set(userId, now);
+    if (manualRuns.size > 5000) manualRuns.delete(manualRuns.keys().next().value);
+    return true;
+  }
+  const COOLDOWN_ANSWER = { text: "Biroz kuting: 10 soniyada bir marta.", show_alert: true };
+
   const PROMPTS = {
     title: "✏️ Ishning yangi nomini yuboring.",
     url: "🔗 Yangi havolani yuboring.",
@@ -611,7 +622,7 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
     }
 
     // Qolgan amallar aniq bir ishga tegishli: faqat egasiniki ochiladi.
-    const isDraft = arg === "new" && ["int", "daily", "expr"].includes(action);
+    const isDraft = arg === "new" && ["int", "daily", "expr", "test"].includes(action);
     const withLogs = ["l", "ld"].includes(action);
     const job = isDraft ? null : await getJob(userId, String(arg), withLogs ? {} : NO_LOGS);
     if (isDraft ? !states.get(userId)?.url : !job) {
@@ -655,17 +666,26 @@ function registerCronJob(bot, { doc, CronJobs, CronSettings, request = runReques
         return update({ method: job.method === "GET" ? "POST" : "GET" }, "Saqlandi");
       case "run": {
         if (job.blocked) return ctx.answer({ text: "Bu ishni bot admini bloklagan.", show_alert: true });
-        const now = Date.now();
-        if (now - (manualRuns.get(userId) || 0) < MANUAL_COOLDOWN_MS) {
-          return ctx.answer({ text: "Biroz kuting: 10 soniyada bir marta.", show_alert: true });
-        }
-        manualRuns.set(userId, now);
-        if (manualRuns.size > 5000) manualRuns.delete(manualRuns.keys().next().value);
+        if (!takeManualRun(userId)) return ctx.answer(COOLDOWN_ANSWER);
         await ctx.answer({ text: "So'rov yuborilmoqda..." }).catch(() => {});
         ctx.loadingText = "So'rov yuborilmoqda";
         const log = await execute(job._id, { manual: true });
         if (!log) return ctx.reply("So'rov bajarilmadi. Birozdan keyin qayta urinib ko'ring.");
         return send(ctx, logPage(job, log));
+      }
+      case "test": {
+        // Saqlashdan oldingi sinov: natija faqat ko'rsatiladi, logga yozilmaydi.
+        if (!isDraft) return ctx.answer();
+        if (!takeManualRun(userId)) return ctx.answer(COOLDOWN_ANSWER);
+        await ctx.answer({ text: "Test qilinmoqda..." }).catch(() => {});
+        ctx.loadingText = "Test qilinmoqda";
+        const { url } = states.get(userId);
+        const { signal } = stopSignal;
+        const result = await runLimited(() => request({ url, method: "GET", body: "" }, { signal }));
+        return safeEdit(ctx, await schedulePage("new", new URL(url).hostname,
+          result.ok
+            ? `✅ <b>${result.status} OK</b> · ${result.ms} ms`
+            : `❌ <b>${esc(result.error)}</b> · ${result.ms} ms`));
       }
       case "sch":
         return show(await schedulePage(job._id, job.title));
