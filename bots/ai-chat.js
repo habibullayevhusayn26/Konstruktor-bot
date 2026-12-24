@@ -146,6 +146,15 @@ const maskKey = (key) => `${key.slice(0, 6)}…${key.slice(-4)}`;
 const tashkentDay = (date = new Date()) =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(date);
 
+const WEEKDAYS = ["yakshanba", "dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba"];
+/** Model soatni o'zi bilmaydi: aniq vaqt har so'rovda beriladi. */
+function tashkentClock(date = new Date()) {
+  const time = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Tashkent", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(date);
+  return `${WEEKDAYS[new Date(`${tashkentDay(date)}T00:00:00Z`).getUTCDay()]}, soat ${time}`;
+}
+
 /** Gemini javobidagi Markdown'ni Telegram HTML'iga aylantiradi. */
 function markdownToHtml(markdown) {
   const blocks = [];
@@ -952,9 +961,11 @@ function registerAiChat(bot, {
         const memories = includeMemory && Array.isArray(user.memory)
           ? user.memory.filter((item) => typeof item === "string" && item.trim()).slice(-MEMORY_ENTRIES)
           : includeMemory && typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
-        const chatPrompt = `${settings.systemPrompt}\n\nBugungi sana: ${today} (Toshkent vaqti).` +
+        const chatPrompt = `${settings.systemPrompt}\n\nBugungi sana: ${today}, ${tashkentClock()} (Toshkent vaqti, UTC+5).` +
           " «Hozir», «bugun», «bu yil», yosh va muddatlarni shu sanadan hisobla. Bu sana faqat o'zing tekshirishing uchun: " +
-          "javobda «... holatiga ko'ra» deb yozma, to'g'ridan-to'g'ri ma'lumotning o'zini ayt. Sanani faqat foydalanuvchi so'rasa yoki voqea sanasi muhim bo'lsa yoz.";
+          "javobda «... holatiga ko'ra» deb yozma, to'g'ridan-to'g'ri ma'lumotning o'zini ayt. " +
+          "Soat, sana yoki hafta kuni so'ralsa, internetdan qidirma va taxmin qilma: aynan shu vaqtni ayt, boshqa shahar vaqtini shundan hisobla. " +
+          "Suhbatdagi eski javoblarda aytilgan soat o'tib ketgan, unga tayanma. Sanani faqat foydalanuvchi so'rasa yoki voqea sanasi muhim bo'lsa yoz.";
         const chatExtras = stickerAllowed ? stickerRule(stickers) : "";
         result = await generate(
           contents,
@@ -2512,3 +2523,4 @@ module.exports.splitMessage = splitMessage;
 module.exports.trimHistory = trimHistory;
 module.exports.classifyGeminiError = classifyGeminiError;
 module.exports.DEFAULT_MODEL = DEFAULT_MODEL;
+module.exports.tashkentClock = tashkentClock;

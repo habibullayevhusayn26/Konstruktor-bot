@@ -1465,3 +1465,15 @@ test("the payment message falls back to plain text when large text is rejected",
   assert.match(sent.text, /<b>Aynan 15 \d{3} so'm o'tkazing<\/b>/);
   assert.equal(sent.reply_markup.inline_keyboard[0][1].copy_text.text, String(order.amount));
 });
+
+test("the model is told the exact Tashkent time instead of guessing it", async () => {
+  const { tashkentClock } = registerAiChat;
+  assert.equal(tashkentClock(new Date("2026-12-24T18:31:00Z")), "payshanba, soat 23:31");
+  assert.equal(tashkentClock(new Date("2026-12-24T19:05:00Z")), "juma, soat 00:05");
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const before = tashkentClock();
+  await h.say(USER, "soat nechchi boldi hozir");
+  const prompt = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
+  assert.ok([before, tashkentClock()].some((clock) => prompt.includes(`, ${clock} (Toshkent vaqti, UTC+5)`)));
+});
