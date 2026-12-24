@@ -10,12 +10,13 @@
 const crypto = require("node:crypto");
 const { describe, minGapMinutes, nextRun, parseCron } = require("./cron-job/schedule");
 const { parseHeaders, parseTargetUrl, runRequest } = require("./cron-job/request");
+const { createCronPlus } = require("./cron-job/plus");
 const { buildLogFile } = require("./cron-job/log-file");
 const { explain } = require("./cron-job/reasons");
 const { CRON_LOGO } = require("./premium-emojis");
 
 const TICK_MS = 15_000;
-const BATCH_LIMIT = 100;
+const BATCH_LIMIT = 500;
 const GLOBAL_CONCURRENCY = 10;
 const LOG_LIMIT = 50;
 const LOG_BODY_LENGTH = 300;
@@ -87,7 +88,7 @@ const jobStatus = (job) =>
   job.blocked
     ? "🚫 admin bloklagan"
     : !job.enabled
-      ? job.autoDisabled ? "⏸ ko'p xato sabab to'xtatilgan" : "⏸ to'xtatilgan"
+      ? job.pausedByPlan ? "⏸ Plus muddati tugagani uchun to'xtatilgan" : job.autoDisabled ? "⏸ ko'p xato sabab to'xtatilgan" : "⏸ to'xtatilgan"
       : job.lastOk === false ? "🔴 xato bermoqda" : "🟢 faol";
 const resultLabel = (log) => (log.status
   ? `HTTP ${log.status}${log.ok ? "" : ` (${explain(log).title})`}`
@@ -117,13 +118,14 @@ const smallText = (text) => text
     ? [part]
     : part.split("\n").filter((line) => line.trim()).map((line) => `<footer>${line}</footer>`)))
   .join("");
-const richPayload = ({ text, rows }) => ({
-  rich_message: { html: smallText(text), skip_entity_detection: true },
+const richPayload = ({ text, rich, rows }) => ({
+  rich_message: { html: rich || smallText(text), skip_entity_detection: true },
   reply_markup: { inline_keyboard: rows },
 });
 
 function registerCronJob(bot, {
-  doc, CronJobs, CronSettings, encryptSecret, decryptSecret, request = runRequest,
+  doc, CronJobs, CronSettings, CronUsers, CronPayments, encryptSecret, decryptSecret,
+  publicApiBaseUrl, createTelegramClient, request = runRequest,
 }) {
   if (!CronJobs || !CronSettings) {
     throw new Error("Cron Job bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
@@ -141,12 +143,19 @@ function registerCronJob(bot, {
     ...DEFAULT_SETTINGS,
     ...((await CronSettings.findOne({ _id: "main" })) || {}),
   });
-  const jobLimit = (settings, userId) =>
-    isOwner(userId) ? Math.max(OWNER_MIN_JOBS, settings.maxJobs) : settings.maxJobs;
+  /** Foydalanuvchining tarifiga mos limitlari: { maxJobs, minInterval, plusUntil }. */
+  async function getLimits(userId) {
+    const limits = plus ? await plus.limitsFor(userId) : await getSettings();
+    return isOwner(userId) ? { ...limits, maxJobs: Math.max(OWNER_MIN_JOBS, limits.maxJobs) } : limits;
+  }
   const notify = (userId, text, reply_markup) =>
     bot.sendMessage(userId, text, html(reply_markup)).catch((error) => {
       console.error(`@${doc.username} cron xabarini yubora olmadi:`, error.message);
     });
+  const plus = CronUsers && CronPayments && createCronPlus({
+    bot, doc, CronJobs, CronUsers, CronPayments, CronSettings, encryptSecret, decryptSecret,
+    publicApiBaseUrl, makeClient: createTelegramClient, getSettings, notify, esc, fmtDate,
+  });
   // small sahifalar rich message bo'lib ketadi; Telegram rad etsa, oddiy matn chiqadi.
   async function sendSmall(method, payload) {
     try {
@@ -154,13 +163,13 @@ function registerCronJob(bot, {
       return true;
     } catch (error) {
       if (/message is not modified/i.test(error.message)) return true;
-      console.error(`@${doc.username} kichik shriftli xabarni yubora olmadi:`, error.message);
+      console.error(`@${doc.username} rich xabarni yubora olmadi:`, error.message);
       return false;
     }
   }
   async function safeEdit(ctx, page) {
     const { text, rows } = page;
-    if (page.small && await sendSmall("editMessageText", {
+    if ((page.small || page.rich) && await sendSmall("editMessageText", {
       chat_id: ctx.chat.id, message_id: ctx.message.message_id, ...richPayload(page),
     })) return;
     const options = html({ inline_keyboard: rows });
@@ -172,7 +181,7 @@ function registerCronJob(bot, {
     }
   }
   async function send(ctx, page) {
-    if (page.small && await sendSmall("sendRichMessage", { chat_id: ctx.chat.id, ...richPayload(page) })) return;
+    if ((page.small || page.rich) && await sendSmall("sendRichMessage", { chat_id: ctx.chat.id, ...richPayload(page) })) return;
     await ctx.reply(page.text, html({ inline_keyboard: page.rows }));
   }
 
@@ -303,7 +312,7 @@ function registerCronJob(bot, {
     CronJobs.find({ userId: Number(userId) }, options).sort({ createdAt: 1 }).toArray();
 
   async function homePage(userId) {
-    const [jobs, settings] = await Promise.all([userJobs(userId), getSettings()]);
+    const [jobs, limits, sale] = await Promise.all([userJobs(userId), getLimits(userId), plus?.onSale()]);
     const active = jobs.filter((job) => job.enabled && !job.blocked);
     const failing = active.filter((job) => job.lastOk === false);
     const upcoming = active.filter((job) => job.nextRunAt)
@@ -314,7 +323,8 @@ function registerCronJob(bot, {
         `🟢 Faol: <b>${active.length}</b>\n` +
         `⏸ To'xtatilgan: <b>${jobs.length - active.length}</b>\n` +
         `🔴 Xato berayotgan: <b>${failing.length}</b>\n` +
-        `📦 Limit: <b>${jobs.length}/${jobLimit(settings, userId)}</b>` +
+        `📦 Limit: <b>${jobs.length}/${limits.maxJobs}</b>` +
+        (limits.plusUntil ? `\n⭐ Plus: <b>${fmtDate(limits.plusUntil).slice(0, 10)}</b> gacha` : "") +
         (upcoming.length
           ? `\n\n⏳ <b>Navbatdagi ishlar</b>\n` +
             upcoming.map((job) => `<code>${fmtDate(job.nextRunAt).slice(5, 16)}</code> — ${esc(short(job.title, 35))}`).join("\n")
@@ -325,6 +335,7 @@ function registerCronJob(bot, {
           { text: `📋 Ishlarim (${jobs.length})`, callback_data: "cr:list:0" },
           { text: "📜 Loglar", callback_data: "cr:logs" },
         ],
+        ...(sale || limits.plusUntil ? [[plus.plusButton()]] : []),
         [
           { text: "🔄 Yangilash", callback_data: "cr:home" },
           { text: "❓ Yordam", callback_data: "cr:help" },
@@ -503,8 +514,9 @@ function registerCronJob(bot, {
     };
   }
 
-  async function schedulePage(target, title, testResult = "") {
-    const { minInterval } = await getSettings();
+  async function schedulePage(userId, target, title, testResult = "") {
+    const { minInterval, plusUntil } = await getLimits(userId);
+    const faster = !plusUntil && await plus?.onSale() ? plus.plusLimits(await getSettings()).minInterval : minInterval;
     return {
       text: `🗓 <b>${esc(title)}</b>\n\n${testResult ? `${testResult}\n\n` : ""}Qanchalik tez-tez ishlasin?`,
       rows: [
@@ -513,6 +525,7 @@ function registerCronJob(bot, {
           text: intervalLabel(minutes),
           callback_data: `cr:int:${target}:${minutes}`,
         })), 3),
+        ...(faster < minInterval ? [[plus.plusButton(`⭐ ${intervalLabel(faster)}lik interval — Cron Plus`)]] : []),
         [{ text: "🗓 Har kuni belgilangan vaqtda", callback_data: `cr:daily:${target}` }],
         [{ text: "⚙️ Cron ifoda", callback_data: `cr:expr:${target}` }],
         [target === "new"
@@ -542,12 +555,14 @@ function registerCronJob(bot, {
 
   /* ---------- Ish yaratish va jadval ---------- */
   async function limitMessage(userId) {
-    const [count, settings] = await Promise.all([
+    const [count, { maxJobs: limit, plusUntil }] = await Promise.all([
       CronJobs.countDocuments({ userId: Number(userId) }),
-      getSettings(),
+      getLimits(userId),
     ]);
-    const limit = jobLimit(settings, userId);
-    return count >= limit ? `Limit to'lgan: ko'pi bilan ${limit} ta cron ish.` : null;
+    if (count < limit) return null;
+    const offer = !plusUntil && await plus?.onSale();
+    return `Limit to'lgan: ko'pi bilan ${limit} ta cron ish.` +
+      (offer ? " Ko'proq ish uchun bosh menyudagi «⭐ Cron Plus» ni oching." : "");
   }
 
   async function acceptNewUrl(ctx, text) {
@@ -559,12 +574,12 @@ function registerCronJob(bot, {
     }
     const url = parseTargetUrl(text);
     states.set(ctx.from.id, { type: "draft", url: url.href });
-    await send(ctx, await schedulePage("new", url.hostname));
+    await send(ctx, await schedulePage(ctx.from.id, "new", url.hostname));
   }
 
   /** Jadvalni tekshiradi, so'ng yangi ish yaratadi yoki mavjudini yangilaydi. */
   async function applySchedule(userId, target, schedule) {
-    const { minInterval } = await getSettings();
+    const { minInterval } = await getLimits(userId);
     if (minGapMinutes(schedule) < minInterval) {
       throw new Error(`Ishga tushishlar orasi kamida ${minInterval} daqiqa bo'lsin.`);
     }
@@ -609,6 +624,11 @@ function registerCronJob(bot, {
 
   async function handleInput(ctx, state, text) {
     const userId = ctx.from.id;
+    if (state.type.startsWith("plus")) {
+      const page = await plus.adminInput(state.type, text);
+      states.delete(userId);
+      return send(ctx, page);
+    }
     if (state.type === "new") return acceptNewUrl(ctx, text);
     if (state.type === "draft") {
       await ctx.reply("Yuqoridagi tugmalardan jadvalni tanlang yoki /cancel bosing.");
@@ -658,6 +678,7 @@ function registerCronJob(bot, {
 
   bot.command("start", async (ctx) => {
     states.delete(ctx.from.id);
+    await plus?.ensureUser(ctx.from.id);
     await send(ctx, await homePage(ctx.from.id));
   });
 
@@ -717,6 +738,19 @@ function registerCronJob(bot, {
         return show(await allLogsPage(userId));
       case "help":
         return show(helpPage);
+      case "plus":
+        if (!plus) return ctx.answer();
+        return show(await plus.userPage(userId));
+      case "buy": {
+        if (!plus) return ctx.answer();
+        let page;
+        try {
+          page = await plus.orderPage(userId);
+        } catch (error) {
+          return ctx.answer({ text: short(error.message, 190), show_alert: true });
+        }
+        return show(page);
+      }
       case "html":
         if (arg) break; // bitta ishning loglari pastda
         await ctx.answer({ text: "Fayl tayyorlanmoqda..." }).catch(() => {});
@@ -767,14 +801,20 @@ function registerCronJob(bot, {
         return show(jobLogsPage({ ...job, logs: [] }, 0), { text: "Loglar tozalandi" });
       case "on": {
         if (job.blocked) return ctx.answer({ text: "Bu ishni bot admini bloklagan.", show_alert: true });
-        const { minInterval } = await getSettings();
+        const [{ minInterval, maxJobs }, active] = await Promise.all([
+          getLimits(userId),
+          CronJobs.countDocuments({ userId, enabled: true }),
+        ]);
+        if (!job.enabled && active >= maxJobs) {
+          return ctx.answer({ text: `Bir vaqtda ko'pi bilan ${maxJobs} ta ish yoqiladi. Avval boshqasini to'xtating.`, show_alert: true });
+        }
         if (minGapMinutes(job.schedule) < minInterval) {
           return ctx.answer({ text: `Eng kam interval ${minInterval} daqiqa. Avval jadvalni o'zgartiring.`, show_alert: true });
         }
-        return update({ enabled: true, autoDisabled: false, failures: 0, nextRunAt: nextRun(job.schedule) }, "Yoqildi");
+        return update({ enabled: true, autoDisabled: false, pausedByPlan: false, failures: 0, nextRunAt: nextRun(job.schedule) }, "Yoqildi");
       }
       case "off":
-        return update({ enabled: false, autoDisabled: false, nextRunAt: null }, "To'xtatildi");
+        return update({ enabled: false, autoDisabled: false, pausedByPlan: false, nextRunAt: null }, "To'xtatildi");
       case "notify":
         return update({ notify: job.notify === false }, job.notify === false ? "Xabarlar yoqildi" : "Xabarlar o'chirildi");
       case "method":
@@ -799,13 +839,13 @@ function registerCronJob(bot, {
         const { url } = states.get(userId);
         const { signal } = stopSignal;
         const result = await runLimited(() => request({ url, method: "GET", body: "" }, { signal }));
-        return safeEdit(ctx, await schedulePage("new", new URL(url).hostname,
+        return safeEdit(ctx, await schedulePage(userId, "new", new URL(url).hostname,
           result.ok
             ? `✅ <b>${result.status} OK</b> · ${result.ms} ms`
             : `❌ <b>${esc(resultLabel(result))}</b> · ${result.ms} ms\n${reasonText(result)}`));
       }
       case "sch":
-        return show(await schedulePage(job._id, job.title));
+        return show(await schedulePage(userId, job._id, job.title));
       case "int": {
         const minutes = Number(extra);
         if (!INTERVALS.includes(minutes)) return ctx.answer();
@@ -866,6 +906,7 @@ function registerCronJob(bot, {
           { text: "🔴 Xatodagilar", callback_data: "cra:bad:0" },
         ],
         [{ text: "📜 Loglar", callback_data: "cra:logs" }, { text: "⚙️ Limitlar", callback_data: "cra:limits" }],
+        ...(plus ? [[{ text: "⭐ Cron Plus — avto to'lov", callback_data: "cra:plus" }]] : []),
         [{ text: "🔄 Yangilash", callback_data: "cra:home" }],
         [{ text: "⬅️ Admin panel", callback_data: "admin:home" }],
       ],
@@ -965,6 +1006,15 @@ function registerCronJob(bot, {
     }
     let page;
     let answer = {};
+    if (plus && action.startsWith("plus")) {
+      const result = await plus.adminAction(action);
+      if (result.prompt) states.set(ctx.from.id, { type: action });
+      else states.delete(ctx.from.id);
+      await ctx.answer(result.answer || {}).catch(() => {});
+      if (result.prompt) await ctx.reply(result.prompt);
+      if (result.page) await safeEdit(ctx, result.page);
+      return;
+    }
     if (action === "home") page = await adminHome();
     else if (action === "list" || action === "bad") page = await adminList(action, arg);
     else if (action === "logs") page = await adminLogs();
@@ -988,7 +1038,7 @@ function registerCronJob(bot, {
       const job = await CronJobs.findOne({ _id: String(arg) });
       if (!job) return ctx.answer({ text: "Cron ish topilmadi.", show_alert: true });
       if (action === "block" || action === "unblock") {
-        const set = { blocked: action === "block", enabled: false, autoDisabled: false, nextRunAt: null };
+        const set = { blocked: action === "block", enabled: false, autoDisabled: false, pausedByPlan: false, nextRunAt: null };
         await CronJobs.updateOne({ _id: job._id }, { $set: set });
         Object.assign(job, set);
         answer = { text: set.blocked ? "Bloklandi" : "Blokdan chiqarildi" };
@@ -1006,6 +1056,12 @@ function registerCronJob(bot, {
   });
 
   return {
+    ...(plus ? {
+      handleApiRequest: plus.handleApiRequest,
+      checkPayments: plus.checkPayments,
+      checkExpired: plus.checkExpired,
+      delete: plus.delete,
+    } : {}),
     async start() {
       await Promise.all([
         CronJobs.createIndex({ enabled: 1, nextRunAt: 1 }),
@@ -1017,12 +1073,13 @@ function registerCronJob(bot, {
       timer = setInterval(processDue, TICK_MS);
       timer.unref?.();
       processDue();
+      await plus?.start();
     },
     async stop() {
       clearInterval(timer);
       timer = null;
       stopSignal.abort();
-      await Promise.allSettled([...inFlight.values()]);
+      await Promise.allSettled([plus?.stop(), ...inFlight.values()]);
     },
     async cancelPending(ctx) {
       return states.delete(ctx?.from?.id);

@@ -40,7 +40,10 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   va qayta tiklansa xabar keladi, ketma-ket 25 xatodan keyin ish to'xtaydi. Ish
   egasi har bir ishga header (shifrlab saqlanadi) qo'shib, kutish vaqtini 10 yoki
   30 soniya qilishi mumkin. Bot egasi `/admin` → **Cron ishlar** bo'limida barcha ishlar, loglar va limitlarni
-  boshqaradi. Ichki tarmoq manzillariga so'rov yuborilmaydi. Render'ning bepul
+  boshqaradi. **Cron Plus** tarifi ish soni va intervalni
+  oshiradi: to'lov kartaga o'tkaziladi, bot egasi Mini App orqali ulagan akkauntdagi
+  @CardXabarBot xabarlaridan o'zi tasdiqlanadi (`TELEGRAM_API_ID`, `TELEGRAM_API_HASH`
+  va HTTPS manzil kerak). Ichki tarmoq manzillariga so'rov yuborilmaydi. Render'ning bepul
   tarifida server uxlab qolsa ishlar kechikadi: `/health` manziliga tashqi
   ping sozlang yoki pullik tarifdan foydalaning.
 

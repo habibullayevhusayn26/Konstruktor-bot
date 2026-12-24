@@ -15,6 +15,7 @@ const same = (a, b) => (a instanceof Date && b instanceof Date ? +a === +b : a =
 const matches = (doc, filter) => Object.entries(filter).every(([key, cond]) => {
   const value = doc[key];
   if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+    if ("$gt" in cond && !(value != null && value > cond.$gt)) return false;
     if ("$lte" in cond && !(value != null && value <= cond.$lte)) return false;
     if ("$ne" in cond && (value ?? null) === cond.$ne) return false;
     return true;
@@ -49,7 +50,7 @@ function fakeCollection() {
       let doc = list(filter)[0];
       if (!doc) {
         if (!options.upsert) return { matchedCount: 0, modifiedCount: 0 };
-        doc = { _id: filter._id };
+        doc = { _id: filter._id, ...structuredClone(update.$setOnInsert || {}) };
         docs.set(doc._id, doc);
       }
       Object.assign(doc, structuredClone(update.$set || {}));
@@ -68,7 +69,7 @@ const USER = 700;
 const OK = { ok: true, status: 200, ms: 12, error: null, body: "<b>done</b>" };
 const FAIL = { ok: false, status: 500, ms: 20, error: "HTTP 500", body: "" };
 
-function setup() {
+function setup({ makeClient } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -77,10 +78,12 @@ function setup() {
   };
   const doc = { _id: 1, ownerId: OWNER, username: "cron_bot", type: "cron-job", welcome: "Salom" };
   bot.config = doc;
-  const db = { CronJobs: fakeCollection(), CronSettings: fakeCollection() };
+  const db = { CronJobs: fakeCollection(), CronSettings: fakeCollection(), CronUsers: fakeCollection(), CronPayments: fakeCollection() };
   const state = { result: OK, requests: [] };
   const controls = registerCronJob(bot, {
     doc, ...db,
+    createTelegramClient: makeClient,
+    publicApiBaseUrl: "https://bot.example.com",
     encryptSecret: (text) => Buffer.from(text).toString("base64"),
     decryptSecret: (text) => Buffer.from(text, "base64").toString(),
     request: async (target, options) => {
@@ -467,6 +470,107 @@ test("logs can also be exported as an HTML file", async () => {
   assert.match(files[0].text, /<b>50%<\/b><span>muvaffaqiyatli/);
   assert.match(files[0].text, /Usul mos emas/);
   for (const file of files) assert.doesNotMatch(file.text, /<script|secret/);
+});
+
+async function plusSetup(t) {
+  const before = { id: process.env.TELEGRAM_API_ID, hash: process.env.TELEGRAM_API_HASH };
+  Object.assign(process.env, { TELEGRAM_API_ID: "1", TELEGRAM_API_HASH: "hash" });
+  const inbox = [];
+  const s = setup({
+    makeClient: () => ({
+      session: { save: () => "session" },
+      async connect() {}, async disconnect() {}, async logOut() {},
+      async checkAuthorization() { return true; },
+      async getMe() { return { id: 77, username: "egasi" }; },
+      async getEntity() { return { bot: true, id: 9 }; },
+      addEventHandler() {},
+      async getMessages() { return [...inbox].reverse(); },
+    }),
+  });
+  await s.db.CronSettings.updateOne({ _id: "plus" }, {
+    $set: { sessionEncrypted: Buffer.from("session").toString("base64"), account: { id: "77", username: "egasi" } },
+  }, { upsert: true });
+  await s.controls.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  t.after(async () => {
+    await s.controls.stop();
+    for (const [key, value] of [["TELEGRAM_API_ID", before.id], ["TELEGRAM_API_HASH", before.hash]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  await s.press("cra:plusprice", OWNER);
+  await s.say("15 000", OWNER);
+  await s.press("cra:pluscard", OWNER);
+  await s.say("8600 1234 5678 9012 Ali Valiyev", OWNER);
+  const pay = async (amount, sign = "➕") => {
+    inbox.push({ id: inbox.length + 1, date: Math.floor(Date.now() / 1000), peerId: { userId: 9 },
+      message: `${sign} ${amount}.00 UZS\n💳 ***9012` });
+    await s.controls.checkPayments();
+  };
+  return { ...s, pay };
+}
+
+test("a CardXabar transfer turns on Cron Plus once with higher limits", async (t) => {
+  const s = await plusSetup(t);
+  await s.say("/start");
+  await s.press("cr:buy");
+  assert.match(s.last("answerCallbackQuery").text, /qabul qilinmayapti/, "sotuv hali yoqilmagan");
+  await s.press("cra:plustoggle");
+  assert.equal(s.db.CronSettings.docs.get("plus").enabled, undefined, "begona yoqa olmaydi");
+  await s.press("cra:plustoggle", OWNER);
+  assert.match(s.page(), /🟢 yoqiq/);
+
+  await s.press("cr:plus");
+  assert.match(s.page(), /15 000 so'm \/ 30 kun/);
+  await s.press("cr:buy");
+  const [order] = s.db.CronPayments.docs.values();
+  assert.ok(order.amount > 15000 && order.amount <= 15999);
+  assert.match(s.page(), /8600 1234 5678 9012/);
+
+  await s.pay(order.amount + 1);
+  await s.pay(order.amount, "➖");
+  assert.equal(s.db.CronUsers.docs.get(USER).plusUntil, undefined);
+  await new Promise((resolve) => setTimeout(resolve, 1000)); // so'rovlar orasidagi tanaffus
+  await s.pay(order.amount);
+  const until = s.db.CronUsers.docs.get(USER).plusUntil;
+  assert.ok(until > new Date(Date.now() + 29 * 86_400_000));
+  await s.pay(order.amount);
+  assert.equal(+s.db.CronUsers.docs.get(USER).plusUntil, +until, "bir buyurtma ikki marta hisoblanmaydi");
+
+  await s.press("cr:home");
+  assert.match(s.page(), /0\/30/);
+  await s.press("cr:new");
+  await s.say("https://example.com");
+  await s.press("cr:int:new:1");
+  assert.equal([...s.db.CronJobs.docs.values()][0].schedule.minutes, 1);
+});
+
+test("jobs over the free limit stop when Plus ends and return after renewal", async (t) => {
+  const s = await plusSetup(t);
+  await s.say("/start");
+  await s.press("cra:plusgive", OWNER);
+  await s.say(String(USER), OWNER);
+  const jobs = [];
+  for (let i = 0; i < 7; i++) {
+    jobs.push(await s.create());
+    s.db.CronJobs.docs.get(jobs[i]._id).createdAt = new Date(1000 + i);
+  }
+  await s.press(`cr:int:${jobs[0]._id}:1`);
+  const enabled = () => jobs.map((job) => s.db.CronJobs.docs.get(job._id).enabled);
+  await s.controls.checkExpired();
+  assert.equal(enabled().filter(Boolean).length, 7);
+
+  s.db.CronUsers.docs.get(USER).plusUntil = new Date(Date.now() - 1000);
+  await s.controls.checkExpired();
+  await s.controls.checkExpired();
+  assert.deepEqual(enabled(), [false, true, true, true, true, true, false]);
+  assert.equal(s.calls.filter((call) => /muddati tugadi/.test(call.payload.text || "")).length, 1);
+  await s.press(`cr:on:${jobs[6]._id}`);
+  assert.match(s.last("answerCallbackQuery").text, /ko'pi bilan 5 ta/);
+
+  await s.press("cra:plusgive", OWNER);
+  await s.say(String(USER), OWNER);
+  assert.equal(enabled().filter(Boolean).length, 7);
 });
 
 test("bot logo replaces the clock in messages and the admin button", async () => {

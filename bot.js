@@ -208,14 +208,16 @@ async function buildChild(doc) {
     AiSettings: ConstructorDb.collection(`ai_settings_${doc._id}`),
     CronJobs: ConstructorDb.collection(`cron_jobs_${doc._id}`),
     CronSettings: ConstructorDb.collection(`cron_settings_${doc._id}`),
+    CronUsers: ConstructorDb.collection(`cron_users_${doc._id}`),
+    CronPayments: ConstructorDb.collection(`cron_payments_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
     decryptSecret: decrypt,
     publicApiBaseUrl: PUBLIC_API_URL,
   });
   child.templateControls = templateControls;
-  // Akkaunt ulash Mini App'i User Bot va AI Chat (Astra Plus to'lovlari) uchun bitta.
-  if (typeof templateControls?.handleApiRequest === "function" && ["user-scheduler", "ai-chat"].includes(doc.type)) {
+  // Akkaunt ulash Mini App'i User Bot, AI Chat va Cron Job (Plus to'lovlari) uchun bitta.
+  if (typeof templateControls?.handleApiRequest === "function" && ["user-scheduler", "ai-chat", "cron-job"].includes(doc.type)) {
     child.handleUserSchedulerApiRequest = templateControls.handleApiRequest;
   }
   try {
@@ -1738,7 +1740,7 @@ async function main() {
     if (!b) return;
     let userSessionWarning = "";
     const activeChild = children.get(b._id);
-    if (b.type === "user-scheduler" || b.type === "ai-chat") {
+    if (["user-scheduler", "ai-chat", "cron-job"].includes(b.type)) {
       let cleanupChild = activeChild;
       try {
         if (!cleanupChild) cleanupChild = await buildChild(b);
@@ -1761,7 +1763,7 @@ async function main() {
     if (b.type === "cron-job") {
       // Avval ishlar to'xtaydi, aks holda ular o'chirilgan kolleksiyani qayta yaratardi.
       await stopped.catch(() => {});
-      for (const name of ["cron_jobs", "cron_settings"]) {
+      for (const name of ["cron_jobs", "cron_settings", "cron_users"]) {
         await ConstructorDb.collection(`${name}_${b._id}`).drop().catch((error) => {
           console.error(`@${b.username} ${name} ma'lumotlarini o'chirib bo'lmadi:`, error.message);
         });
