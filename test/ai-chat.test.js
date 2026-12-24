@@ -1873,3 +1873,18 @@ test("Cloudflare accounts can be paused, resumed and removed, and only by the ow
   await h.press(OWNER, `aik:cfdelok:${id}`);
   assert.equal(cloudflareDocs(h).length, 0);
 });
+
+test("a created PNG is sent as a light JPEG without extra edits before it", async () => {
+  const png = await sharp(Buffer.from(Array.from({ length: 256 * 256 * 3 }, (_v, i) => ((i * 2654435761) >>> 0) % 251 >> 2)), {
+    raw: { width: 256, height: 256, channels: 3 },
+  }).blur(3).png().toBuffer();
+  const h = setup({ cloudflare: () => jsonResponse(200, { result: { image: png.toString("base64") } }) });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "ot rasmini chizib ber");
+  const sent = h.calls.find((c) => c.method === "sendPhoto").payload;
+  assert.equal((await sharp(sent.photo).metadata()).format, "jpeg");
+  assert.ok(sent.photo.length < png.length);
+  assert.equal(sent.filename, "rasm.jpg");
+  assert.equal(h.calls.some((c) => c.method === "editMessageText" && c.payload.chat_id === USER), false);
+});

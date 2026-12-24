@@ -200,6 +200,7 @@ class BotConstructor {
           error.error_code !== 429 || !FLOOD_RETRY_METHODS.test(method) ||
           attempt >= FLOOD_RETRIES || !(wait >= 0 && wait <= MAX_FLOOD_WAIT_S)
         ) throw error;
+        console.warn(`Telegram ${method} uchun ${wait} soniya kutishni so'radi.`);
         await new Promise((resolve) => setTimeout(resolve, wait * 1000 + 200));
       }
     }
@@ -226,7 +227,7 @@ class BotConstructor {
     return this._sendFileUpload(
       "sendPhoto",
       "photo",
-      "image/png",
+      /\.jpe?g$/i.test(filename) ? "image/jpeg" : "image/png",
       chatId,
       photo,
       filename,

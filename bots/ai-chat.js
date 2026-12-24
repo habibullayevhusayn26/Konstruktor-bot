@@ -1394,12 +1394,14 @@ function registerAiChat(bot, {
       .trim();
   }
 
+  /** JPEG PNG'dan bir necha barobar yengil: Telegram'ga tez yuklanadi va u baribir JPEG ko'rsatadi. */
   async function resizeGeneratedImage(image, size, fit = "cover") {
-    if (!size) return image;
-    return sharp(image, { limitInputPixels: 40_000_000 })
-      .resize(size.width, size.height, { fit })
-      .png()
-      .toBuffer();
+    const isJpeg = image[0] === 0xff && image[1] === 0xd8;
+    if (!size && isJpeg) return image;
+    const source = sharp(image, { limitInputPixels: 40_000_000 });
+    if (size) source.resize(size.width, size.height, { fit });
+    const converted = source.flatten({ background: "#ffffff" }).jpeg({ quality: 90 }).toBuffer();
+    return size ? converted : converted.catch(() => image);
   }
 
   /**
@@ -2803,10 +2805,11 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const imageDay = await checkImageLimit(ctx, settings, today);
     if (imageDay === null) return;
-    const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
     const generationStartedAt = Date.now();
-    // Telegram bitta chatda tez-tez tahrirlashni cheklaydi (429), shuning
-    // uchun foiz har 1.5 soniyada yangilanadi.
+    const promptReady = englishPrompt || translateImagePrompt(request, subject);
+    const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
+    // Tez-tez tahrirlansa, Telegram chatni cheklaydi (429) va tayyor rasm
+    // yuborilmay kutib qoladi, shuning uchun foiz kam yangilanadi.
     const progressTimer = setInterval(() => {
       const elapsed = Date.now() - generationStartedAt;
       const percent = Math.min(92, 10 + Math.floor(elapsed / 400));
@@ -2815,22 +2818,24 @@ function registerAiChat(bot, {
         message_id: progressMessage.message_id,
         text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
       }).catch(() => {});
-    }, ctx.chat.type === "private" ? 1500 : 6000);
+    }, ctx.chat.type === "private" ? 3000 : 6000);
     try {
-      const imagePrompt = englishPrompt || await translateImagePrompt(request, subject);
+      const imagePrompt = await promptReady;
+      const promptAt = Date.now();
       let image = await generateCloudflareImage(refineImagePrompt(imagePrompt, request), requestedSize);
-      image = await resizeGeneratedImage(image, requestedSize);
+      const createdAt = Date.now();
       clearInterval(progressTimer);
-      bot.api("editMessageText", {
-        chat_id: ctx.chat.id,
-        message_id: progressMessage.message_id,
-        text: "✅ Rasm tayyor! Yuborilmoqda...",
-      }).catch(() => {});
-      await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", {
+      image = await resizeGeneratedImage(image, requestedSize);
+      const convertedAt = Date.now();
+      await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(request.slice(0, 500))}${imageCredit("yasadi")}`,
         parse_mode: "HTML",
         ...ctx.sendOptions,
       });
+      console.log(
+        `@${doc.username} rasm vaqti: tayyorlov ${promptAt - generationStartedAt} ms, yasash ${createdAt - promptAt} ms, ` +
+          `siqish ${convertedAt - createdAt} ms, yuborish ${Date.now() - convertedAt} ms (${Math.round(image.length / 1024)} KB)`,
+      );
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
       await AiUsers.updateOne(
         { _id: ctx.from.id },
