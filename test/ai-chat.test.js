@@ -897,3 +897,65 @@ test("markdown list bullets are not turned into italics", () => {
   assert.equal(markdownToHtml("2 * 3 * 4"), "2 * 3 * 4");
   assert.equal(markdownToHtml("bu *muhim* gap"), "bu <i>muhim</i> gap");
 });
+
+async function enableCloudflare(h) {
+  await h.db.AiSettings.updateOne(
+    { _id: "main" },
+    { $set: { cloudflareAccountId: "1234567890abcdefghijkl", cloudflareApiTokenEncrypted: encryptTestSecret("cloud-token") } },
+    { upsert: true },
+  );
+}
+
+test("Uzbek image request is translated to an English prompt with the subject first", async () => {
+  const h = setup({
+    gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "\"A brown horse standing in a green meadow\"" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await enableCloudflare(h);
+  await h.say(USER, "Otni rasmini chizib ber");
+  const translate = h.requests.filter((r) => r.url.includes("generateContent")).at(-1);
+  assert.equal(translate.body.contents[0].parts[0].text, "Otni rasmini chizib ber");
+  assert.match(translate.body.systemInstruction.parts[0].text, /'ot' = horse/);
+  const cf = h.requests.find((r) => r.url.includes("api.cloudflare.com"));
+  assert.match(cf.body.prompt, /^A brown horse standing in a green meadow\n/);
+  assert.doesNotMatch(cf.body.prompt, /rasmini|chizib/);
+});
+
+test("without Gemini the image prompt falls back to the cleaned subject", async () => {
+  const h = setup();
+  await enableCloudflare(h);
+  await h.say(USER, "Iltimos, tog'dagi oq otning suratini chizib bering");
+  const cf = h.requests.find((r) => r.url.includes("api.cloudflare.com"));
+  assert.match(cf.body.prompt, /^tog'dagi oq otning\n/);
+});
+
+test("image requests without a subject ask what to draw", async () => {
+  const h = setup();
+  await enableCloudflare(h);
+  await h.say(USER, "Rasm chizib ber");
+  assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), false);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /Qanday rasm/);
+});
+
+test("FLUX is used first and SDXL only when FLUX fails", async () => {
+  const used = [];
+  const h = setup({
+    cloudflare: (url) => {
+      used.push(url.includes("flux") ? "flux" : "sdxl");
+      return url.includes("flux")
+        ? jsonResponse(500, { errors: [{ message: "flux down" }] })
+        : jsonResponse(200, { result: { image: "iVBORw0KGgo=" } });
+    },
+  });
+  await enableCloudflare(h);
+  await h.say(USER, "Mushuk rasmini chizib ber");
+  assert.deepEqual(used, ["flux", "sdxl"]);
+  assert.equal(h.requests.find((r) => r.url.includes("stable-diffusion")).body.num_steps, 20);
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+
+  used.length = 0;
+  const ok = setup();
+  await enableCloudflare(ok);
+  await ok.say(USER, "Mushuk rasmini chizib ber");
+  assert.equal(ok.requests.filter((r) => r.url.includes("stable-diffusion")).length, 0);
+});

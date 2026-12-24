@@ -911,14 +911,14 @@ function registerAiChat(bot, {
     }
     const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/`;
 
-    const runModel = async (model, stepsField) => {
+    const runModel = async (model, stepsField, steps) => {
       const response = await fetchImpl(`${accountUrl}${model}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${settings.cloudflareApiToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ prompt, [stepsField]: 4 }),
+        body: JSON.stringify({ prompt, [stepsField]: steps }),
         signal: AbortSignal.timeout(CLOUDFLARE_IMAGE_TIMEOUT_MS),
       });
       const contentType = response.headers?.get?.("content-type") || "";
@@ -938,10 +938,15 @@ function registerAiChat(bot, {
       throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
     };
 
-    return Promise.any([
-      runModel(CLOUDFLARE_IMAGE_MODEL, "steps"),
-      runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL, "num_steps"),
-    ]);
+    // Avval sifatli FLUX; zaxira model faqat u ishlamasa. Promise.any ikkalasini
+    // parallel yuborib, qaysi tezroq bo'lsa o'shani olardi — ko'pincha sifatsiz
+    // SDXL natijasi chiqib qolardi.
+    try {
+      return await runModel(CLOUDFLARE_IMAGE_MODEL, "steps", 4);
+    } catch (error) {
+      console.error("FLUX rasm modeli ishlamadi, zaxira model sinab ko'riladi:", error.message);
+      return runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL, "num_steps", 20);
+    }
   }
 
   function parseRequestedImageSize(text) {
@@ -979,7 +984,7 @@ function registerAiChat(bot, {
     if (!size) return text;
     return String(text || "")
       .replace(size.matchedText, "")
-      .replace(/\b(?:o['’]?lcham(?:i)?|size|dimensions?|width|eni)\s*[:=]?\s*[,\s]*(?:height|bo['’]?yi)?\s*[:=]?\s*/gi, "")
+      .replace(/(?<![\p{L}])(?:o['’ʻ]?lcham\p{L}*|size|dimensions?|width|eni)\s*[:=]?\s*[,\s]*(?:height|bo['’ʻ]?yi)?\s*[:=]?\s*/giu, "")
       .replace(/[,\s;:-]{2,}/g, " ")
       .replace(/^[,\s:;-]+|[,\s:;-]+$/g, "")
       .replace(/\s{2,}/g, " ")
@@ -994,22 +999,73 @@ function registerAiChat(bot, {
       .toBuffer();
   }
 
+  /**
+   * Buyruq so'zlarini olib tashlab, faqat nima chizilishini qoldiradi:
+   * "Otni rasmini chizib ber" -> "Otni". Qo'shimchalar (rasmini, chizib bering)
+   * ham hisobga olinadi.
+   */
+  function extractImageSubject(text) {
+    return String(text || "")
+      .replace(/(?<![\p{L}])(?:iltimos|menga|mega|bitta)(?![\p{L}])/giu, " ")
+      .replace(/(?<![\p{L}])(?:rasm(?!iy)|surat|tasvir|picture|image)\p{L}*/giu, " ")
+      .replace(/(?<![\p{L}])hosil\s+qil\p{L}*/giu, " ")
+      .replace(
+        /(?<![\p{L}])(?:chiz(?!iq)|yarat|yasa|generat|yubor|create|make|draw)\p{L}*(?:\s+(?:ber|bering|bergin|qo['’ʻ]?y)(?![\p{L}]))?/giu,
+        " ",
+      )
+      .replace(/(?<![\p{L}])(?:an?|of)(?![\p{L}])\s*(?=[,.:;!-]*\s*$)/giu, " ")
+      .replace(/\s+([,.:;!])/g, "$1")
+      .replace(/^[\s,.:;!-]+|[\s,.:;!-]+$/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  const IMAGE_PROMPT_TRANSLATOR =
+    "You turn a user's image request (usually Uzbek, sometimes Russian or English) into ONE English prompt " +
+    "for a text-to-image model. Rules: output only the prompt, one line, no quotes, no explanations. " +
+    "Start with the main subject exactly as requested (e.g. 'ot' = horse, 'mushuk' = cat, 'it' = dog, " +
+    "'qush' = bird, 'tog'' = mountain, 'dengiz' = sea, 'gul' = flower, 'mashina' = car). " +
+    "Then add short visual details the user mentioned (style, colors, background, mood). " +
+    "Never add people, rooms or objects the user did not ask for. Keep names, brands and abbreviations exactly. " +
+    "Do not mention image size or aspect ratio.";
+
+  /**
+   * Rasm modeli (FLUX) o'zbekchani tushunmaydi: o'zbekcha prompt bilan u
+   * tasodifiy sahna chizadi. Shuning uchun so'rov Gemini orqali aniq inglizcha
+   * promptga aylantiriladi; Gemini ishlamasa tozalangan matn ishlatiladi.
+   */
+  async function translateImagePrompt(request, fallback) {
+    try {
+      const result = await generate(
+        [{ role: "user", parts: [{ text: request }] }],
+        [],
+        IMAGE_PROMPT_TRANSLATOR,
+      );
+      const english = result.text
+        .replace(/```[\s\S]*?```/g, " ")
+        .replace(/^(?:prompt\s*:\s*)/i, "")
+        .replace(/[*_`"“”]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (english && english.length <= 1000) return english;
+    } catch (error) {
+      console.error("Rasm promptini tarjima qilib bo'lmadi:", error.kind || "", error.message);
+    }
+    return fallback;
+  }
+
   async function refineImagePrompt(rawPrompt) {
     const source = String(rawPrompt || "").trim();
     if (!source) return source;
-    if (!process.env.GEMINI_IMAGE_PROMPT_REWRITE) {
-      // Cloudflare uchun qisqa, texnik va aniq ingliz prompti; foydalanuvchi
-      // matnidagi o‘ziga xos nomlar va so'zlarni saqlab qolish kerak.
-      return [
-        "Create an accurate image matching this user request:",
-        source,
-        "No text unless explicitly requested.",
-        "Preserve exact named characters, objects, brands and abbreviations.",
-        "Do not invent or replace them with similar objects.",
-        "High detail, coherent anatomy, correct spelling, single main scene.",
-      ].join("\n");
-    }
-    return source;
+    // Asosiy obyekt birinchi turadi: FLUX promptning boshiga ko'proq e'tibor beradi.
+    return [
+      source,
+      "The main subject must be clearly visible and exactly what is described above.",
+      "Preserve exact named characters, objects, brands and abbreviations.",
+      "Do not invent or replace them with similar objects. No extra people or unrelated objects.",
+      "No text unless explicitly requested.",
+      "High detail, coherent anatomy, single main scene.",
+    ].join("\n");
   }
 
   /* ---------- Admin: AI sozlamalari ---------- */
@@ -1923,19 +1979,13 @@ function registerAiChat(bot, {
 
   async function handleImageRequest(ctx, text, settings) {
     await trackAiUser(ctx);
-    const prompt = text
-      .replace(/^(?:menga\s+)?/i, "")
-      .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*/i, "")
-      .replace(/^(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*(?:(?:menga\s+)?(?:rasm|surat|tasvir|picture|image)\s*(?:ni)?[,:;-]?\s*)?/i, "")
-      .replace(/^generate\s+(?:an?\s+)?image\s*[:,-]?\s*/i, "")
-      .replace(/^image\s*:\s*/i, "")
-      .trim();
-    if (!prompt) {
-      await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Tavsifni yuboring.");
+    const requestedSize = parseRequestedImageSize(text) || parseRequestedAspectRatio(text);
+    const request = removeImageSizeFromPrompt(text, requestedSize) || text;
+    const subject = extractImageSubject(request);
+    if (!subject) {
+      await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Masalan: «Tog'da chopayotgan oq ot rasmini chizib ber».");
       return;
     }
-    const requestedSize = parseRequestedImageSize(prompt) || parseRequestedAspectRatio(prompt);
-    const imagePrompt = removeImageSizeFromPrompt(prompt, requestedSize) || prompt;
     const today = tashkentDay();
     const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
     const imageDay = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
@@ -1957,7 +2007,8 @@ function registerAiChat(bot, {
       }).catch(() => {});
     }, 1500);
     try {
-      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
+      const englishPrompt = await translateImagePrompt(request, subject);
+      let image = await generateCloudflareImage(await refineImagePrompt(englishPrompt));
       image = await resizeGeneratedImage(image, requestedSize);
       clearInterval(progressTimer);
       await bot.api("editMessageText", {
@@ -1966,7 +2017,7 @@ function registerAiChat(bot, {
         text: "✅ Rasm tayyor! Yuborilmoqda...",
       }).catch(() => {});
       await bot.sendPhoto(ctx.chat.id, image, "cloudflare-image.png", {
-        caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(imagePrompt.slice(0, 500))}`,
+        caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(request.slice(0, 500))}`,
         parse_mode: "HTML",
       });
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
