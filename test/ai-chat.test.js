@@ -1494,3 +1494,23 @@ test("ownership comes from the Telegram ID, not from what the user claims", asyn
   assert.match(prompts().at(-1), /u bot egasi\./);
   assert.doesNotMatch(prompts().at(-1), /dasturchi ham EMAS/);
 });
+
+test("/senzurasiz toggles the candid tone for the owner only", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const last = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).at(-1).payload.text;
+  const promptFor = async (id) => {
+    await h.say(id, "salom");
+    return h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
+  };
+  assert.doesNotMatch(await promptFor(OWNER), /Ochiq rejim yoqilgan/);
+  await h.say(USER, "/senzurasiz");
+  assert.match(last(USER), /faqat bot egasi/);
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { candid: true } }, { upsert: true });
+  assert.doesNotMatch(await promptFor(USER), /Ochiq rejim yoqilgan/);
+  await h.say(OWNER, "/senzurasiz");
+  assert.match(last(OWNER), /yoqildi/);
+  assert.match(await promptFor(OWNER), /Ochiq rejim yoqilgan[\s\S]*Chegaralar o'zgarmaydi/);
+  await h.say(OWNER, "/senzurasiz");
+  assert.doesNotMatch(await promptFor(OWNER), /Ochiq rejim yoqilgan/);
+});
