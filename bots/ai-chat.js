@@ -150,8 +150,20 @@ const BOT_LOGOS = {
     still: "5292275332244614986", // animatsiyasiz
     animatedBadge: "5291899814663991860", // animatsiyali, fonli
     animated: "5290034282734072400", // animatsiyali, fonsiz
+    plus: "5291752480105869434", // tilla
+    gift: "5289763863003183806", // sovg'ali
+    drawing: "5292227855676124711", // rasm chizayotgan
+    searching: "5289778895388719316", // lupali
+    tired: "5289835481582842831", // charchagan
   },
 };
+// Har bir logotip xabardagi qaysi oddiy emoji o'rnida chiqadi (premium o'tmasa o'sha emoji ko'rinadi).
+const LOGO_PLACES = {
+  still: ["🤖"], animatedBadge: ["🤖"], animated: ["🤖"],
+  plus: ["⭐"], gift: ["🎁"], share: ["📤"], reward: ["🎉"],
+  drawing: ["🎨"], searching: ["🔎"], tired: ["🚫", "⏳"],
+};
+const LOGO_ALIASES = { share: "gift", reward: "gift" };
 // Har nechanchi javob ostida taklif tugmasi chiqadi (navbat bilan: ulashish, guruhga qo'shish).
 const INVITE_EVERY_ANSWERS = 5;
 // Botdan birinchi javobini olgan har 3 ta do'st taklif qilganning kunlik limitini doimiy oshiradi.
@@ -450,7 +462,13 @@ function registerAiChat(bot, {
   const hasLogo = Object.keys(logos).length > 0;
   /** Logotip o'rnidagi oddiy emoji; premium o'tmasa foydalanuvchi shuni ko'radi. */
   const logoMark = (usual) => (hasLogo ? "🤖" : usual);
-  const withLogo = (kind) => (logos[kind] ? { emojiIds: { "🤖": logos[kind] } } : {});
+  const withLogo = (...kinds) => {
+    const emojiIds = Object.fromEntries(kinds.flatMap((kind) => {
+      const id = logos[LOGO_ALIASES[kind] || kind];
+      return id ? LOGO_PLACES[kind].map((emoji) => [emoji, id]) : [];
+    }));
+    return Object.keys(emojiIds).length ? { emojiIds } : {};
+  };
 
   /** Noto'g'ri ID butun xabarning rad etilishiga olib keladi, shuning uchun Telegram tanimagani ishlatilmaydi. */
   async function checkLogos() {
@@ -559,7 +577,10 @@ function registerAiChat(bot, {
           ? `\n🎁 Hozirgi bonusingiz: <b>${level ? `har kuni ${inviteBonusText(settings, level)}` : "hali yo'q"}</b>` +
             `\n⏭ Keyingi bonusgacha: <b>${need} ta do'st</b>`
           : ""),
-      html({ inline_keyboard: [[{ text: "📤 Do'stlarga yuborish", url: shareUrl(ctx.from.id), style: "primary" }]] }),
+      {
+        ...html({ inline_keyboard: [[{ text: "📤 Do'stlarga yuborish", url: shareUrl(ctx.from.id), style: "primary" }]] }),
+        ...withLogo("gift", "share"),
+      },
     );
   }
 
@@ -584,7 +605,7 @@ function registerAiChat(bot, {
           (!bonus ? "" : need
             ? `\n👥 Yana <b>${need} ta do'st</b> taklif qilsangiz, limitingiz har kuni ${bonus} ga oshadi.`
             : `\n🎁 Limitingiz endi <b>har kuni ${bonus}</b> ga oshdi!`),
-        html(),
+        { ...html(), ...withLogo("reward") },
       );
     } catch (error) {
       console.error(`@${doc.username} taklif bonusi:`, error.message);
@@ -633,7 +654,7 @@ function registerAiChat(bot, {
       await bot.sendMessage(
         order.userId,
         `🎉 <b>To'lov qabul qilindi!</b>\n\n⭐ ${PLUS_NAME} faollashdi: <b>${dayMonthYear(until)}</b> gacha.\nEndi so'rov va rasm limitingiz 2 baravar ko'p.`,
-        html(),
+        { ...html(), ...withLogo("plus") },
       ).catch(() => {});
       await bot.sendMessage(
         ownerId,
@@ -674,7 +695,7 @@ function registerAiChat(bot, {
     await ctx.reply(
       text + (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : "") +
         (bonus ? `\n\n🎁 ${INVITE_FRIENDS_PER_BONUS} ta do'stingizni taklif qiling: limitingiz har kuni ${bonus} ga oshadi.` : ""),
-      rows.length ? { reply_markup: { inline_keyboard: rows } } : {},
+      { ...withLogo("tired", "plus", "gift"), ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}) },
     );
   }
 
@@ -737,7 +758,7 @@ function registerAiChat(bot, {
   }
 
   /* ---------- Doimiy pastki tugmalar ---------- */
-  const MENU_VERSION = 2; // tugmalar o'zgarsa oshiriladi: hammaga bir marta qayta yuboriladi
+  const MENU_VERSION = 3; // tugmalar o'zgarsa oshiriladi: hammaga bir marta qayta yuboriladi
   const bottomMenu = {
     keyboard: [[
       { text: `${logoMark("🆕")} Yangi chat`, style: "primary" },
@@ -762,11 +783,12 @@ function registerAiChat(bot, {
       await bot.api("sendRichMessage", {
         chat_id: ctx.chat.id,
         rich_message: { html: richHtml },
+        ...withLogo("plus"),
         ...(reply_markup ? { reply_markup } : {}),
       });
     } catch (error) {
       console.error(`@${doc.username} rich xabar o'tmadi:`, error.message);
-      await ctx.reply(plainText, html(reply_markup));
+      await ctx.reply(plainText, { ...html(reply_markup), ...withLogo("plus") });
     }
   }
 
@@ -1111,7 +1133,7 @@ function registerAiChat(bot, {
     for (const [index, chunk] of chunks.entries()) {
       const isLast = index === chunks.length - 1;
       await sendChunk(chatId, chunk, isLast && markup
-        ? { ...options, ...(markup === bottomMenu ? withLogo("still") : {}), reply_markup: markup }
+        ? { ...options, ...(markup === bottomMenu ? withLogo("still", "plus") : withLogo("share")), reply_markup: markup }
         : options);
     }
   }
@@ -1333,7 +1355,7 @@ function registerAiChat(bot, {
           message: error.message,
         });
         await returnGroupUse(ctx);
-        await ctx.reply(userErrorText(error));
+        await ctx.reply(userErrorText(error), withLogo("tired"));
         if (error.kind === "nokeys" || error.kind === "busy" || error.kind === "model") {
           await alertOwner(ownerErrorText(error, settings));
         } else if (error.kind === "fatal" || error.kind === "blocked") {
@@ -2031,7 +2053,7 @@ function registerAiChat(bot, {
           "🆕 Yangi suhbat: /new";
     await ctx.reply(
       hasLogo && !welcome.includes("🤖") ? `🤖 ${welcome}` : welcome,
-      { ...withLogo("animatedBadge"), reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
+      { ...withLogo("animatedBadge", "plus", "gift"), reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
     );
   });
 
@@ -2115,7 +2137,7 @@ function registerAiChat(bot, {
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
     await ctx.reply(
       `${logoMark("🆕")} Yangi suhbat boshlandi. Savolingizni yozing.`,
-      { ...withLogo("still"), ...(ctx.chat?.type === "private" ? { reply_markup: bottomMenu } : {}) },
+      { ...withLogo("still", "plus"), ...(ctx.chat?.type === "private" ? { reply_markup: bottomMenu } : {}) },
     );
   });
 
@@ -2715,7 +2737,7 @@ function registerAiChat(bot, {
         return;
       }
       states.delete(ctx.from.id);
-      await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${dayMonthYear(until)} gacha.`).catch(() => {});
+      await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${dayMonthYear(until)} gacha.`, withLogo("gift")).catch(() => {});
       const panel = await plusAdminPanel(`✅ ID ${text} uchun Plus ${dayMonthYear(until)} gacha yoqildi.`);
       await ctx.reply(panel.text, html(panel.markup));
       return;
@@ -2872,7 +2894,7 @@ function registerAiChat(bot, {
       { upsert: true },
     );
     if (joined) {
-      await ctx.reply(`${logoMark("👋")} Salom! Men sun'iy intellekt yordamchisiman.\n\n${groupHelp}`, withLogo("animatedBadge"))
+      await ctx.reply(`${logoMark("👋")} Salom! Men sun'iy intellekt yordamchisiman.\n\n${groupHelp}`, withLogo("animated"))
         .catch((error) => console.error(`@${doc.username} guruhga salom yozilmadi:`, error.message));
     }
   });
@@ -3011,7 +3033,7 @@ function registerAiChat(bot, {
     const inviteStep = loadInviteStep(ctx);
     const startedAt = Date.now();
     const queryReady = readyQuery || translateImagePrompt(request, subject, IMAGE_QUERY_TRANSLATOR);
-    const progressMessage = await ctx.reply(`${logoMark("🔎")} Rasm qidirilmoqda...`, withLogo("animated"));
+    const progressMessage = await ctx.reply("🔎 Rasm qidirilmoqda...", withLogo("searching"));
     const closeProgress = () =>
       bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
     try {
@@ -3041,7 +3063,7 @@ function registerAiChat(bot, {
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🔎 <b>${esc(found.title.slice(0, 200))}</b>\n${source}${found.credit ? `: ${esc(found.credit)}` : ""}${imageCredit("topdi")}`,
         parse_mode: "HTML",
-        ...withLogo("still"),
+        ...withLogo("still", "share"),
         ...ctx.sendOptions,
         ...(invite ? { reply_markup: invite } : {}),
       });
@@ -3103,7 +3125,7 @@ function registerAiChat(bot, {
     const inviteStep = loadInviteStep(ctx);
     const generationStartedAt = Date.now();
     const promptReady = englishPrompt || translateImagePrompt(request, subject);
-    const progressMessage = await ctx.reply(`${logoMark("🎨")} Rasm yaratilmoqda...\n0%`, withLogo("animated"));
+    const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%", withLogo("drawing"));
     // Tez-tez tahrirlansa, Telegram chatni cheklaydi (429) va tayyor rasm
     // yuborilmay kutib qoladi, shuning uchun foiz kam yangilanadi.
     const progressTimer = setInterval(() => {
@@ -3112,8 +3134,8 @@ function registerAiChat(bot, {
       bot.api("editMessageText", {
         chat_id: ctx.chat.id,
         message_id: progressMessage.message_id,
-        text: `${logoMark("🎨")} Rasm yaratilmoqda...\n${percent}%`,
-        ...withLogo("animated"),
+        text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
+        ...withLogo("drawing"),
       }).catch(() => {});
     }, ctx.chat.type === "private" ? 3000 : 6000);
     try {
@@ -3128,7 +3150,7 @@ function registerAiChat(bot, {
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(request.slice(0, 500))}${imageCredit("yasadi")}`,
         parse_mode: "HTML",
-        ...withLogo("still"),
+        ...withLogo("still", "share"),
         ...ctx.sendOptions,
         ...(invite ? { reply_markup: invite } : {}),
       });

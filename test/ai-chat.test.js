@@ -147,7 +147,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
 }
 
 /** Pastki tugmalarni oldin olgan foydalanuvchi: javob yozilishi bilan ko'rinadi. */
-const markMenuShown = (h) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { menuVersion: 2 } }, { upsert: true });
+const markMenuShown = (h) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { menuVersion: 3 } }, { upsert: true });
 
 async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
@@ -2180,7 +2180,7 @@ test("the answer that brings the bottom buttons is sent whole, because Telegram 
 
 test("the bot's own logo emojis appear only in its own bot and in the chosen places", async () => {
   const { decoratePayload } = require("../bots/premium-emojis");
-  const STILL = "5292275332244614986", BADGE = "5291899814663991860", ANIMATED = "5290034282734072400";
+  const STILL = "5292275332244614986", BADGE = "5291899814663991860";
   const h = setup({ username: "Astra_63_Bot", web: await searchWeb(), gemini: geminiReplies("GitHub logo", "2") });
   await enableCloudflare(h);
   await addKeys(h, GOOD_KEY);
@@ -2194,7 +2194,7 @@ test("the bot's own logo emojis appear only in its own bot and in the chosen pla
   const { emojiIds, ...plain } = fresh;
   assert.equal(decoratePayload("sendMessage", plain, { emojiIds, onReplyLabel() {} }).reply_markup.keyboard[0][0].icon_custom_emoji_id, STILL);
   await h.say(USER, "github logosini rasmini yubor");
-  assert.equal(sent(/Rasm qidirilmoqda/).payload.emojiIds["🤖"], ANIMATED);
+  assert.equal(sent(/Rasm qidirilmoqda/).payload.emojiIds["🔎"], "5289778895388719316");
   assert.match(sent(/topdi$/).payload.caption, /🤖 @Astra_63_Bot topdi$/);
   await h.say(USER, "🤖 Yangi chat");
   assert.equal(h.calls.filter((c) => /suhbat boshlandi/.test(c.payload.text || "")).length, 2);
@@ -2220,6 +2220,23 @@ test("logo emojis are swapped before Telegram sees them, unknown ones are droppe
   console.error = () => {};
   try { await h.controls.start(); } finally { console.error = error; }
   await h.say(USER, "/start");
-  assert.equal(h.calls.find((c) => /Assalomu/.test(c.payload.text || "")).payload.emojiIds, undefined);
+  assert.equal(h.calls.find((c) => /Assalomu/.test(c.payload.text || "")).payload.emojiIds, undefined, "unknown logos are not used");
   await h.controls.stop();
+});
+
+test("golden, gift, drawing and tired logos appear on their own messages", async () => {
+  const PLUS = "5291752480105869434", GIFT = "5289763863003183806", DRAWING = "5292227855676124711", TIRED = "5289835481582842831";
+  const h = setup({ username: "Astra_63_Bot" });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 1 } }, { upsert: true });
+  const ids = (pattern) => h.calls.filter((c) => c.payload.chat_id === USER && pattern.test(c.payload.text || "")).at(-1).payload.emojiIds;
+  await h.say(USER, "salom");
+  assert.equal(ids(/Salom!/)["⭐"], PLUS);
+  await h.say(USER, "yana");
+  assert.deepEqual([ids(/limit tugadi/)["🚫"], ids(/limit tugadi/)["🎁"]], [TIRED, GIFT]);
+  await h.say(USER, "/taklif");
+  assert.deepEqual([ids(/taklif qilish/)["🎁"], ids(/taklif qilish/)["📤"]], [GIFT, GIFT]);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.equal(ids(/Rasm yaratilmoqda/)["🎨"], DRAWING);
 });
