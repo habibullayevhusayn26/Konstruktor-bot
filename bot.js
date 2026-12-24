@@ -232,6 +232,7 @@ async function buildChild(doc) {
     onCancel: templateControls?.cancelPending,
     onUserUpdated: templateControls?.updateUser,
     onGetConnectedAccounts: templateControls?.getConnectedAccounts,
+    onGetGroupStats: templateControls?.getGroupStats,
   });
   return child;
 }

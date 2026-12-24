@@ -2067,6 +2067,7 @@ test("child admin panel opens sections and returns to the main menu", async () =
     doc,
     Bots: { updateOne: async () => ({ matchedCount: 1 }) },
     Subs: { countDocuments: async (filter) => (filter.createdAt ? 1 : 5) },
+    onGetGroupStats: async () => ({ total: 7, today: 2 }),
   });
   const press = (data) => bot.processUpdate({
     callback_query: { id: data, data, from: { id: 55 }, message: { chat: { id: 55, type: "private" }, message_id: 3 } },
@@ -2080,6 +2081,7 @@ test("child admin panel opens sections and returns to the main menu", async () =
 
   await press("admin:stats");
   assert.match(edits.at(-1).text, /Oxirgi 7 kun: 1/);
+  assert.match(edits.at(-1).text, /Guruhlar: 7 ta \(bugun faol: 2\)/);
 
   await press("admin:home");
   assert.match(edits.at(-1).text, /Foydalanuvchilar: 5 \(bugun \+1\)/);

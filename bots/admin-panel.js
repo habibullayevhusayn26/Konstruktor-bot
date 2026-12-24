@@ -316,6 +316,7 @@ function registerAdminPanel(bot, {
   encryptSecret,
   onUserUpdated,
   onGetConnectedAccounts,
+  onGetGroupStats,
 }) {
   let pendingAction = null;
   let broadcastDraft = null;
@@ -1096,7 +1097,7 @@ function registerAdminPanel(bot, {
         break;
       case "admin:stats": {
         const daysAgo = (days) => new Date(Date.now() - days * 86_400_000);
-        const [total, today, week, month, connectedAccounts] = await Promise.all([
+        const [total, today, week, month, connectedAccounts, groups] = await Promise.all([
           Subs.countDocuments({ botId: doc._id }),
           Subs.countDocuments({ botId: doc._id, createdAt: { $gte: dayStart() } }),
           Subs.countDocuments({ botId: doc._id, createdAt: { $gte: daysAgo(7) } }),
@@ -1104,6 +1105,7 @@ function registerAdminPanel(bot, {
           doc.type === "user-scheduler" && typeof onGetConnectedAccounts === "function"
             ? onGetConnectedAccounts()
             : Promise.resolve([]),
+          typeof onGetGroupStats === "function" ? onGetGroupStats() : null,
         ]);
         const connectedAccountsText = connectedAccounts
           .map(({ userId, accountId, username }) => {
@@ -1124,6 +1126,7 @@ function registerAdminPanel(bot, {
             `🆕 Bugun qo'shilgan: ${today}\n` +
             `📅 Oxirgi 7 kun: ${week}\n` +
             `🗓 Oxirgi 30 kun: ${month}\n` +
+            (groups ? `🏘 Guruhlar: ${groups.total} ta (bugun faol: ${groups.today})\n` : "") +
             (ageDays ? `📈 O'rtacha kunlik o'sish: ${(total / ageDays).toFixed(1)}\n` : "") +
             `🔒 Majburiy obuna: ${getRequiredChannels(doc).length} ta` +
             (doc.type === "user-scheduler"

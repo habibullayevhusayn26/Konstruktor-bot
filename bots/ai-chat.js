@@ -559,9 +559,19 @@ function registerAiChat(bot, {
   const groupUses = new Map(); // chatId -> Promise<{ day, count }>
   const saveGroupUses = (ctx, uses) => AiSettings.updateOne(
     { _id: `group:${ctx.chat.id}` },
-    { $set: { usesDay: uses.day, usesToday: uses.count } },
+    // Hisob joriy bo'lishidan oldin qo'shilgan guruh ham yozganida ro'yxatga kiradi.
+    { $set: { kind: "group", active: true, title: ctx.chat.title || "", usesDay: uses.day, usesToday: uses.count } },
     { upsert: true },
   ).catch((error) => console.error(`@${doc.username} guruh limiti saqlanmadi:`, error.message));
+
+  /** Bot hozir turgan guruhlar soni va ulardan bugun so'rov yuborganlari. */
+  async function groupStats() {
+    const [total, today] = await Promise.all([
+      AiSettings.countDocuments({ kind: "group", active: true }),
+      AiSettings.countDocuments({ kind: "group", active: true, usesDay: tashkentDay(), usesToday: { $gt: 0 } }),
+    ]);
+    return { total, today };
+  }
 
   /** Guruhning kunlik limitidan bitta so'rov oladi; tugagan bo'lsa aytadi va false qaytaradi. */
   async function takeGroupUse(ctx) {
@@ -1815,14 +1825,14 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const users = await AiUsers.countDocuments({ firstAt: { $exists: true } });
     const activeToday = await AiUsers.countDocuments({ firstAt: { $exists: true }, day: today });
-    const groups = await AiSettings.countDocuments({ kind: "group", active: true });
+    const groups = await groupStats();
     const top = await AiUsers.find({ firstAt: { $exists: true } }).sort({ total: -1 }).limit(5).toArray();
     const week = days.reduce((sum, item) => sum + item.requests, 0);
     return {
       text:
         "📊 <b>AI statistika</b>\n\n" +
         `👥 AI'dan foydalanganlar: <b>${users}</b> (bugun ${activeToday})\n` +
-        `🏘 Guruhlar: <b>${groups}</b>\n` +
+        `🏘 Guruhlar: <b>${groups.total}</b> (bugun faol ${groups.today})\n` +
         `💬 Bugun: <b>${days[0].requests}</b> so'rov · ${days[0].tokens.toLocaleString("uz-UZ")} token\n` +
         `📅 7 kun: <b>${week}</b> so'rov\n\n` +
         days.map((item) => `${item.day.slice(5)} — ${item.requests}`).join("\n") +
@@ -2972,6 +2982,7 @@ function registerAiChat(bot, {
       }
       return true;
     },
+    getGroupStats: groupStats,
     async cancelPending(ctx) {
       const userId = ctx?.from?.id;
       const deletedState = states.delete(userId);

@@ -1687,7 +1687,7 @@ test("an empty /ai asks for the question and joining a group is greeted and coun
   await member("member", "administrator");
   assert.equal(h.calls.filter((c) => /yordamchisiman/.test(c.payload.text || "")).length, 1);
   await h.press(OWNER, "aik:stats");
-  assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Guruhlar: <b>1<\/b>/);
+  assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Guruhlar: <b>1<\/b> \(bugun faol 0\)/);
   await member("administrator", "kicked");
   assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).active, false);
 });
@@ -1983,4 +1983,12 @@ test("a new day renews the group limit and a failed answer is not counted", asyn
   await groupMessage(h, "/ai salom");
   assert.equal(h.calls.some((c) => /limiti tugadi/.test(c.payload.text || "")), false);
   assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).usesToday, 0);
+});
+
+test("a group joined before counting began appears in statistics once it writes", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await groupMessage(h, "/ai salom");
+  await h.press(OWNER, "aik:stats");
+  assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Guruhlar: <b>1<\/b> \(bugun faol 1\)/);
 });
