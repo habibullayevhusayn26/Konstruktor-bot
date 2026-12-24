@@ -3,11 +3,27 @@ const { colorize, decoratePayload, isPremiumRejection, stripPremium } = require(
 
 const PREMIUM_RETRY_AFTER_MS = 10 * 60 * 1000;
 const MAX_REPLY_LABELS = 500;
+const API_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 180_000;
+// Telegram "sekinroq" (429) desa, xabar yo'qolmasligi uchun kutib qayta yuboriladi.
+const FLOOD_RETRIES = 2;
+const MAX_FLOOD_WAIT_S = 15;
+const FLOOD_RETRY_METHODS = /^(?:send(?!ChatAction)|copyMessage|answerPreCheckoutQuery)/;
 
 const CHAT_UPDATE_TYPES = [
   ["chat_join_request", "chatJoinRequest"],
   ["my_chat_member", "myChatMember"],
 ];
+
+/** Tartib saqlanishi kerak bo'lgan birlik: foydalanuvchi, u bo'lmasa chat. */
+function updateKey(update) {
+  for (const [type] of CHAT_UPDATE_TYPES) {
+    if (update[type]) return `chat:${update[type].chat?.id}`;
+  }
+  const source = update.message || update.callback_query || update.pre_checkout_query;
+  if (source?.from) return `user:${source.from.id}`;
+  return `chat:${(source || update.channel_post)?.chat?.id}`;
+}
 
 class BotConstructor {
   constructor(token, options = {}) {
@@ -23,6 +39,9 @@ class BotConstructor {
       disableLoading: options.disableLoading ?? false,
       loadingDelay: options.loadingDelay ?? 700,
       loadingInterval: options.loadingInterval ?? 1100,
+      // Bir vaqtda nechta foydalanuvchining xabari qayta ishlanishi.
+      concurrency: options.concurrency ?? 20,
+      maxPending: options.maxPending ?? 200,
     };
     this.middlewares = [];
     this.commands = new Map();
@@ -32,6 +51,7 @@ class BotConstructor {
     this.callbackHandlers = [];
     this.updateHandlers = new Map();
     this.running = false;
+    this.pollAbort = null;
     this.mongoClient = null;
     this.db = null;
     // Ikonkaga aylangan pastki menyu tugmalari: Telegram qaytaradigan matn -> asl matn.
@@ -152,13 +172,41 @@ class BotConstructor {
   }
 
   async _apiRequest(method, payload) {
-    const response = await fetch(`${this.apiUrl}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    return this._withFloodRetry(method, async () => {
+      const polling = method === "getUpdates";
+      // Muddatsiz so'rov osilib qolsa, bot javob bermay qo'yardi.
+      const timeout = AbortSignal.timeout(
+        polling ? (this.options.pollingTimeout + 15) * 1000 : API_TIMEOUT_MS,
+      );
+      const response = await fetch(`${this.apiUrl}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: polling && this.pollAbort
+          ? AbortSignal.any([timeout, this.pollAbort.signal])
+          : timeout,
+      });
+      return this._readApiResponse(response);
     });
-    const data = await response.json();
+  }
 
+  async _withFloodRetry(method, send) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await send();
+      } catch (error) {
+        const wait = Number(error.parameters?.retry_after);
+        if (
+          error.error_code !== 429 || !FLOOD_RETRY_METHODS.test(method) ||
+          attempt >= FLOOD_RETRIES || !(wait >= 0 && wait <= MAX_FLOOD_WAIT_S)
+        ) throw error;
+        await new Promise((resolve) => setTimeout(resolve, wait * 1000 + 200));
+      }
+    }
+  }
+
+  async _readApiResponse(response) {
+    const data = await response.json();
     if (!response.ok || !data.ok) {
       const error = new Error(
         data.description || `Telegram API xatosi: ${response.status}`,
@@ -231,24 +279,19 @@ class BotConstructor {
       const response = await fetch(`${this.apiUrl}/${method}`, {
         method: "POST",
         body: form,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
-      const data = await response.json();
-      if (!response.ok || !data.ok) {
-        const error = new Error(
-          data.description || `Telegram API xatosi: ${response.status}`,
-        );
-        error.error_code = data.error_code || response.status;
-        throw error;
-      }
-      return data.result;
+      return this._readApiResponse(response);
     };
 
-    return this._withPremium(method, options, upload);
+    return this._withPremium(method, options, (uploadOptions) =>
+      this._withFloodRetry(method, () => upload(uploadOptions)));
   }
 
   async downloadFile(filePath) {
     const response = await fetch(
       `https://api.telegram.org/file/bot${this.token}/${filePath}`,
+      { signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) },
     );
     if (!response.ok) {
       throw new Error(`Telegram faylini yuklab bo'lmadi: ${response.status}`);
@@ -595,13 +638,73 @@ class BotConstructor {
     }
   }
 
+  /**
+   * Bitta foydalanuvchining xabarlari ketma-ket, turli foydalanuvchilarniki
+   * bir vaqtda bajariladi: birovning sekin amali boshqalarni kuttirmaydi.
+   */
+  _createDispatcher() {
+    const { concurrency, maxPending } = this.options;
+    const queues = new Map(); // foydalanuvchi yoki chat -> kutayotgan update'lar
+    const ready = [];
+    const waiters = [];
+    let active = 0;
+    let pending = 0;
+
+    const run = async (key) => {
+      const { update, done } = queues.get(key)[0];
+      try {
+        await this.processUpdate(update);
+      } catch (error) {
+        console.error(`Update ${update.update_id} bajarilmadi:`, error.message);
+      }
+      active--;
+      pending--;
+      const queue = queues.get(key);
+      queue.shift();
+      if (queue.length) ready.push(key);
+      else queues.delete(key);
+      done();
+      waiters.splice(0).forEach((wake) => wake());
+      next();
+    };
+    const next = () => {
+      while (active < concurrency && ready.length) {
+        active++;
+        run(ready.shift());
+      }
+    };
+    const waitUntil = async (condition) => {
+      while (!condition()) await new Promise((resolve) => waiters.push(resolve));
+    };
+
+    return {
+      add: (update) => new Promise((done) => {
+        const key = updateKey(update);
+        const queue = queues.get(key);
+        pending++;
+        if (queue) queue.push({ update, done });
+        else {
+          queues.set(key, [{ update, done }]);
+          ready.push(key);
+        }
+        next();
+      }),
+      hasRoom: () => waitUntil(() => pending < maxPending),
+      drain: () => waitUntil(() => pending === 0),
+    };
+  }
+
   async launch() {
     if (this.running) return;
     this.running = true;
+    this.pollAbort = new AbortController();
+    const dispatcher = this._createDispatcher();
     let offset = 0;
+    let confirmed = 0;
 
     while (this.running) {
       try {
+        confirmed = offset;
         const updates = await this.api("getUpdates", {
           offset,
           timeout: this.options.pollingTimeout,
@@ -611,12 +714,12 @@ class BotConstructor {
         for (const update of updates) {
           if (!this.running) break;
           offset = update.update_id + 1;
-          try {
-            await this.processUpdate(update);
-          } catch (error) {
-            console.error(`Update ${update.update_id} bajarilmadi:`, error.message);
-          }
+          const done = dispatcher.add(update);
+          // To'lov saqlanmaguncha Telegram'ga "qabul qilindi" deyilmaydi:
+          // server shu payt o'chsa, xabar qayta keladi.
+          if (update.message?.successful_payment) await done;
         }
+        await dispatcher.hasRoom();
       } catch (error) {
         if (!this.running) break;
         console.error("Telegram polling xatosi:", error.message);
@@ -624,6 +727,12 @@ class BotConstructor {
           setTimeout(resolve, this.options.retryDelay),
         );
       }
+    }
+
+    // Boshlangan ishlar tugatiladi va qayta kelmasligi uchun tasdiqlanadi.
+    await dispatcher.drain();
+    if (offset !== confirmed) {
+      await this.api("getUpdates", { offset, limit: 1, timeout: 0 }).catch(() => {});
     }
   }
 
@@ -642,6 +751,9 @@ class BotConstructor {
 
   stop() {
     this.running = false;
+    const pollAbort = this.pollAbort;
+    this.pollAbort = null; // yakuniy tasdiqlash so'rovi bekor qilinmasin
+    pollAbort?.abort();
   }
 
   async setWebhook(url, options = {}) {

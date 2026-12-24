@@ -136,19 +136,22 @@ async function backfillSubscribers({ doc, Subs, AiUsers, UserSchedulerUsers }) {
   return result.upsertedCount || 0;
 }
 
+// Obuna tasdiqlangach, shu vaqt ichida Telegram'dan qayta so'ralmaydi.
+const MEMBER_CACHE_MS = 2 * 60_000;
+
 function registerSubscriptionGate(bot, { doc, Subs }) {
-  const persistedSubscribers = new Map();
+  const persistedSubscribers = new Set();
   const memberCache = new Map();
   const persistSubscriber = async (ctx) => {
     const userId = ctx.from.id;
-    const now = Date.now();
-    if (now - (persistedSubscribers.get(userId) || 0) < 60_000) return;
+    // Yozuv faqat bir marta yaratiladi, har xabarda bazaga murojaat kerak emas.
+    if (persistedSubscribers.has(userId)) return;
     const result = await Subs.updateOne(
       { botId: doc._id, userId },
       { $setOnInsert: { createdAt: new Date() } },
       { upsert: true },
     );
-    persistedSubscribers.set(userId, now);
+    persistedSubscribers.add(userId);
     // AI Chat yangi foydalanuvchi haqida egasiga o'zi xabar beradi.
     if (result.upsertedCount > 0 && userId !== doc.ownerId && doc.type !== "ai-chat") {
       const label = ctx?.from?.username
@@ -161,7 +164,7 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
         console.error(`Yangi obunachi haqida bot egasiga xabar yuborib bo'lmadi:`, error.message),
       );
     }
-    if (persistedSubscribers.size > 2000) {
+    if (persistedSubscribers.size > 20_000) {
       persistedSubscribers.delete(persistedSubscribers.keys().next().value);
     }
   };
@@ -223,19 +226,19 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
       ctx.handled = false;
       return;
     }
-    const missingChannels = [];
-    for (const channel of requiredChannels) {
+    const subscribed = await Promise.all(requiredChannels.map(async (channel) => {
       try {
         const member = await bot.api("getChatMember", {
           chat_id: channel.chatId,
           user_id: ctx.from.id,
         });
-        if (!isMember(member)) missingChannels.push(channel);
+        return isMember(member);
       } catch (error) {
         console.error(`@${doc.username} ${channel.title} obunasini tekshirib bo'lmadi:`, error.message);
-        missingChannels.push(channel);
+        return false;
       }
-    }
+    }));
+    const missingChannels = requiredChannels.filter((_channel, index) => !subscribed[index]);
 
     if (!missingChannels.length) {
       try {
@@ -245,7 +248,7 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
       }
       memberCache.set(ctx.from.id, {
         cacheKey,
-        expiresAt: Date.now() + 5000,
+        expiresAt: Date.now() + MEMBER_CACHE_MS,
       });
       if (memberCache.size > 2000) {
         memberCache.delete(memberCache.keys().next().value);

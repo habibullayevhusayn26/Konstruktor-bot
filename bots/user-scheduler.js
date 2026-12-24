@@ -3586,6 +3586,8 @@ function registerUserScheduler(bot, options) {
       delete doc.userAccount;
       delete doc.userSchedule;
     })();
+    // Vaqtinchalik baza xatosi botni qayta ishga tushirilguncha to'xtatib qo'ymasin.
+    migrationPromise.catch(() => { migrationPromise = null; });
     return migrationPromise;
   }
 

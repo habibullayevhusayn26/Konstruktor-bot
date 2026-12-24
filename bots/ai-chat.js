@@ -118,15 +118,20 @@ const CLOUDFLARE_IMAGE_FALLBACK_MODEL = "@cf/stabilityai/stable-diffusion-xl-bas
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const STREAM_TIMEOUT_MS = 120_000;
-const LIVE_SEARCH_TIMEOUT_MS = 5000;
+const LIVE_SEARCH_TIMEOUT_MS = 3500;
+const EXCHANGE_CACHE_MS = 10 * 60_000;
+const KEYS_CACHE_MS = 30_000;
+const STOP_WAIT_MS = 20_000;
 // Javob yozilayotganda xabar shu oraliqda yangilanadi (Telegram tez-tez tahrirni cheklaydi).
 const STREAM_EDIT_MS = 1500;
-const STREAM_FIRST_CHARS = 60;
+const STREAM_FIRST_CHARS = 25;
 const DEFAULT_STICKER_SET = "UtyaDuck";
 const STICKER_EVERY_ANSWERS = 3;
 const STICKER_MARKER = /\[\[STICKER:([^\]]*)\]\]/;
 const stickerKey = (emoji) => String(emoji || "").replace(/\uFE0F/g, "").trim();
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
+// Kunlik kvota tugagan token har daqiqada behuda sinalmasin.
+const DAILY_LIMIT_COOLDOWN_MS = 60 * 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
 const MAX_KEY_ATTEMPTS = 5;
 const TELEGRAM_CHUNK = 3900;
@@ -261,7 +266,14 @@ function classifyGeminiError(status, body) {
     (error.details || []).find((detail) => detail?.reason)?.reason || error.status || "",
   );
   if (status === 429 || reason === "RESOURCE_EXHAUSTED") {
-    return new GeminiError(message, { status, reason, kind: "rate" });
+    const rateError = new GeminiError(message, { status, reason, kind: "rate" });
+    const details = Array.isArray(error.details) ? error.details : [];
+    const retrySeconds = Number.parseFloat(details.find((detail) => detail?.retryDelay)?.retryDelay);
+    if (retrySeconds > 0) rateError.retryAfterMs = Math.ceil(retrySeconds * 1000);
+    if (details.some((detail) => (detail?.violations || []).some((item) => /PerDay/i.test(item?.quotaId || "")))) {
+      rateError.retryAfterMs = Math.max(rateError.retryAfterMs || 0, DAILY_LIMIT_COOLDOWN_MS);
+    }
+    return rateError;
   }
   if (
     status === 401 || status === 403 ||
@@ -342,7 +354,7 @@ async function geminiRequest(fetchImpl, path, key, { method = "POST", body, onTe
     const error = classifyGeminiError(response.status, data);
     const retryAfter = response.headers?.get?.("retry-after");
     const retrySeconds = Number(retryAfter);
-    if (Number.isFinite(retrySeconds) && retrySeconds > 0) error.retryAfterMs = retrySeconds * 1000;
+    if (retrySeconds > 0) error.retryAfterMs = Math.max(error.retryAfterMs || 0, retrySeconds * 1000);
     throw error;
   }
   return data;
@@ -363,15 +375,6 @@ async function fetchLiveExchange(fetchImpl) {
     .map((item) => `1 ${item.Ccy} = ${item.Rate} UZS (${item.Date || "sana ko'rsatilmagan"})`);
   if (!lines.length) return null;
   return `Rasmiy valyuta kurs ma'lumoti:\n${lines.join("\n")}`;
-}
-
-async function getLiveContext(fetchImpl, text) {
-  if (!EXCHANGE_PATTERN.test(String(text || ""))) return null;
-  try {
-    return await fetchLiveExchange(fetchImpl);
-  } catch {
-    return null;
-  }
 }
 
 function registerAiChat(bot, {
@@ -400,10 +403,23 @@ function registerAiChat(bot, {
   const states = new Map();
   const memoryStates = new Set();
   const inFlight = new Set();
+  const runningTasks = new Set();
+  const knownUsers = new Set();
+  const resetWhileBusy = new Set(); // javob yozilayotganda /new bosganlar
   let lastOwnerAlert = 0;
   let settingsCache = { at: 0, value: null };
 
   const isOwner = (ctx) => Number(ctx.from?.id) === ownerId;
+
+  // Rasmiy kurs kuniga bir marta o'zgaradi: har savolda qayta yuklanmaydi.
+  let exchangeCache = { at: 0, value: null };
+  async function getLiveContext(text) {
+    if (!EXCHANGE_PATTERN.test(String(text || ""))) return null;
+    if (exchangeCache.value && Date.now() - exchangeCache.at < EXCHANGE_CACHE_MS) return exchangeCache.value;
+    const value = await fetchLiveExchange(fetchImpl).catch(() => null);
+    if (value) exchangeCache = { at: Date.now(), value };
+    return value;
+  }
 
   /**
    * Bitta foydalanuvchining bir vaqtda faqat bitta uzoq so'rovi bo'lishi.
@@ -426,6 +442,8 @@ function registerAiChat(bot, {
         inFlight.delete(userId);
       }
     })();
+    runningTasks.add(running);
+    running.finally(() => runningTasks.delete(running));
     return background ? undefined : running;
   }
   const html = (reply_markup) => ({
@@ -642,6 +660,8 @@ function registerAiChat(bot, {
   async function trackAiUser(ctx) {
     if (ctx.chat?.type !== "private" || !ctx.from) return false;
     const userId = ctx.from.id;
+    // Yozuvi borligi ma'lum foydalanuvchi uchun bazaga qayta murojaat qilinmaydi.
+    if (knownUsers.has(userId)) return false;
     const userInfo = {
       firstName: ctx.from.first_name || "",
       username: ctx.from.username || null,
@@ -665,12 +685,15 @@ function registerAiChat(bot, {
       );
       isNew = firstUse.matchedCount > 0;
     }
+    if (knownUsers.size > 20_000) knownUsers.clear();
+    knownUsers.add(userId);
 
     if (isNew && Number(userId) !== ownerId) {
       const name = ctx.from.username
         ? `@${esc(ctx.from.username)}`
         : esc(ctx.from.first_name || `ID ${userId}`);
-      await bot.sendMessage(
+      // Yangi foydalanuvchining birinchi javobi bu xabarni kutmaydi.
+      bot.sendMessage(
         ownerId,
         `👤 <b>AI Chat'ga yangi foydalanuvchi</b>\n${name}\nTelegram ID: <code>${userId}</code>`,
         html({ inline_keyboard: [[{ text: "📊 AI statistika", callback_data: "aik:stats" }]] }),
@@ -695,6 +718,7 @@ function registerAiChat(bot, {
       }
       // Limit yoki tarmoq xatosi tokenning o'zi yaroqsizligini anglatmaydi.
     }
+    keysCache = null;
     await AiKeys.insertOne({
       _id: crypto.randomBytes(6).toString("hex"),
       hash,
@@ -711,6 +735,7 @@ function registerAiChat(bot, {
       disabledReason: null,
       addedAt: new Date(),
     });
+    keysCache = null;
     return { status: "added", mask: maskKey(key) };
   }
 
@@ -724,12 +749,26 @@ function registerAiChat(bot, {
     return String(left._id).localeCompare(String(right._id));
   }
 
+  // Faol tokenlar xotirada turadi; admin o'zgartirsa, darhol qayta o'qiladi.
+  let keysCache = null;
   async function usableKeys() {
     const now = Date.now();
-    const keys = await AiKeys.find({ active: true }).toArray();
-    return keys
-      .filter((key) => !key.cooldownUntil || new Date(key.cooldownUntil).getTime() <= now)
-      .sort(compareKeys);
+    if (!keysCache || now - keysCache.at > KEYS_CACHE_MS) {
+      const loading = { at: now, list: null };
+      keysCache = loading;
+      loading.list = AiKeys.find({ active: true }).toArray().then((keys) => keys.sort(compareKeys));
+      loading.list.catch(() => { if (keysCache === loading) keysCache = null; });
+    }
+    return (await keysCache.list)
+      .filter((key) => key.active && (!key.cooldownUntil || new Date(key.cooldownUntil).getTime() <= now));
+  }
+
+  /** Holat xotirada shu zahoti yangilanadi, bazaga yozish javobni kuttirmaydi. */
+  function updateKey(keyDoc, $set, $inc = null) {
+    Object.assign(keyDoc, $set);
+    for (const [field, amount] of Object.entries($inc || {})) keyDoc[field] = (Number(keyDoc[field]) || 0) + amount;
+    AiKeys.updateOne({ _id: keyDoc._id }, { $set, ...($inc ? { $inc } : {}) })
+      .catch((error) => console.error(`@${doc.username} token holati saqlanmadi:`, error.message));
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
@@ -762,11 +801,9 @@ function registerAiChat(bot, {
       try {
         key = decryptSecret(keyDoc.keyEncrypted);
       } catch {
-        await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { active: false, disabledReason: "Shifrni ochib bo'lmadi" } });
+        updateKey(keyDoc, { active: false, disabledReason: "Shifrni ochib bo'lmadi" });
         continue;
       }
-      // Javobni kechiktirmaslik uchun kutilmaydi.
-      AiKeys.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
       let keyFinished = false;
       for (const model of modelCandidates) {
         let data;
@@ -782,18 +819,16 @@ function registerAiChat(bot, {
           lastError = error;
           if (error.kind === "model") continue;
           if (error.kind === "rate") {
-            await AiKeys.updateOne({ _id: keyDoc._id }, {
-              $set: { cooldownUntil: new Date(Date.now() + (error.retryAfterMs || RATE_LIMIT_COOLDOWN_MS)), lastError: "Limit tugadi" },
-              $inc: { fails: 1 },
-            });
+            updateKey(keyDoc, {
+              cooldownUntil: new Date(Date.now() + (error.retryAfterMs || RATE_LIMIT_COOLDOWN_MS)), lastError: "Limit tugadi",
+            }, { fails: 1 });
             keyFinished = true;
             break;
           }
           if (error.kind === "invalid") {
-            await AiKeys.updateOne({ _id: keyDoc._id }, {
-              $set: { active: false, disabledReason: error.message.slice(0, 200), lastError: "Yaroqsiz" },
-              $inc: { fails: 1 },
-            });
+            updateKey(keyDoc, {
+              active: false, disabledReason: error.message.slice(0, 200), lastError: "Yaroqsiz",
+            }, { fails: 1 });
             await alertOwner(
               `⚠️ <b>Gemini API token o'chirildi</b>\n<code>${esc(keyDoc.mask)}</code> yaroqsiz: ${esc(error.message.slice(0, 200))}`,
             );
@@ -801,26 +836,21 @@ function registerAiChat(bot, {
             break;
           }
           if (error.kind === "retry") {
-            await AiKeys.updateOne({ _id: keyDoc._id }, {
-              $set: { cooldownUntil: new Date(Date.now() + SERVER_ERROR_COOLDOWN_MS), lastError: error.message.slice(0, 200) },
-              $inc: { fails: 1 },
-            });
+            updateKey(keyDoc, {
+              cooldownUntil: new Date(Date.now() + SERVER_ERROR_COOLDOWN_MS), lastError: error.message.slice(0, 200),
+            }, { fails: 1 });
             keyFinished = true;
             break;
           }
           throw error;
         }
         const today = tashkentDay();
-        await AiKeys.updateOne({
-          _id: keyDoc._id,
-        }, {
-          $inc: { uses: 1 },
-          $set: {
-            usesToday: keyDoc.usesDay === today ? (Number(keyDoc.usesToday) || 0) + 1 : 1,
-            usesDay: today,
-            lastError: null,
-          },
-        });
+        const sameDay = keyDoc.usesDay === today;
+        updateKey(
+          keyDoc,
+          { usesDay: today, lastError: null, lastUsedAt: new Date(), ...(sameDay ? {} : { usesToday: 1 }) },
+          { uses: 1, ...(sameDay ? { usesToday: 1 } : {}) },
+        );
         const candidate = data?.candidates?.[0];
         const text = (candidate?.content?.parts || [])
           .filter((part) => typeof part.text === "string" && !part.thought)
@@ -841,7 +871,7 @@ function registerAiChat(bot, {
   /* ---------- Foydalanuvchi suhbati ---------- */
   async function typingLoop(chatId, stopSignal) {
     while (!stopSignal.stopped) {
-      await bot.api("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+      bot.api("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
       for (let waited = 0; waited < 4500 && !stopSignal.stopped; waited += 250) await sleep(250);
     }
   }
@@ -966,8 +996,10 @@ function registerAiChat(bot, {
   async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
     // Bir vaqtda bitta so'rov qulfi runLocked() ichida olinadi.
     const userId = ctx.from.id;
-    await trackAiUser(ctx);
-    const [settings, storedUser] = await Promise.all([getSettings(), AiUsers.findOne({ _id: userId })]);
+    resetWhileBusy.delete(userId);
+    const [settings, storedUser] = await Promise.all([
+      getSettings(), AiUsers.findOne({ _id: userId }), trackAiUser(ctx),
+    ]);
     const today = tashkentDay();
     const user = storedUser || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
@@ -983,7 +1015,7 @@ function registerAiChat(bot, {
     const stickerAllowed = stickers.size > 0 && sinceSticker >= STICKER_EVERY_ANSWERS;
     let live = createLiveAnswer(ctx.chat.id);
     const typing = { stopped: false };
-    const typingDone = typingLoop(ctx.chat.id, typing);
+    typingLoop(ctx.chat.id, typing);
     try {
       const history = trimHistory(user.history);
       const parts = [];
@@ -993,7 +1025,7 @@ function registerAiChat(bot, {
         : "Salom.";
       let userText = text || defaultPrompt;
       const canSearch = !systemPromptOverride;
-      const liveContext = await getLiveContext(fetchImpl, userText);
+      const liveContext = await getLiveContext(userText);
       if (liveContext) {
         userText = `${userText}\n\n[Jonli internet ma'lumotlari — tekshiruv va vaqtni e'tiborga ol; agar manba yoki sana kerak bo'lsa ayt; eski yoki isbotlanmagan ma'lumotni tasdiqlama]\n${liveContext}`;
       }
@@ -1008,7 +1040,8 @@ function registerAiChat(bot, {
         const memories = includeMemory && Array.isArray(user.memory)
           ? user.memory.filter((item) => typeof item === "string" && item.trim()).slice(-MEMORY_ENTRIES)
           : includeMemory && typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
-        const chatPrompt = `${settings.systemPrompt}\n\nBugungi sana: ${today}, ${tashkentClock()} (Toshkent vaqti, UTC+5).` +
+        // O'zgaruvchan qism (soat, egalik) oxirida: bir xil boshlanishni Gemini keshdan tez o'qiydi.
+        const chatContext = `\n\nBugungi sana: ${today}, ${tashkentClock()} (Toshkent vaqti, UTC+5).` +
           " «Hozir», «bugun», «bu yil», yosh va muddatlarni shu sanadan hisobla. Bu sana faqat o'zing tekshirishing uchun: " +
           "javobda «... holatiga ko'ra» deb yozma, to'g'ridan-to'g'ri ma'lumotning o'zini ayt. " +
           "Soat, sana yoki hafta kuni so'ralsa, internetdan qidirma va taxmin qilma: aynan shu vaqtni ayt, boshqa shahar vaqtini shundan hisobla. " +
@@ -1019,14 +1052,13 @@ function registerAiChat(bot, {
           contents,
           memories,
           systemPromptOverride ||
-            `${chatPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}${SEARCH_RULE}${chatExtras}`,
+            `${settings.systemPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}${SEARCH_RULE}${chatExtras}${chatContext}`,
           streaming ? live.update : null,
         );
         const searchQuery = canSearch && SEARCH_MARKER.exec(result.text)?.[1].replace(/\s+/g, " ").trim().slice(0, 200);
         if (searchQuery) {
-          await live.discard();
+          const [found] = await Promise.all([searchWeb(fetchImpl, searchQuery), live.discard()]);
           live = createLiveAnswer(ctx.chat.id);
-          const found = await searchWeb(fetchImpl, searchQuery);
           const checked = await generate(
             [...contents.slice(0, -1), {
               role: "user",
@@ -1035,7 +1067,7 @@ function registerAiChat(bot, {
               }],
             }],
             memories,
-            `${chatPrompt}${SEARCH_ANSWER_RULE}${chatExtras}`,
+            `${settings.systemPrompt}${SEARCH_ANSWER_RULE}${chatExtras}${chatContext}`,
             streaming ? live.update : null,
           );
           result = { text: checked.text, tokens: result.tokens + checked.tokens };
@@ -1129,14 +1161,16 @@ function registerAiChat(bot, {
       if (!answerText) answerText = memoryChanged ? "🧠 Xotira yangilandi." : "🤔 Javob tayyorlab bo'lmadi, savolni boshqacha yozib ko'ring.";
       await live.finish(answerText);
       answersSinceSticker.set(userId, sinceSticker + 1);
-      if (stickerAllowed && stickerEmoji) await sendSticker(ctx.chat.id, userId, stickers, stickerEmoji);
+      const stickerSent = stickerAllowed && stickerEmoji
+        ? sendSticker(ctx.chat.id, userId, stickers, stickerEmoji)
+        : null;
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
-      await AiUsers.updateOne(
+      const saveUser = AiUsers.updateOne(
         { _id: userId },
         {
           $set: {
-            history: trimHistory([...history, { role: "user", text: stored }, { role: "model", text: answerText }]),
+            history: resetWhileBusy.delete(userId) ? [] : trimHistory([...history, { role: "user", text: stored }, { role: "model", text: answerText }]),
             day: today,
             todayCount: usedToday + 1,
             firstName: ctx.from.first_name || "",
@@ -1148,14 +1182,13 @@ function registerAiChat(bot, {
         },
         { upsert: true },
       );
-      await AiSettings.updateOne(
+      await Promise.all([saveUser, stickerSent, AiSettings.updateOne(
         { _id: `day:${today}` },
         { $inc: { requests: 1, tokens: result.tokens } },
         { upsert: true },
-      );
+      )]);
     } finally {
       typing.stopped = true;
-      await typingDone;
     }
   }
 
@@ -1747,6 +1780,7 @@ function registerAiChat(bot, {
     await trackAiUser(ctx);
     memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
+    if (inFlight.has(ctx.from.id)) resetWhileBusy.add(ctx.from.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
     await ctx.reply("🆕 Yangi suhbat boshlandi. Savolingizni yozing.");
   });
@@ -1973,11 +2007,13 @@ function registerAiChat(bot, {
         return;
       case "on":
       case "off":
+        keysCache = null;
         await AiKeys.updateOne({ _id: arg }, {
           $set: action === "on"
             ? { active: true, disabledReason: null, cooldownUntil: null }
             : { active: false, disabledReason: ADMIN_PAUSED },
         });
+        keysCache = null;
         await ctx.answer({ text: action === "on" ? "Token yoqildi" : "Token to'xtatildi" });
         await show(await keyPanel(arg));
         return;
@@ -1987,6 +2023,7 @@ function registerAiChat(bot, {
         return;
       case "delok":
         await AiKeys.deleteOne({ _id: arg });
+        keysCache = null;
         await ctx.answer({ text: "Token o'chirildi" });
         await show(await keysPanel(0));
         return;
@@ -2574,7 +2611,7 @@ function registerAiChat(bot, {
       let image = await generateCloudflareImage(refineImagePrompt(imagePrompt, request), requestedSize);
       image = await resizeGeneratedImage(image, requestedSize);
       clearInterval(progressTimer);
-      await bot.api("editMessageText", {
+      bot.api("editMessageText", {
         chat_id: ctx.chat.id,
         message_id: progressMessage.message_id,
         text: "✅ Rasm tayyor! Yuborilmoqda...",
@@ -2605,12 +2642,20 @@ function registerAiChat(bot, {
       async start() {
         plus.start().catch((error) => console.error(`@${doc.username} ${PLUS_NAME} ulanmadi:`, error.message));
       },
-      stop: () => plus.stop(),
       async delete() {
         if ((await plus.getConfig()).sessionEncrypted) await plus.disconnect();
         await plus.stop();
       },
     } : {}),
+    // Yozilayotgan javoblar tugashini kutadi: bot yangilanayotganda ular yo'qolmasin.
+    async stop() {
+      let timer;
+      await Promise.all([plus?.stop(), Promise.race([
+        Promise.allSettled([...runningTasks]),
+        new Promise((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS); }),
+      ])]);
+      clearTimeout(timer);
+    },
     async cancelPending(ctx) {
       const userId = ctx?.from?.id;
       const deletedState = states.delete(userId);

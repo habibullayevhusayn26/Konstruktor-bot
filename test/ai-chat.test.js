@@ -1581,3 +1581,58 @@ test("/limit shows usage, plan and the time left until the reset", async (t) => 
   await h.say(USER, "/limit");
   assert.match(h.texts(USER).at(-1), /<b>0\/6<\/b> ishlatildi, <b>6 ta<\/b> qoldi[\s\S]*Yangilanishiga/);
 });
+
+test("a key whose daily quota is over is not retried every minute", () => {
+  const { classifyGeminiError } = registerAiChat;
+  const quota = (quotaId, retryDelay) => ({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota", details: [
+    { violations: [{ quotaId }] }, { retryDelay },
+  ] } });
+  assert.equal(classifyGeminiError(429, quota("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "34.5s")).retryAfterMs, 34_500);
+  assert.equal(classifyGeminiError(429, quota("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "34s")).retryAfterMs, 3_600_000);
+  assert.equal(classifyGeminiError(429, {}).retryAfterMs, undefined);
+});
+
+test("keys, known users and the exchange rate are not reloaded for every message", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "dollar kursi qancha");
+  let keyReads = 0;
+  const find = h.db.AiKeys.find;
+  h.db.AiKeys.find = (...args) => { keyReads++; return find(...args); };
+  let upserts = 0;
+  const updateOne = h.db.AiUsers.updateOne;
+  h.db.AiUsers.updateOne = (...args) => { upserts++; return updateOne(...args); };
+  await h.say(USER, "euro kursi qancha");
+  assert.equal(keyReads, 0);
+  assert.equal(upserts, 1, "only the finished answer is saved");
+  assert.equal(h.requests.filter((r) => r.url.includes("cbu.uz")).length, 1);
+  assert.equal([...h.db.AiKeys.docs.values()][0].usesToday, 2);
+
+  // Egasi tokenni o'chirsa, kesh eskirib qolmaydi.
+  await h.press(OWNER, `aik:off:${[...h.db.AiKeys.docs.keys()][0]}`);
+  await h.say(USER, "yana savol");
+  assert.match(h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text, /so'rovlar juda ko'p/);
+});
+
+test("/new during an answer really starts a new chat, and stop() waits for the answer", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const h = setup({
+    background: true,
+    gemini: async () => {
+      await gate;
+      return jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Kechikkan javob" }] } }] });
+    },
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "eski mavzu");
+  await h.say(USER, "/new");
+  let stopped = false;
+  const stopping = h.controls.stop().then(() => { stopped = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stopped, false);
+  release();
+  await stopping;
+  assert.ok(h.calls.some((c) => c.payload.text === "Kechikkan javob"));
+  assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
+});

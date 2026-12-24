@@ -34,6 +34,7 @@ const {
   registerSubscriptionGate,
 } = require("./bots/admin-panel");
 const normalizeBotType = require("./bots/normalize-bot-type");
+const { keepConnectionsAlive } = require("./bots/http-keepalive");
 
 const {
   TELEGRAM_BOT_TOKEN,
@@ -58,6 +59,9 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || "")
   .filter(Boolean);
 const MAX_BOTS = Number(process.env.MAX_BOTS_PER_USER || 3);
 const BILLING_CHECK_INTERVAL_MS = 60_000;
+const GATE_CACHE_MS = 2 * 60_000;
+// Rasm va audio bilan ishlaydigan botlar xotirani ko'p oladi: parallel ish cheklanadi.
+const HEAVY_BOT_TYPES = new Set(["watermark", "file-editor", "image-text"]);
 
 for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN,
@@ -172,7 +176,10 @@ async function buildChild(doc) {
 
   const child = new BotConstructor(
     decrypt(doc.token),
-    { disableLoading: doc.type === "user-scheduler" || doc.type === "ai-chat" },
+    {
+      disableLoading: doc.type === "user-scheduler" || doc.type === "ai-chat",
+      ...(HEAVY_BOT_TYPES.has(doc.type) ? { concurrency: 2 } : {}),
+    },
   );
   child.config = doc;
   const AiUsers = ConstructorDb.collection(`ai_users_${doc._id}`);
@@ -759,6 +766,7 @@ async function getOwned(ctx, id) {
 
 /* ---------- Asosiy ---------- */
 async function main() {
+  await keepConnectionsAlive();
   const mother = new BotConstructor(TELEGRAM_BOT_TOKEN);
   await mother.connectDatabase(MONGODB_URI);
   ConstructorDb = mother.db;
@@ -981,6 +989,7 @@ async function main() {
     });
 
   const recentUserWrites = new Map();
+  const gatePassed = new Map(); // userId -> { chats, until }
   mother.use(async (ctx) => {
     if (!ctx.from) return;
     const userId = ctx.from.id;
@@ -1003,21 +1012,24 @@ async function main() {
     }
     if (ctx.chat?.type !== "private") return;
     const constructorGateChats = getConstructorGateChats();
-    if (!isAdmin(userId) && constructorGateChats.length) {
-      const missingChats = [];
-      for (const chat of constructorGateChats) {
+    const gateKey = constructorGateChats.map((chat) => chat.chatId).join(",");
+    const passed = gatePassed.get(userId);
+    const gateFresh = passed?.chats === gateKey && passed.until > Date.now();
+    if (!isAdmin(userId) && constructorGateChats.length && !gateFresh) {
+      const joined = await Promise.all(constructorGateChats.map(async (chat) => {
         try {
           const member = await mother.api("getChatMember", {
             chat_id: chat.chatId,
             user_id: userId,
           });
-          const isMember = ["creator", "administrator", "member"].includes(member.status) ||
+          return ["creator", "administrator", "member"].includes(member.status) ||
             (member.status === "restricted" && member.is_member);
-          if (!isMember) missingChats.push(chat);
         } catch (error) {
-          missingChats.push(chat);
+          console.error(`Majburiy obunani tekshirib bo'lmadi (${chat.title}):`, error.message);
+          return false;
         }
-      }
+      }));
+      const missingChats = constructorGateChats.filter((_chat, index) => !joined[index]);
       if (missingChats.length) {
           ctx.handled = true;
           await ctx.reply(
@@ -1032,6 +1044,8 @@ async function main() {
           );
           return;
         }
+      gatePassed.set(userId, { chats: gateKey, until: Date.now() + GATE_CACHE_MS });
+      if (gatePassed.size > 5000) gatePassed.delete(gatePassed.keys().next().value);
     }
     const name = ctx.from.first_name;
     const username = ctx.from.username || null;

@@ -1,6 +1,6 @@
 // Yangi faktlarni internetdan topish: Vikipediya (aniq ma'lumot) va Google News
 // (oxirgi sarlavhalar). Ikkalasi ham bepul va API kalit talab qilmaydi.
-const TIMEOUT_MS = 5000;
+const TIMEOUT_MS = 3500;
 const HEADERS = { "User-Agent": "KonstruktorBot/1.0 (Telegram bot; web search)" };
 const MAX_ARTICLES = 4;
 const ARTICLE_CHARS = 1200;
