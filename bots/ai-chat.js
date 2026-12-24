@@ -502,22 +502,37 @@ function registerAiChat(bot, {
       return;
     }
     const { cardNumber, cardOwner } = await plus.getConfig();
-    await ctx.reply(
-      `💳 <b>${PLUS_NAME} uchun to'lov</b>\n\n` +
-        `Karta: <code>${cardNumber.replace(/(\d{4})(?=\d)/g, "$1 ")}</code>\n` +
-        (cardOwner ? `Egasi: <b>${esc(cardOwner)}</b>\n` : "") +
-        `Summa: <b>${money(order.amount)} so'm</b>\n\n` +
-        `❗️ Aynan <b>${money(order.amount)} so'm</b> o'tkazing, yaxlitlamang. Bot to'lovingizni shu summadan taniydi.\n\n` +
-        "⏳ Hech narsa bosish shart emas: pul tushishi bilan bot o'zi aniqlaydi va Plus'ni yoqadi. Summa 24 soat amal qiladi.",
-      html({
-        inline_keyboard: [
-          [
-            { text: "📋 Karta", copy_text: { text: cardNumber } },
-            { text: "📋 Summa", copy_text: { text: String(order.amount) } },
-          ],
-        ],
-      }),
-    );
+    const amount = `${money(order.amount)} so'm`;
+    const card =
+      `Karta: <code>${cardNumber.replace(/(\d{4})(?=\d)/g, "$1 ")}</code>` +
+      (cardOwner ? `{br}Egasi: <b>${esc(cardOwner)}</b>` : "");
+    const title = `💳 <b>${PLUS_NAME} uchun to'lov</b>`;
+    const recognition = "Yaxlitlamang! Bot to'lovingizni shu summadan taniydi.";
+    const hint = "⏳ Hech narsa bosish shart emas: pul tushishi bilan bot o'zi aniqlaydi va Plus'ni yoqadi. Summa 24 soat amal qiladi.";
+    const reply_markup = {
+      inline_keyboard: [[
+        { text: "📋 Karta", copy_text: { text: cardNumber } },
+        { text: "📋 Summa", copy_text: { text: String(order.amount) } },
+      ]],
+    };
+    try {
+      // Rich Message: summa sarlavha bo'lib, oddiy matndan ancha katta ko'rinadi.
+      await bot.api("sendRichMessage", {
+        chat_id: ctx.chat.id,
+        rich_message: {
+          html:
+            `<p>${title}</p><p>${card.replace("{br}", "<br>")}</p>` +
+            `<h1>❗️ Aynan ${amount} o'tkazing</h1><h3><mark>${recognition}</mark></h3><p>${hint}</p>`,
+        },
+        reply_markup,
+      });
+    } catch (error) {
+      console.error(`@${doc.username} katta matnli to'lov xabari o'tmadi:`, error.message);
+      await ctx.reply(
+        `${title}\n\n${card.replace("{br}", "\n")}\n\n❗️ <b>Aynan ${amount} o'tkazing</b>\n<b>${recognition}</b>\n\n${hint}`,
+        html(reply_markup),
+      );
+    }
   }
 
   async function plusAdminPanel(note = "") {

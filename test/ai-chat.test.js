@@ -1312,7 +1312,10 @@ test("a matching CardXabar transfer activates Astra Plus once and doubles both l
 
   const order = await h.order(USER);
   assert.ok(order.amount > 15000 && order.amount <= 15999);
-  const invoice = h.texts(USER).at(-1);
+  const rich = h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === USER).at(-1).payload;
+  const invoice = rich.rich_message.html;
+  assert.match(invoice, /<h1>❗️ Aynan 15 \d{3} so'm o'tkazing<\/h1>/);
+  assert.equal(rich.reply_markup.inline_keyboard[0][1].copy_text.text, String(order.amount));
   assert.match(invoice, /8600 1234 5678 9012/);
   assert.match(invoice, new RegExp(String(order.amount).replace(/(\d{3})$/, " $1")));
 
@@ -1429,4 +1432,36 @@ test("the owner sets up Astra Plus and links the account through the Mini App", 
   await h.press(OWNER, "aik:plusgive");
   await h.say(OWNER, String(USER));
   assert.ok((await h.user(USER)).plusUntil > new Date());
+});
+
+test("both limit messages carry a button that leads to buying Astra Plus", async (t) => {
+  const h = await plusSetup(t);
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } });
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  const buttons = () => (last().reply_markup?.inline_keyboard || []).flat().map((button) => button.callback_data);
+  await h.say(USER, "ot rasmini chizib ber");
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.match(last().text, /rasm limiti tugadi/);
+  assert.deepEqual(buttons(), ["plus:home"]);
+  await h.say(USER, "salom");
+  await h.say(USER, "salom");
+  assert.match(last().text, /limit tugadi/);
+  assert.deepEqual(buttons(), ["plus:home"]);
+  await h.press(USER, "plus:home");
+  assert.deepEqual(buttons(), ["plus:buy"]);
+});
+
+test("the payment message falls back to plain text when large text is rejected", async (t) => {
+  const h = await plusSetup(t);
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => {
+    if (method === "sendRichMessage") throw new Error("Not Found");
+    return api(method, payload);
+  };
+  const order = await h.order(USER);
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  assert.match(sent.text, /Karta: <code>8600 1234 5678 9012<\/code>\nEgasi: <b>ALI VALIYEV<\/b>/);
+  assert.match(sent.text, /<b>Aynan 15 \d{3} so'm o'tkazing<\/b>/);
+  assert.equal(sent.reply_markup.inline_keyboard[0][1].copy_text.text, String(order.amount));
 });
