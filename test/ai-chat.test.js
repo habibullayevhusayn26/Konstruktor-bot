@@ -2136,3 +2136,19 @@ test("permanent bottom buttons are colored, sent once and work with or without t
   await groupMessage(h, "/ai salom");
   assert.equal(h.calls.some((c) => c.payload.reply_markup?.keyboard), false);
 });
+
+test("/start shows one button at a time and rotates them", async (t) => {
+  const run = async (h, times) => {
+    const shown = [];
+    for (let i = 0; i < times; i++) {
+      h.calls.length = 0;
+      await h.say(USER, "/start");
+      const rows = h.calls.find((c) => c.payload.chat_id === USER && c.payload.reply_markup?.inline_keyboard).payload.reply_markup.inline_keyboard;
+      assert.equal(rows.flat().length, 1);
+      shown.push(rows[0][0].callback_data || "group");
+    }
+    return shown;
+  };
+  assert.deepEqual(await run(await plusSetup(t), 4), ["plus:home", "group", "invite:home", "plus:home"]);
+  assert.deepEqual(await run(setup(), 3), ["group", "invite:home", "group"], "Plus is skipped while it is not on sale");
+});

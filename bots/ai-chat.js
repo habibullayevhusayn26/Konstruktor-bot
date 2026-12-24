@@ -1990,16 +1990,20 @@ function registerAiChat(bot, {
       await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { invitedBy } });
     }
     states.delete(ctx.from?.id);
+    // Har /start da bitta tugma, navbat bilan har xil.
+    const buttons = [
+      ...(await plusOnSale() ? [plusButton] : []),
+      { text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai` },
+      inviteButton,
+    ];
+    const startStep = Number((await AiUsers.findOne({ _id: ctx.from.id }))?.startStep) || 0;
+    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { startStep: startStep + 1 } });
     await ctx.reply(
       (bot.config?.welcome || "").replace(OLD_API_WELCOME_LINE, "").trim() ||
         "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
           "Istalgan savolingizni yozing yoki rasm yuboring — javob beraman.\n" +
           "🆕 Yangi suhbat: /new",
-      { reply_markup: { inline_keyboard: [
-        ...(await plusOnSale() ? [[plusButton]] : []),
-        [{ text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai` }],
-        [inviteButton],
-      ] } },
+      { reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
     );
     await sendBottomMenu(ctx);
   });
