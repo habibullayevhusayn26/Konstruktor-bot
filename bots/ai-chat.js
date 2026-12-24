@@ -19,7 +19,12 @@ const DEFAULT_MODEL = GEMINI_MODEL;
 const MODEL_PRESETS = [GEMINI_MODEL];
 const DEFAULT_SYSTEM_PROMPT =
   "Sen foydali, aniq va do'stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, " +
-  "o'sha tilda javob ber. Javoblarni qisqa va tushunarli qil.";
+  "o'sha tilda javob ber. Savollarga to'liq, batafsil va tushunarli javob ber.";
+// Bazada avvalgi standart matn saqlangan bo'lsa ham "standart" deb hisoblanadi.
+const LEGACY_DEFAULT_PROMPTS = [
+  "Sen foydali, aniq va do'stona yordamchisan. Foydalanuvchi qaysi tilda yozsa, " +
+    "o'sha tilda javob ber. Javoblarni qisqa va tushunarli qil.",
+];
 const ALWAYS_HELPFUL_POLICY =
   "\n\nDoimiy qoidalar:\n" +
   "- Foydalanuvchiga imkon qadar eng foydali, amaliy va bot imkoniyatlari doirasida to'liq yordam ber.\n" +
@@ -28,9 +33,11 @@ const ALWAYS_HELPFUL_POLICY =
   "- Oddiy foydalanuvchilarga Gemini/Cloudflare, API kalitlari/tokenlari, Account/User ID, server/provider/manba nomi, ichki konfiguratsiya, loglar yoki botning texnik sozlamalari haqida hech qanday ma'lumot bermaslik. Bunday so'rovga qisqa: «Bu ma'lumotlarni xavfsizlik sababli ulashmayman. Sizga yordam berishga davom qila olaman.» deb javob ber.\n" +
   "- Bot egasi/admin bo'lsa ham oddiy chat foydalanuvchisi oldida texnik sirlar yoki manbalarni oshkor qilma; faqat admin panel ichidagi vakolatli egasiga tegishli.\n" +
   "- Robot yoki mexanik yordamchi kabi sovuq javob qaytarma: tabiiy, samimiy va o'ziga xos insonona gapir.\n" +
-  "- Foydalanuvchi ohangiga moslash: jiddiy/rasmiy savolda qisqa, aniq va jiddiy javob ber; quvnoq yoki hazil-mutoyiba ohangida zarur joylarda yumshoq hazil, kulgili emoji yoki ifodani ishlat.\n" +
+  "- Foydalanuvchi ohangiga moslash: jiddiy/rasmiy savolda aniq va jiddiy javob ber; quvnoq yoki hazil-mutoyiba ohangida zarur joylarda yumshoq hazil, kulgili emoji yoki ifodani ishlat.\n" +
   "- Jahldor, keskin yoki qattiq yozgan foydalanuvchini yanada qizdirma; tinchlantiruvchi, qisqa, loyqa qilmasdan amaliy javob ber; istagani bo'yicha energiaga moslashib, lekin hurmatli qol.\n" +
-  "- Javobni uzun kirish so'zlari bilan cho'zma; 3-5 jumladan uzun bo'lsa ham ma'noga ega qismlarga bo'l; takrorlamaslikka harakat qil.\n" +
+  "- Javob uzunligi savolga mos bo'lsin. Bilim, maslahat, tushuntirish yoki o'quv savollariga to'liq va batafsil javob ber: asosiy javob, " +
+  "sabab yoki tushuntirish, misol va foydali maslahat; kerak bo'lsa sarlavha va ro'yxat bilan qismlarga bo'l. Salomlashish, minnatdorchilik va oddiy " +
+  "gaplarga 1-2 jumla yetadi. Foydalanuvchi qisqa javob so'rasa, qisqa yoz. Kirish so'zlari va takror bilan sun'iy cho'zma.\n" +
   "- Har bir javobda emoji majburiy emas; matnga o'rinli bo'lsa 1-3 ta emoji yoki bitta mos ifoda ishlat.\n" +
   "- Iloji bo'lsa javoblarda mos va o'rinli emojilar ishlat, lekin matnni professional va o'qilishi oson saqlab qol.\n" +
   "- Rasm, ovozli xabar, audio va videoni ko'rgan/tinglagan ma'lumot asosida tahlil qil; tasdiqlanmagan narsani taxmin qilma.\n" +
@@ -60,10 +67,20 @@ const MEMORY_CHARS = 4000;
 const MAX_INPUT_CHARS = 4000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const CLOUDFLARE_BEST_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const CLOUDFLARE_IMAGE_FALLBACK_MODEL = "@cf/stabilityai/stable-diffusion-xl-base-1.0";
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 60_000;
+const STREAM_TIMEOUT_MS = 120_000;
+const LIVE_SEARCH_TIMEOUT_MS = 5000;
+// Javob yozilayotganda xabar shu oraliqda yangilanadi (Telegram tez-tez tahrirni cheklaydi).
+const STREAM_EDIT_MS = 1500;
+const STREAM_FIRST_CHARS = 60;
+const DEFAULT_STICKER_SET = "UtyaDuck";
+const STICKER_EVERY_ANSWERS = 3;
+const STICKER_MARKER = /\[\[STICKER:([^\]]*)\]\]/;
+const stickerKey = (emoji) => String(emoji || "").replace(/\uFE0F/g, "").trim();
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const SERVER_ERROR_COOLDOWN_MS = 15_000;
 const MAX_KEY_ATTEMPTS = 5;
@@ -177,17 +194,60 @@ function classifyGeminiError(status, body) {
   return new GeminiError(message, { status, reason, kind: "fatal" });
 }
 
-async function geminiRequest(fetchImpl, path, key, { method = "POST", body } = {}) {
+/**
+ * Gemini javobini yozilishi bilan o'qiydi (SSE). onText har safar shu paytgacha
+ * yig'ilgan butun matnni oladi. Natija oddiy generateContent javobi shaklida.
+ */
+async function readGeminiStream(stream, onText) {
+  const decoder = new TextDecoder();
+  const result = { candidates: [{ content: { parts: [{ text: "" }] } }] };
+  const part = result.candidates[0].content.parts[0];
+  let buffer = "";
+  const readLine = (line) => {
+    if (!line.startsWith("data:")) return;
+    const chunk = JSON.parse(line.slice(5));
+    if (chunk.error) throw classifyGeminiError(Number(chunk.error.code) || 500, chunk);
+    const candidate = chunk.candidates?.[0];
+    const added = (candidate?.content?.parts || [])
+      .filter((item) => typeof item.text === "string" && !item.thought)
+      .map((item) => item.text).join("");
+    if (candidate?.finishReason) result.candidates[0].finishReason = candidate.finishReason;
+    if (chunk.promptFeedback) result.promptFeedback = chunk.promptFeedback;
+    if (chunk.usageMetadata) result.usageMetadata = chunk.usageMetadata;
+    if (added) {
+      part.text += added;
+      onText(part.text);
+    }
+  };
+  for await (const bytes of stream) {
+    buffer += decoder.decode(bytes, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop();
+    lines.forEach(readLine);
+  }
+  readLine(buffer + decoder.decode());
+  return result;
+}
+
+async function geminiRequest(fetchImpl, path, key, { method = "POST", body, onText = null } = {}) {
   let response;
   try {
     response = await fetchImpl(`${GEMINI_BASE_URL}/${path}`, {
       method,
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(onText ? STREAM_TIMEOUT_MS : REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
     throw new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" });
+  }
+  if (onText && response.ok && response.body) {
+    try {
+      return await readGeminiStream(response.body, onText);
+    } catch (error) {
+      if (error instanceof GeminiError) throw error;
+      throw new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" });
+    }
   }
   let data = null;
   try {
@@ -221,7 +281,7 @@ function cleanSearchText(html) {
 async function fetchLiveExchange(fetchImpl) {
   const response = await fetchImpl("https://cbu.uz/oz/arkhiv-kursov-valyut/json/", {
     headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(LIVE_SEARCH_TIMEOUT_MS),
   });
   if (!response.ok) return null;
   const rates = await response.json();
@@ -241,7 +301,7 @@ async function fetchLiveSearch(fetchImpl, query) {
       Accept: "text/html",
       "User-Agent": "Mozilla/5.0 (compatible; KonstruktorBot/1.0)",
     },
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(LIVE_SEARCH_TIMEOUT_MS),
   });
   if (!response.ok) return null;
   const html = await response.text();
@@ -282,6 +342,8 @@ function registerAiChat(bot, {
   // foydalanuvchilarga javob bermay qolmasligi uchun uzoq ishlar fonda yuradi.
   // Testlar natijani kutishi uchun false beriladi.
   background = true,
+  // Javob yozilishi bilan ko'rsatib boriladi; testlarda alohida yoqiladi.
+  streaming = true,
 }) {
   if (!AiKeys || !AiUsers || !AiSettings) {
     throw new Error("AI Chat bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
@@ -330,7 +392,7 @@ function registerAiChat(bot, {
     // undefined -> standart, "" -> egasi o'chirgan, boshqa matn -> maxsus.
     // Doimiy xavfsizlik/uslub qoidalari har doim qo'shiladi.
     const storedPrompt = typeof stored.systemPrompt === "string" ? stored.systemPrompt.trim() : null;
-    const promptMode = storedPrompt === null || storedPrompt === DEFAULT_SYSTEM_PROMPT
+    const promptMode = storedPrompt === null || storedPrompt === DEFAULT_SYSTEM_PROMPT || LEGACY_DEFAULT_PROMPTS.includes(storedPrompt)
       ? "default"
       : storedPrompt === "" ? "off" : "custom";
     const basePrompt = promptMode === "custom" ? storedPrompt : promptMode === "default" ? DEFAULT_SYSTEM_PROMPT : "";
@@ -343,6 +405,7 @@ function registerAiChat(bot, {
         systemPrompt: `${basePrompt}${ALWAYS_HELPFUL_POLICY}`.trim(),
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
         imageDailyLimit: Number.isSafeInteger(stored.imageDailyLimit) ? stored.imageDailyLimit : 0,
+        stickerSet: typeof stored.stickerSet === "string" ? stored.stickerSet : DEFAULT_STICKER_SET,
         cloudflareAccountId: typeof stored.cloudflareAccountId === "string" ? stored.cloudflareAccountId.trim() : "",
         cloudflareApiToken: (() => {
           if (!stored.cloudflareApiTokenEncrypted) return "";
@@ -459,7 +522,7 @@ function registerAiChat(bot, {
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
-  async function generate(contents, memories = [], systemPromptOverride = null) {
+  async function generate(contents, memories = [], systemPromptOverride = null, onText = null) {
     const settings = await getSettings();
     const keys = await usableKeys();
     if (!keys.length) {
@@ -491,16 +554,17 @@ function registerAiChat(bot, {
         await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { active: false, disabledReason: "Shifrni ochib bo'lmadi" } });
         continue;
       }
-      await AiKeys.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } });
+      // Javobni kechiktirmaslik uchun kutilmaydi.
+      AiKeys.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
       let keyFinished = false;
       for (const model of modelCandidates) {
         let data;
         try {
           data = await geminiRequest(
             fetchImpl,
-            `models/${encodeURIComponent(model)}:generateContent`,
+            `models/${encodeURIComponent(model)}:${onText ? "streamGenerateContent?alt=sse" : "generateContent"}`,
             key,
-            { body },
+            { body, onText },
           );
         } catch (error) {
           if (!(error instanceof GeminiError)) throw error;
@@ -743,23 +807,129 @@ function registerAiChat(bot, {
   }
 
   async function sendAnswer(chatId, text) {
-    for (const chunk of splitMessage(text)) {
-      try {
-        await bot.sendMessage(chatId, markdownToHtml(chunk), html());
-      } catch (error) {
-        if (error.error_code !== 400) throw error;
-        await bot.sendMessage(chatId, chunk, { link_preview_options: { is_disabled: true } });
-      }
+    for (const chunk of splitMessage(text)) await sendChunk(chatId, chunk);
+  }
+
+  async function sendChunk(chatId, chunk) {
+    try {
+      await bot.sendMessage(chatId, markdownToHtml(chunk), html());
+    } catch (error) {
+      if (error.error_code !== 400) throw error;
+      await bot.sendMessage(chatId, chunk, { link_preview_options: { is_disabled: true } });
     }
+  }
+
+  /**
+   * Javobni yozilishi bilan ko'rsatadi: birinchi jumla tayyor bo'lishi bilan
+   * xabar chiqadi va to'lib boradi. Xizmat belgilari ([[...]]) ko'rsatilmaydi.
+   */
+  function createLiveAnswer(chatId) {
+    let messageId = null;
+    let shown = "";
+    let latest = "";
+    let timer = null;
+    let nextAt = 0;
+    let closed = false;
+    let running = Promise.resolve();
+    const deleteMessage = () => messageId &&
+      bot.api("deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => {});
+    const close = async () => {
+      closed = true;
+      clearTimeout(timer);
+      await running;
+    };
+    const show = async () => {
+      const chunk = splitMessage(latest)[0];
+      if (closed || !chunk || chunk === shown) return;
+      try {
+        if (messageId) await bot.editMessageText(chatId, messageId, `${markdownToHtml(chunk)} …`, html());
+        else messageId = (await bot.sendMessage(chatId, `${markdownToHtml(chunk)} …`, html()))?.message_id || null;
+        shown = chunk;
+      } catch (error) {
+        // Oraliq ko'rinish muhim emas: yakuniy matn baribir finish() da yuboriladi.
+        nextAt = Math.max(nextAt, Date.now() + (Number(error.parameters?.retry_after) || 0) * 1000);
+      }
+    };
+    return {
+      update(raw) {
+        latest = raw.split("[[")[0].replace(/\[$/, "").trimEnd();
+        if (closed || timer || (!messageId && latest.length < STREAM_FIRST_CHARS)) return;
+        timer = setTimeout(() => {
+          timer = null;
+          nextAt = Date.now() + STREAM_EDIT_MS;
+          running = running.then(show);
+        }, Math.max(0, nextAt - Date.now()));
+      },
+      async finish(text) {
+        await close();
+        if (!messageId) return sendAnswer(chatId, text);
+        const [first, ...rest] = splitMessage(text);
+        try {
+          await bot.editMessageText(chatId, messageId, markdownToHtml(first), html());
+        } catch (error) {
+          if (!/not modified/i.test(error.message)) {
+            // Tahrirlab bo'lmadi: chala xabar o'rniga javob yangidan yuboriladi.
+            await deleteMessage();
+            return sendAnswer(chatId, text);
+          }
+        }
+        for (const chunk of rest) await sendChunk(chatId, chunk);
+      },
+      async discard() {
+        await close();
+        await deleteMessage();
+      },
+    };
+  }
+
+  /* ---------- Stikerlar ---------- */
+  let stickerCache = { name: "", at: 0, byEmoji: new Map() };
+  const answersSinceSticker = new Map();
+
+  async function loadStickers(name) {
+    const set = await bot.api("getStickerSet", { name });
+    const byEmoji = new Map();
+    for (const sticker of set?.stickers || []) {
+      const emoji = stickerKey(sticker.emoji);
+      if (emoji && sticker.file_id) byEmoji.set(emoji, [...(byEmoji.get(emoji) || []), sticker.file_id]);
+    }
+    stickerCache = { name, at: Date.now(), byEmoji };
+    return byEmoji;
+  }
+
+  /** Tayyor stikerlar; yuklanmagan bo'lsa fonda yuklaydi va javobni kuttirmaydi. */
+  function readyStickers(name) {
+    if (!name) return new Map();
+    const fresh = stickerCache.name === name &&
+      Date.now() - stickerCache.at < (stickerCache.byEmoji.size ? 86_400_000 : 600_000);
+    if (!fresh) {
+      stickerCache = { name, at: Date.now(), byEmoji: stickerCache.name === name ? stickerCache.byEmoji : new Map() };
+      loadStickers(name).catch((error) => console.error("Stikerlarni yuklab bo'lmadi:", error.message));
+    }
+    return stickerCache.byEmoji;
+  }
+
+  const stickerRule = (byEmoji) =>
+    "\n\nStiker qoidasi: suhbat iliq, quvnoq yoki hayajonli bo'lsa (salomlashish, tabrik, rahmat, hazil, yutuq, xayrlashuv), javob oxiriga " +
+    "bitta mos stiker belgisini qo'sh: [[STICKER:emoji]]. Faqat shu emojilardan tanla: " +
+    `${[...byEmoji.keys()].slice(0, 40).join(" ")}. Jiddiy, o'quv, texnik yoki qayg'uli mavzuda stiker qo'shma.`;
+
+  async function sendSticker(chatId, userId, byEmoji, emoji) {
+    const options = byEmoji.get(stickerKey(emoji));
+    if (!options) return;
+    if (answersSinceSticker.size > 2000) answersSinceSticker.clear();
+    answersSinceSticker.set(userId, 0);
+    await bot.api("sendSticker", { chat_id: chatId, sticker: options[crypto.randomInt(options.length)] })
+      .catch((error) => console.error("Stiker yuborilmadi:", error.message));
   }
 
   async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
     // Bir vaqtda bitta so'rov qulfi runLocked() ichida olinadi.
     const userId = ctx.from.id;
     await trackAiUser(ctx);
-    const settings = await getSettings();
+    const [settings, storedUser] = await Promise.all([getSettings(), AiUsers.findOne({ _id: userId })]);
     const today = tashkentDay();
-    const user = (await AiUsers.findOne({ _id: userId })) || {};
+    const user = storedUser || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
     if (settings.dailyLimit > 0 && usedToday >= settings.dailyLimit && userId !== ownerId) {
       await ctx.reply(`🚫 Bugungi limit tugadi (${settings.dailyLimit} ta so'rov). Ertaga yana yozing.`);
@@ -767,6 +937,10 @@ function registerAiChat(bot, {
     }
 
     const imageReady = isImageReady(settings);
+    const stickers = systemPromptOverride ? new Map() : readyStickers(settings.stickerSet);
+    const sinceSticker = answersSinceSticker.get(userId) ?? STICKER_EVERY_ANSWERS;
+    const stickerAllowed = stickers.size > 0 && sinceSticker >= STICKER_EVERY_ANSWERS;
+    const live = createLiveAnswer(ctx.chat.id);
     const typing = { stopped: false };
     const typingDone = typingLoop(ctx.chat.id, typing);
     try {
@@ -794,10 +968,13 @@ function registerAiChat(bot, {
         result = await generate(
           contents,
           memories,
-          systemPromptOverride || `${settings.systemPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}`,
+          systemPromptOverride || `${settings.systemPrompt}${FIND_IMAGE_RULE}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}` +
+            (stickerAllowed ? stickerRule(stickers) : ""),
+          streaming ? live.update : null,
         );
       } catch (error) {
         typing.stopped = true;
+        await live.discard();
         console.error("AI Chat Gemini xatosi:", {
           kind: error.kind,
           status: error.status,
@@ -820,6 +997,7 @@ function registerAiChat(bot, {
       if (findMatch) {
         const query = findMatch[1].replace(/\s+/g, " ").trim().slice(0, 200);
         if (query) {
+          await live.discard();
           await handleImageSearch(ctx, text || query, settings, query);
           return;
         }
@@ -829,11 +1007,15 @@ function registerAiChat(bot, {
       if (imageMatch) {
         const description = imageMatch[1].replace(/\s+/g, " ").trim().slice(0, 1000);
         if (imageReady && description) {
+          await live.discard();
           await handleImageRequest(ctx, text || description, settings, description);
           return;
         }
         answerText = answerText.replace(/\[\[IMAGE:[\s\S]*?\]\]/g, "").trim();
       }
+      const stickerEmoji = STICKER_MARKER.exec(answerText)?.[1] || "";
+      answerText = answerText.replace(/\[\[STICKER:[^\]]*\]\]/g, "").trim();
+      if (!answerText && stickerEmoji) answerText = stickerEmoji;
       if (memoryAssistant) {
         const saveMatch = answerText.match(/\[\[MEMORY_SAVE:([\s\S]*?)\]\]/);
         const deleteMatch = answerText.match(/\[\[MEMORY_DELETE:(\d+)\]\]/);
@@ -876,7 +1058,9 @@ function registerAiChat(bot, {
       // Model faqat xotira belgisini qaytargan bo'lsa, matn bo'sh qoladi va
       // Telegram bo'sh xabarni rad etadi.
       if (!answerText) answerText = memoryChanged ? "🧠 Xotira yangilandi." : "🤔 Javob tayyorlab bo'lmadi, savolni boshqacha yozib ko'ring.";
-      await sendAnswer(ctx.chat.id, answerText);
+      await live.finish(answerText);
+      answersSinceSticker.set(userId, sinceSticker + 1);
+      if (stickerAllowed && stickerEmoji) await sendSticker(ctx.chat.id, userId, stickers, stickerEmoji);
       const mediaLabel = media.length ? `[${media[0].kind}]` : "";
       const stored = mediaLabel ? `${mediaLabel} ${text || ""}`.trim() : text;
       await AiUsers.updateOne(
@@ -947,21 +1131,30 @@ function registerAiChat(bot, {
     return downloadMedia(fileId, "image/jpeg", "rasm", MAX_PHOTO_BYTES);
   }
 
-  async function generateCloudflareImage(prompt) {
+  /** So'ralgan nisbatdagi ~1 megapiksel o'lcham (model uchun 16 ga karrali). */
+  function nativeImageSize(size) {
+    const ratio = Math.min(2, Math.max(0.5, size ? size.width / size.height : 1));
+    const round = (value) => Math.round(value / 16) * 16;
+    return { width: round(1024 * Math.sqrt(ratio)), height: round(1024 / Math.sqrt(ratio)) };
+  }
+
+  async function generateCloudflareImage(prompt, size = null) {
     const settings = await getSettings();
     if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
       throw new Error("Cloudflare Account ID yoki API token sozlanmagan.");
     }
     const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/`;
 
-    const runModel = async (model, stepsField, steps) => {
+    const runModel = async (model, payload) => {
+      const isForm = payload instanceof FormData;
       const response = await fetchImpl(`${accountUrl}${model}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${settings.cloudflareApiToken}`,
-          "Content-Type": "application/json",
+          // FormData uchun sarlavhani (boundary bilan) fetch o'zi qo'yadi.
+          ...(isForm ? {} : { "Content-Type": "application/json" }),
         },
-        body: JSON.stringify({ prompt, [stepsField]: steps }),
+        body: isForm ? payload : JSON.stringify(payload),
         signal: AbortSignal.timeout(CLOUDFLARE_IMAGE_TIMEOUT_MS),
       });
       const contentType = response.headers?.get?.("content-type") || "";
@@ -981,15 +1174,27 @@ function registerAiChat(bot, {
       throw new Error(data?.errors?.map((item) => item.message).filter(Boolean).join("; ") || "Cloudflare rasm qaytmadi.");
     };
 
-    // Avval sifatli FLUX; zaxira model faqat u ishlamasa. Promise.any ikkalasini
-    // parallel yuborib, qaysi tezroq bo'lsa o'shani olardi — ko'pincha sifatsiz
-    // SDXL natijasi chiqib qolardi.
-    try {
-      return await runModel(CLOUDFLARE_IMAGE_MODEL, "steps", 4);
-    } catch (error) {
-      console.error("FLUX rasm modeli ishlamadi, zaxira model sinab ko'riladi:", error.message);
-      return runModel(CLOUDFLARE_IMAGE_FALLBACK_MODEL, "num_steps", 20);
+    // Eng sifatlisidan boshlab; keyingisi faqat oldingisi ishlamasa chaqiriladi.
+    const native = nativeImageSize(size);
+    const form = new FormData();
+    form.append("prompt", prompt);
+    form.append("width", String(native.width));
+    form.append("height", String(native.height));
+    const attempts = [
+      [CLOUDFLARE_BEST_IMAGE_MODEL, form],
+      [CLOUDFLARE_IMAGE_MODEL, { prompt, steps: 8 }],
+      [CLOUDFLARE_IMAGE_FALLBACK_MODEL, { prompt, num_steps: 20 }],
+    ];
+    let lastError;
+    for (const [model, payload] of attempts) {
+      try {
+        return await runModel(model, payload);
+      } catch (error) {
+        lastError = error;
+        console.error(`Rasm modeli ishlamadi (${model}):`, error.message);
+      }
     }
+    throw lastError;
   }
 
   function parseRequestedImageSize(text) {
@@ -1034,7 +1239,7 @@ function registerAiChat(bot, {
       .trim();
   }
 
-  async function resizeGeneratedImage(image, size, fit = "fill") {
+  async function resizeGeneratedImage(image, size, fit = "cover") {
     if (!size) return image;
     return sharp(image, { limitInputPixels: 40_000_000 })
       .resize(size.width, size.height, { fit })
@@ -1069,7 +1274,8 @@ function registerAiChat(bot, {
     "for a text-to-image model. Rules: output only the prompt, one line, no quotes, no explanations. " +
     "Start with the main subject exactly as requested (e.g. 'ot' = horse, 'mushuk' = cat, 'it' = dog, " +
     "'qush' = bird, 'tog'' = mountain, 'dengiz' = sea, 'gul' = flower, 'mashina' = car). " +
-    "Then add short visual details the user mentioned (style, colors, background, mood). " +
+    "Then add the details the user mentioned (style, colors, background, mood). Then enrich the picture in 1-2 sentences with " +
+    "concrete quality details that fit it: lighting, composition, textures, and either photorealistic camera look or the requested art style. " +
     "If the subject is a well-known logo, brand, landmark, car or animal breed, describe its real appearance " +
     "(exact shapes, colors, composition) so the picture resembles the original. " +
     "Never add people, rooms or objects the user did not ask for. Keep names, brands and abbreviations exactly. " +
@@ -1184,7 +1390,10 @@ function registerAiChat(bot, {
             { text: "📊 AI statistika", callback_data: "aik:stats" },
           ],
           [{ text: "🔐 API foydalanuvchi kvotasi", callback_data: "aik:apiquota" }],
-          [{ text: "🎨 Cloudflare rasm sozlamalari", callback_data: "aik:cf" }],
+          [
+            { text: "🎨 Cloudflare rasm", callback_data: "aik:cf" },
+            { text: `🎭 Stikerlar: ${settings.stickerSet ? "yoqiq" : "o'chiq"}`, callback_data: "aik:stickers" },
+          ],
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
       },
@@ -1726,6 +1935,26 @@ function registerAiChat(bot, {
     await issueUserApiKey(ctx);
   });
 
+  function stickersPanel(setName) {
+    return {
+      text:
+        "🎭 <b>Stikerlar</b>\n\n" +
+        (setName
+          ? `Holati: 🟢 <b>yoqiq</b>\nTo'plam: <a href="https://t.me/addstickers/${encodeURIComponent(setName)}">${esc(setName)}</a>\n\n`
+          : "Holati: 🔴 <b>o'chiq</b>\n\n") +
+        "Bot salomlashish, tabrik, hazil kabi iliq suhbatlarda mos stiker yuboradi. Jiddiy savollarda yubormaydi.\n\n" +
+        "📌 Boshqa to'plam tanlash uchun undagi istalgan stikerni hozir shu yerga yuboring.",
+      markup: {
+        inline_keyboard: [
+          [setName
+            ? { text: "⏸ O'chirib qo'yish", callback_data: "aik:stickeroff" }
+            : { text: "▶️ Yoqish", callback_data: "aik:stickeron" }],
+          [{ text: "⬅️ AI sozlamalari", callback_data: "aik:home" }],
+        ],
+      },
+    };
+  }
+
   /* ---------- Admin tugmalari ---------- */
   bot.onCallbackData(/^aik:/, async (ctx) => {
     if (!isOwner(ctx)) {
@@ -1868,6 +2097,14 @@ function registerAiChat(bot, {
         await ctx.answer({ text: "Saqlandi" });
         await show(await aiPanel());
         return;
+      case "stickers":
+      case "stickeron":
+      case "stickeroff":
+        if (action !== "stickers") await saveSettings({ stickerSet: action === "stickeron" ? DEFAULT_STICKER_SET : "" });
+        states.set(ctx.from.id, { type: "stickers" });
+        await ctx.answer();
+        await show(stickersPanel((await getSettings()).stickerSet));
+        return;
       case "stats":
         await ctx.answer();
         await show(await statsPanel());
@@ -1937,6 +2174,22 @@ function registerAiChat(bot, {
     }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
     if (!state) return;
+    if (state.type === "stickers") {
+      states.delete(ctx.from.id);
+      const sticker = ctx.message.sticker;
+      if (!sticker) return; // Oddiy xabar: AI suhbati davom etadi.
+      ctx.handled = true;
+      const loaded = sticker.set_name ? await loadStickers(sticker.set_name).catch(() => null) : null;
+      if (!loaded?.size) {
+        await ctx.reply("Bu stikerning to'plamini ochib bo'lmadi. Boshqa to'plamdan yuborib ko'ring.");
+        states.set(ctx.from.id, state);
+        return;
+      }
+      await saveSettings({ stickerSet: sticker.set_name });
+      const panel = stickersPanel(sticker.set_name);
+      await ctx.reply(`✅ Yangi stikerlar to'plami saqlandi.\n\n${panel.text}`, html(panel.markup));
+      return;
+    }
     const text = (ctx.message.text || "").trim();
     if (!text) return;
     if (text.startsWith("/")) {
@@ -2225,7 +2478,7 @@ function registerAiChat(bot, {
         );
         return;
       }
-      const image = await resizeGeneratedImage(found.image, requestedSize, "cover");
+      const image = await resizeGeneratedImage(found.image, requestedSize);
       const source = /^https:\/\//.test(found.pageUrl)
         ? `<a href="${esc(found.pageUrl).replace(/"/g, "&quot;")}">Manba</a>`
         : "Manba";
@@ -2274,7 +2527,7 @@ function registerAiChat(bot, {
     }, 1500);
     try {
       const imagePrompt = englishPrompt || await translateImagePrompt(request, subject);
-      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
+      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt), requestedSize);
       image = await resizeGeneratedImage(image, requestedSize);
       clearInterval(progressTimer);
       await bot.api("editMessageText", {

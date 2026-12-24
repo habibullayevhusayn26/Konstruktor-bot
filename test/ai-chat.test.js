@@ -111,11 +111,12 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = false } = {}) {
+function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = false, streaming = false, stickers = null } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
     calls.push({ method, payload });
+    if (method === "getStickerSet" && stickers) return { stickers };
     if (method === "getFile") return { file_path: "media/test.bin", file_size: 32 };
     return { message_id: calls.length };
   };
@@ -127,7 +128,7 @@ function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = fa
   const requests = [];
   const fetchImpl = async (url, init) => {
     const key = init.headers["x-goog-api-key"];
-    requests.push({ url, key, body: init.body ? JSON.parse(init.body) : null });
+    requests.push({ url, key, body: init.body instanceof FormData ? Object.fromEntries(init.body) : init.body ? JSON.parse(init.body) : null });
     if (/wikimedia\.org|wikipedia\.org|wikidata\.org|openverse\.org|staticflickr\.com/.test(url)) {
       return web ? web(url) : jsonResponse(404, {});
     }
@@ -156,6 +157,7 @@ function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = fa
     fetchImpl,
     publicApiBaseUrl,
     background,
+    streaming,
   });
   const say = (from, text) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
@@ -538,7 +540,7 @@ test("English app icon and avatar logo prompts are sent to image generation", as
     { upsert: true },
   );
   await h.say(USER, 'A modern, minimalist 3D app icon and avatar logo for "ASTRA AI", centered composition.');
-  assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-1-schnell")));
+  assert.ok(h.requests.some((r) => r.url.includes("@cf/black-forest-labs/flux-2-klein-4b")));
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 });
 
@@ -586,9 +588,10 @@ test("image request dimensions are removed from prompt and applied to output", a
 test("Cloudflare image generation uses the available FLUX model", async () => {
   const h = setup({
     cloudflare: async (_url, init) => {
+      if (init.body instanceof FormData) return jsonResponse(404, { errors: [{ message: "No such model" }] });
       const body = JSON.parse(init.body);
       if ("num_steps" in body) return jsonResponse(400, { errors: [{ message: "Unsupported parameter" }] });
-      assert.equal(body.steps, 4);
+      assert.equal(body.steps, 8);
       return jsonResponse(200, { result: { image: "iVBORw0KGgo=" } });
     },
   });
@@ -952,7 +955,7 @@ test("FLUX is used first and SDXL only when FLUX fails", async () => {
   });
   await enableCloudflare(h);
   await h.say(USER, "Mushuk rasmini chizib ber");
-  assert.deepEqual(used, ["flux", "sdxl"]);
+  assert.deepEqual(used, ["flux", "flux", "sdxl"]);
   assert.equal(h.requests.find((r) => r.url.includes("stable-diffusion")).body.num_steps, 20);
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
 
@@ -1178,4 +1181,95 @@ test("cancelling token input returns to the list and later text is not treated a
   await h.press(OWNER, "aik:keys:0");
   await h.say(OWNER, GOOD_KEY);
   assert.equal(h.db.AiKeys.docs.size, 0);
+});
+
+const sse = (chunks, delay = 0) => ({
+  ok: true,
+  status: 200,
+  body: (async function* () {
+    const encoder = new TextEncoder();
+    for (const text of chunks) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      const bytes = encoder.encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }], usageMetadata: { totalTokenCount: 9 } })}\r\n\r\n`);
+      // Bo'lak istalgan joydan, hatto harf o'rtasidan uzilishi mumkin.
+      yield bytes.slice(0, 50);
+      yield bytes.slice(50);
+    }
+  })(),
+});
+
+test("answers appear while being written and end as one complete message", async () => {
+  const first = "Oʻzbekiston haqida batafsil maʼlumot: bu Markaziy Osiyodagi mamlakat, poytaxti Toshkent. ";
+  const h = setup({ streaming: true, gemini: () => sse([first, "**Tarixi** juda boy.", " [[STICKER:😂]]"], 30) });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "O'zbekiston haqida gapir");
+  assert.ok(h.requests.some((r) => r.url.includes(":streamGenerateContent?alt=sse")));
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].payload.text, /^Oʻzbekiston haqida.* …$/);
+  const final = h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text;
+  assert.equal(final, `${first}<b>Tarixi</b> juda boy.`);
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.equal(user.history.at(-1).text, `${first}**Tarixi** juda boy.`);
+  assert.equal(user.tokens, 9);
+});
+
+test("a broken stream removes the partial message and never leaves it hanging", async () => {
+  const h = setup({
+    streaming: true,
+    gemini: () => ({
+      ok: true,
+      status: 200,
+      body: (async function* () {
+        yield* sse(["Bu yetarlicha uzun boshlanish matni, foydalanuvchi uni ko'rib ulguradi, albatta."]).body;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        throw new Error("socket hang up");
+      })(),
+    }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Savol");
+  assert.ok(h.calls.some((c) => c.method === "deleteMessage" && c.payload.chat_id === USER));
+  assert.match(h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text, /qayta yozing/);
+});
+
+test("stickers are sent in warm chats, not too often, and can be turned off", async () => {
+  const h = setup({
+    stickers: [{ emoji: "👋", file_id: "wave" }, { emoji: "❤️", file_id: "heart" }],
+    gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Salom! [[STICKER:❤]]" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await h.say(OWNER, "salom"); // birinchi javob to'plamni fonda yuklaydi
+  const sent = () => h.calls.filter((c) => c.method === "sendSticker");
+  await h.say(USER, "salom");
+  assert.deepEqual(sent().map((c) => c.payload), [{ chat_id: USER, sticker: "heart" }]);
+  await h.say(USER, "qalaysan");
+  assert.equal(sent().length, 1);
+  assert.equal(h.calls.some((c) => /STICKER/.test(c.payload.text || "")), false);
+  await h.press(OWNER, "aik:stickeroff");
+  for (let i = 0; i < 4; i++) await h.say(USER, "yana salom");
+  assert.equal(sent().length, 1);
+  assert.equal((await h.db.AiSettings.findOne({ _id: "main" })).stickerSet, "");
+});
+
+test("owner picks a sticker set by sending one of its stickers", async () => {
+  const h = setup({ stickers: [{ emoji: "🔥", file_id: "fire" }] });
+  await h.press(OWNER, "aik:stickers");
+  await h.sendMedia(OWNER, { sticker: { file_id: "x", set_name: "MyPack" } });
+  assert.equal((await h.db.AiSettings.findOne({ _id: "main" })).stickerSet, "MyPack");
+});
+
+test("images are generated by the better model in the requested shape", async () => {
+  const h = setup();
+  await enableCloudflare(h);
+  await h.say(USER, "Mushuk rasmini chizib ber");
+  const [request, ...others] = h.requests.filter((r) => r.url.includes("api.cloudflare.com"));
+  assert.match(request.url, /flux-2-klein-4b$/);
+  assert.deepEqual([request.body.width, request.body.height], ["1024", "1024"]);
+  assert.equal(others.length, 0);
+  const wide = setup();
+  await enableCloudflare(wide);
+  await wide.say(USER, "16:9 o'lchamda tog' rasmini chizib ber");
+  const { body } = wide.requests.find((r) => r.url.includes("api.cloudflare.com"));
+  assert.deepEqual([body.width, body.height], ["1360", "768"]);
 });
