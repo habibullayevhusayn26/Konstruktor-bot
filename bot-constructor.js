@@ -139,6 +139,7 @@ class BotConstructor {
    * rad etsa (masalan, bot egasida bunga ruxsat yo'q), xabar oddiy emoji bilan
    * qayta yuboriladi va 10 daqiqa davomida premium urinilmaydi.
    * keepCustomEmoji — foydalanuvchi kontenti (kanal posti) o'zgartirilmaydi.
+   * emojiIds — faqat shu xabar uchun maxsus emojilar, masalan { "🤖": logotip ID }.
    */
   async _withPremium(method, payload, send) {
     if (!payload || typeof payload !== "object") return send(payload);
@@ -146,10 +147,13 @@ class BotConstructor {
     const keep = original.keepCustomEmoji === true || original.disablePremiumEmoji === true;
     delete original.keepCustomEmoji;
     delete original.disablePremiumEmoji;
+    const { emojiIds } = original;
+    delete original.emojiIds;
     if (keep) return send(original);
     if (Date.now() < this.premiumBlockedUntil) return send(colorize(stripPremium(original)));
     const decorated = decoratePayload(method, original, {
       onReplyLabel: (label, text) => this._rememberReplyLabel(label, text),
+      emojiIds,
     });
     try {
       return await send(decorated);

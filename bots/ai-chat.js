@@ -144,6 +144,14 @@ const STREAM_EDIT_MS = 1500;
 const STREAM_FIRST_CHARS = 25;
 const DEFAULT_STICKER_SET = "UtyaDuck";
 const STICKER_EVERY_ANSWERS = 3;
+// Botning o'z logotipi (premium emoji). Faqat shu botda chiqadi, boshqa AI chat botlarga tegmaydi.
+const BOT_LOGOS = {
+  astra_63_bot: {
+    still: "5292275332244614986", // animatsiyasiz
+    animatedBadge: "5291899814663991860", // animatsiyali, fonli
+    animated: "5290034282734072400", // animatsiyali, fonsiz
+  },
+};
 // Har nechanchi javob ostida taklif tugmasi chiqadi (navbat bilan: ulashish, guruhga qo'shish).
 const INVITE_EVERY_ANSWERS = 5;
 // Botdan birinchi javobini olgan har 3 ta do'st taklif qilganning kunlik limitini doimiy oshiradi.
@@ -438,8 +446,30 @@ function registerAiChat(bot, {
 
   const isOwner = (ctx) => Number(ctx.from?.id) === ownerId;
   const botUrl = `https://t.me/${doc.username}`;
+  const logos = { ...BOT_LOGOS[String(doc.username || "").toLowerCase()] };
+  const hasLogo = Object.keys(logos).length > 0;
+  /** Logotip o'rnidagi oddiy emoji; premium o'tmasa foydalanuvchi shuni ko'radi. */
+  const logoMark = (usual) => (hasLogo ? "🤖" : usual);
+  const withLogo = (kind) => (logos[kind] ? { emojiIds: { "🤖": logos[kind] } } : {});
+
+  /** Noto'g'ri ID butun xabarning rad etilishiga olib keladi, shuning uchun Telegram tanimagani ishlatilmaydi. */
+  async function checkLogos() {
+    if (!hasLogo) return;
+    try {
+      const found = await bot.api("getCustomEmojiStickers", { custom_emoji_ids: Object.values(logos) });
+      if (!Array.isArray(found)) return;
+      const known = new Set(found.map((sticker) => sticker.custom_emoji_id));
+      for (const [kind, id] of Object.entries(logos)) {
+        if (known.has(id)) continue;
+        console.error(`@${doc.username} logotip emojisi topilmadi: ${kind} ${id}`);
+        delete logos[kind];
+      }
+    } catch (error) {
+      console.error(`@${doc.username} logotip emojilarini tekshirib bo'lmadi:`, error.message);
+    }
+  }
   // Rasm boshqa chatga uzatilganda ham bot topilishi uchun.
-  const imageCredit = (action) => `\n\n✨ @${esc(doc.username)} ${action}`;
+  const imageCredit = (action) => `\n\n${logoMark("✨")} @${esc(doc.username)} ${action}`;
 
   // Rasmiy kurs kuniga bir marta o'zgaradi: har savolda qayta yuklanmaydi.
   let exchangeCache = { at: 0, value: null };
@@ -707,10 +737,10 @@ function registerAiChat(bot, {
   }
 
   /* ---------- Doimiy pastki tugmalar ---------- */
-  const MENU_VERSION = 1; // tugmalar o'zgarsa oshiriladi: hammaga bir marta qayta yuboriladi
+  const MENU_VERSION = 2; // tugmalar o'zgarsa oshiriladi: hammaga bir marta qayta yuboriladi
   const bottomMenu = {
     keyboard: [[
-      { text: "🆕 Yangi chat", style: "primary" },
+      { text: `${logoMark("🆕")} Yangi chat`, style: "primary" },
       ...(plus ? [{ text: "⭐ AI Plus", style: "success" }] : []),
     ]],
     resize_keyboard: true,
@@ -720,7 +750,7 @@ function registerAiChat(bot, {
   // Premium emoji ikonka bo'lganda Telegram matnni emojisiz qaytaradi, shuning uchun ikkalasi ham taniladi.
   bot.use(async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.message?.text) return;
-    const label = /^(?:🆕\s*)?yangi chat$/i.test(ctx.message.text.trim())
+    const label = /^(?:(?:🆕|🤖)\s*)?yangi chat$/iu.test(ctx.message.text.trim())
       ? "/new"
       : plus && /^(?:⭐\uFE0F?\s*)?ai plus$/i.test(ctx.message.text.trim()) ? "/plus" : "";
     if (label) ctx.text = ctx.message.text = label;
@@ -1080,7 +1110,9 @@ function registerAiChat(bot, {
   async function sendChunks(chatId, chunks, options = {}, markup = null) {
     for (const [index, chunk] of chunks.entries()) {
       const isLast = index === chunks.length - 1;
-      await sendChunk(chatId, chunk, isLast && markup ? { ...options, reply_markup: markup } : options);
+      await sendChunk(chatId, chunk, isLast && markup
+        ? { ...options, ...(markup === bottomMenu ? withLogo("still") : {}), reply_markup: markup }
+        : options);
     }
   }
 
@@ -1993,12 +2025,13 @@ function registerAiChat(bot, {
     // menuVersion: 0 — chat tozalangan bo'lsa, pastki tugmalar keyingi javob bilan qayta keladi.
     const startStep = Number((await AiUsers.findOne({ _id: ctx.from.id }))?.startStep) || 0;
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { startStep: startStep + 1, menuVersion: 0 } });
-    await ctx.reply(
-      (bot.config?.welcome || "").replace(OLD_API_WELCOME_LINE, "").trim() ||
+    const welcome = (bot.config?.welcome || "").replace(OLD_API_WELCOME_LINE, "").trim() ||
         "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
           "Istalgan savolingizni yozing yoki rasm yuboring — javob beraman.\n" +
-          "🆕 Yangi suhbat: /new",
-      { reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
+          "🆕 Yangi suhbat: /new";
+    await ctx.reply(
+      hasLogo && !welcome.includes("🤖") ? `🤖 ${welcome}` : welcome,
+      { ...withLogo("animatedBadge"), reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
     );
   });
 
@@ -2081,8 +2114,8 @@ function registerAiChat(bot, {
     if (inFlight.has(ctx.from.id)) resetWhileBusy.add(ctx.from.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
     await ctx.reply(
-      "🆕 Yangi suhbat boshlandi. Savolingizni yozing.",
-      ctx.chat?.type === "private" ? { reply_markup: bottomMenu } : {},
+      `${logoMark("🆕")} Yangi suhbat boshlandi. Savolingizni yozing.`,
+      { ...withLogo("still"), ...(ctx.chat?.type === "private" ? { reply_markup: bottomMenu } : {}) },
     );
   });
 
@@ -2839,7 +2872,7 @@ function registerAiChat(bot, {
       { upsert: true },
     );
     if (joined) {
-      await ctx.reply(`👋 Salom! Men sun'iy intellekt yordamchisiman.\n\n${groupHelp}`)
+      await ctx.reply(`${logoMark("👋")} Salom! Men sun'iy intellekt yordamchisiman.\n\n${groupHelp}`, withLogo("animatedBadge"))
         .catch((error) => console.error(`@${doc.username} guruhga salom yozilmadi:`, error.message));
     }
   });
@@ -2978,7 +3011,7 @@ function registerAiChat(bot, {
     const inviteStep = loadInviteStep(ctx);
     const startedAt = Date.now();
     const queryReady = readyQuery || translateImagePrompt(request, subject, IMAGE_QUERY_TRANSLATOR);
-    const progressMessage = await ctx.reply("🔎 Rasm qidirilmoqda...");
+    const progressMessage = await ctx.reply(`${logoMark("🔎")} Rasm qidirilmoqda...`, withLogo("animated"));
     const closeProgress = () =>
       bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
     try {
@@ -3008,6 +3041,7 @@ function registerAiChat(bot, {
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🔎 <b>${esc(found.title.slice(0, 200))}</b>\n${source}${found.credit ? `: ${esc(found.credit)}` : ""}${imageCredit("topdi")}`,
         parse_mode: "HTML",
+        ...withLogo("still"),
         ...ctx.sendOptions,
         ...(invite ? { reply_markup: invite } : {}),
       });
@@ -3069,7 +3103,7 @@ function registerAiChat(bot, {
     const inviteStep = loadInviteStep(ctx);
     const generationStartedAt = Date.now();
     const promptReady = englishPrompt || translateImagePrompt(request, subject);
-    const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
+    const progressMessage = await ctx.reply(`${logoMark("🎨")} Rasm yaratilmoqda...\n0%`, withLogo("animated"));
     // Tez-tez tahrirlansa, Telegram chatni cheklaydi (429) va tayyor rasm
     // yuborilmay kutib qoladi, shuning uchun foiz kam yangilanadi.
     const progressTimer = setInterval(() => {
@@ -3078,7 +3112,8 @@ function registerAiChat(bot, {
       bot.api("editMessageText", {
         chat_id: ctx.chat.id,
         message_id: progressMessage.message_id,
-        text: `🎨 Rasm yaratilmoqda...\n${percent}%`,
+        text: `${logoMark("🎨")} Rasm yaratilmoqda...\n${percent}%`,
+        ...withLogo("animated"),
       }).catch(() => {});
     }, ctx.chat.type === "private" ? 3000 : 6000);
     try {
@@ -3093,6 +3128,7 @@ function registerAiChat(bot, {
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(request.slice(0, 500))}${imageCredit("yasadi")}`,
         parse_mode: "HTML",
+        ...withLogo("still"),
         ...ctx.sendOptions,
         ...(invite ? { reply_markup: invite } : {}),
       });
@@ -3119,6 +3155,7 @@ function registerAiChat(bot, {
       checkPayments: plus.tick,
       // Telegram akkauntga ulanish botning ishga tushishini kechiktirmaydi va to'xtatib qo'ymaydi.
       async start() {
+        await checkLogos();
         plus.start().catch((error) => console.error(`@${doc.username} ${PLUS_NAME} ulanmadi:`, error.message));
       },
       async delete() {

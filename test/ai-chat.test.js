@@ -85,7 +85,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null } = {}) {
+function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null, username = "ai_bot" } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -124,7 +124,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
   };
   const db = { AiKeys: fakeCollection(), AiUsers: fakeCollection(), AiSettings: fakeCollection(), AiPayments: fakeCollection() };
   const controls = registerAiChat(bot, {
-    doc: { _id: 1, ownerId: OWNER, username: "ai_bot" },
+    doc: { _id: 1, ownerId: OWNER, username },
     ...db,
     encryptSecret: encryptTestSecret,
     decryptSecret: decryptTestSecret,
@@ -147,7 +147,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
 }
 
 /** Pastki tugmalarni oldin olgan foydalanuvchi: javob yozilishi bilan ko'rinadi. */
-const markMenuShown = (h) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { menuVersion: 1 } }, { upsert: true });
+const markMenuShown = (h) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { menuVersion: 2 } }, { upsert: true });
 
 async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
@@ -2176,4 +2176,50 @@ test("the answer that brings the bottom buttons is sent whole, because Telegram 
   h.calls.length = 0;
   await h.say(USER, "yana");
   assert.ok(visible()[0].payload.reply_markup.keyboard, "/start brings the buttons back with the next answer");
+});
+
+test("the bot's own logo emojis appear only in its own bot and in the chosen places", async () => {
+  const { decoratePayload } = require("../bots/premium-emojis");
+  const STILL = "5292275332244614986", BADGE = "5291899814663991860", ANIMATED = "5290034282734072400";
+  const h = setup({ username: "Astra_63_Bot", web: await searchWeb(), gemini: geminiReplies("GitHub logo", "2") });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  const sent = (pattern) => h.calls.find((c) => c.payload.chat_id === USER && pattern.test(c.payload.text || c.payload.caption || ""));
+  await h.say(USER, "/start");
+  const start = sent(/Assalomu/).payload;
+  assert.match(start.text, /^🤖 /);
+  assert.equal(decoratePayload("sendMessage", { text: start.text }, { emojiIds: start.emojiIds }).entities[0].custom_emoji_id, BADGE);
+  await h.say(USER, "/new");
+  const fresh = sent(/suhbat boshlandi/).payload;
+  const { emojiIds, ...plain } = fresh;
+  assert.equal(decoratePayload("sendMessage", plain, { emojiIds, onReplyLabel() {} }).reply_markup.keyboard[0][0].icon_custom_emoji_id, STILL);
+  await h.say(USER, "github logosini rasmini yubor");
+  assert.equal(sent(/Rasm qidirilmoqda/).payload.emojiIds["🤖"], ANIMATED);
+  assert.match(sent(/topdi$/).payload.caption, /🤖 @Astra_63_Bot topdi$/);
+  await h.say(USER, "🤖 Yangi chat");
+  assert.equal(h.calls.filter((c) => /suhbat boshlandi/.test(c.payload.text || "")).length, 2);
+
+  const other = setup();
+  await other.say(USER, "/start");
+  assert.equal(other.calls.some((c) => c.payload.emojiIds || /^🤖 👋/.test(c.payload.text || "")), false);
+});
+
+test("logo emojis are swapped before Telegram sees them, unknown ones are dropped at start", async () => {
+  const bot = new BotConstructor("1:test", { disableLoading: true });
+  const bodies = [];
+  bot._apiRequest = async (_method, body) => { bodies.push(body); return { message_id: 1 }; };
+  await bot.api("sendMessage", { chat_id: 1, text: "🤖 Salom", emojiIds: { "🤖": "42" } });
+  assert.equal(bodies[0].entities[0].custom_emoji_id, "42");
+  assert.equal("emojiIds" in bodies[0], false);
+
+  const h = setup({ username: "Astra_63_Bot" });
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => (method === "getCustomEmojiStickers"
+    ? [{ custom_emoji_id: "5292275332244614986" }] : api(method, payload));
+  const error = console.error;
+  console.error = () => {};
+  try { await h.controls.start(); } finally { console.error = error; }
+  await h.say(USER, "/start");
+  assert.equal(h.calls.find((c) => /Assalomu/.test(c.payload.text || "")).payload.emojiIds, undefined);
+  await h.controls.stop();
 });

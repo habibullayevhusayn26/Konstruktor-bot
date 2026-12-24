@@ -166,15 +166,16 @@ function colorize(payload) {
   const markup = colorizeMarkup(payload.reply_markup);
   return markup === payload.reply_markup ? payload : { ...payload, reply_markup: markup };
 }
-const emojiId = (emoji) => EMOJI_IDS[normalize(emoji)] || null;
+/** own — shu xabar uchun maxsus emojilar ({ "🤖": id }), masalan botning logotipi. */
+const emojiId = (emoji, own) => own?.[normalize(emoji)] || EMOJI_IDS[normalize(emoji)] || null;
 
-function decorateEntities(text, entities = []) {
+function decorateEntities(text, entities = [], own = null) {
   const taken = new Set(
     entities.filter((entity) => entity?.type === "custom_emoji").map((entity) => entity.offset),
   );
   const additions = [];
   for (const match of text.matchAll(EMOJI_PATTERN)) {
-    const id = emojiId(match[0]);
+    const id = emojiId(match[0], own);
     if (!id || taken.has(match.index)) continue;
     additions.push({ type: "custom_emoji", offset: match.index, length: match[0].length, custom_emoji_id: id });
   }
@@ -184,7 +185,7 @@ function decorateEntities(text, entities = []) {
   );
 }
 
-function decorateHtml(html) {
+function decorateHtml(html, own = null) {
   let insideEmoji = 0;
   let changed = false;
   const result = html.split(/(<[^>]*>)/).map((part) => {
@@ -195,7 +196,7 @@ function decorateHtml(html) {
     }
     if (insideEmoji) return part;
     return part.replace(EMOJI_PATTERN, (emoji) => {
-      const id = emojiId(emoji);
+      const id = emojiId(emoji, own);
       if (!id) return emoji;
       changed = true;
       return `<tg-emoji emoji-id="${id}">${emoji}</tg-emoji>`;
@@ -204,25 +205,25 @@ function decorateHtml(html) {
   return changed ? result : null;
 }
 
-function decorateText(payload, textField, entitiesField) {
+function decorateText(payload, textField, entitiesField, own) {
   const text = payload[textField];
   if (typeof text !== "string" || !text) return payload;
   if (payload.parse_mode === "HTML") {
-    const html = decorateHtml(text);
+    const html = decorateHtml(text, own);
     return html ? { ...payload, [textField]: html } : payload;
   }
   if (payload.parse_mode) return payload; // Markdown rejimlari o'zgarmaydi.
-  const entities = decorateEntities(text, Array.isArray(payload[entitiesField]) ? payload[entitiesField] : []);
+  const entities = decorateEntities(text, Array.isArray(payload[entitiesField]) ? payload[entitiesField] : [], own);
   return entities ? { ...payload, [entitiesField]: entities } : payload;
 }
 
 /** Tugma matni bosh emojidan boshlansa, uni ikonka qiladi. */
-function decorateButton(button, onReplyLabel) {
+function decorateButton(button, onReplyLabel, own) {
   if (!button || typeof button !== "object" || typeof button.text !== "string" || button.icon_custom_emoji_id) {
     return button;
   }
   const match = button.text.match(/^\s*((?:\p{Regional_Indicator}{2})|(?:\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*))\s*/u);
-  const id = match && emojiId(match[1]);
+  const id = match && emojiId(match[1], own);
   if (!id) return button;
   const label = button.text.slice(match[0].length).trim();
   if (!label) return button;
@@ -230,7 +231,7 @@ function decorateButton(button, onReplyLabel) {
   return { ...button, text: label, icon_custom_emoji_id: id };
 }
 
-function decorateMarkup(markup, onReplyLabel) {
+function decorateMarkup(markup, onReplyLabel, own) {
   if (!markup || typeof markup !== "object") return markup;
   let changed = false;
   const result = { ...markup };
@@ -242,7 +243,7 @@ function decorateMarkup(markup, onReplyLabel) {
     if (field === "keyboard" && !onReplyLabel) continue;
     result[field] = markup[field].map((row) => Array.isArray(row)
       ? row.map((button) => {
-          const decorated = decorateButton(button, remember);
+          const decorated = decorateButton(button, remember, own);
           if (decorated !== button) changed = true;
           return decorated;
         })
@@ -255,14 +256,14 @@ function decorateMarkup(markup, onReplyLabel) {
  * Payloadni premium emoji bilan bezaydi. O'zgarmagan bo'lsa aynan o'sha
  * obyektni qaytaradi. onReplyLabel berilmasa, pastki menyu tugmalari tegilmaydi.
  */
-function decoratePayload(method, payload, { onReplyLabel } = {}) {
+function decoratePayload(method, payload, { onReplyLabel, emojiIds } = {}) {
   if (!payload || typeof payload !== "object") return payload;
   let result = payload;
-  if (TEXT_METHODS.has(method)) result = decorateText(result, "text", "entities");
-  else if (CAPTION_METHODS.has(method)) result = decorateText(result, "caption", "caption_entities");
+  if (TEXT_METHODS.has(method)) result = decorateText(result, "text", "entities", emojiIds);
+  else if (CAPTION_METHODS.has(method)) result = decorateText(result, "caption", "caption_entities", emojiIds);
   if (result.reply_markup) {
     // Rang asl matn (emoji bilan) bo'yicha tanlanadi, keyin emoji ikonkaga aylanadi.
-    const markup = decorateMarkup(colorizeMarkup(result.reply_markup), onReplyLabel);
+    const markup = decorateMarkup(colorizeMarkup(result.reply_markup), onReplyLabel, emojiIds);
     if (markup !== result.reply_markup) result = { ...result, reply_markup: markup };
   }
   return result;
