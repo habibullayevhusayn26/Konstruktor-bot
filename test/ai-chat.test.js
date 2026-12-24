@@ -1692,14 +1692,12 @@ test("an empty /ai asks for the question and joining a group is greeted and coun
   assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).active, false);
 });
 
-test("created images carry the bot's name, also in groups", async () => {
+test("created images carry the bot's name", async () => {
   const h = setup();
   await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } }, { upsert: true });
   await addKeys(h, GOOD_KEY);
-  await groupMessage(h, "/ai ot rasmini chizib ber");
+  await h.say(USER, "ot rasmini chizib ber");
   const photo = h.calls.find((c) => c.method === "sendPhoto").payload;
-  assert.equal(photo.chat_id, GROUP);
-  assert.equal(photo.reply_parameters.message_id, 77);
   assert.match(photo.caption, /✨ @ai_bot yasadi$/);
 });
 
@@ -1938,4 +1936,51 @@ test("a heavy JPEG from Cloudflare is made light before it is uploaded", async (
   assert.deepEqual([meta.format, meta.width, meta.height], ["jpeg", 1024, 1024]);
   console.log("yengillashdi", heavy.length >> 10, "->", photo.length >> 10, "KB");
   assert.ok(photo.length < heavy.length / 2);
+});
+
+test("groups never create images and point to the bot instead", async () => {
+  const h = setup({ gemini: geminiReplies("[[IMAGE:draw]]") });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  for (const text of ["/ai ot rasmini chizib ber", "/ai нарисуй мне что-нибудь красивое"]) {
+    h.calls.length = 0;
+    await groupMessage(h, text);
+    const { payload } = h.calls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.equal(payload.chat_id, GROUP);
+    assert.match(payload.text, /Guruhda rasm yasamayman/, text);
+    assert.equal(payload.reply_markup.inline_keyboard[0][0].url, "https://t.me/ai_bot");
+    assert.equal(h.calls.some((c) => c.method === "sendPhoto"), false);
+  }
+  assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), false);
+  assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).usesToday, 0, "a redirect is free");
+});
+
+test("each group has 50 shared requests a day, separate from other groups and private chats", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  const { usesDay } = await (async () => {
+    await groupMessage(h, "/ai salom", { chat: { id: -7, type: "group" } });
+    return h.db.AiSettings.findOne({ _id: "group:-7" });
+  })();
+  await h.db.AiSettings.updateOne({ _id: `group:${GROUP}` }, { $set: { usesDay, usesToday: 48 } }, { upsert: true });
+  const last = () => h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text;
+  const ask = (id) => groupMessage(h, "/ai salom", { from: { id, first_name: "U" } });
+  await Promise.all([ask(501), ask(502), ask(503)]);
+  const limited = h.calls.filter((c) => /guruhning bugungi limiti tugadi \(50/.test(c.payload.text || ""));
+  assert.equal(limited.length, 1, "parallel questions cannot pass the limit");
+  await ask(504);
+  assert.match(last(), /limiti tugadi/);
+  await groupMessage(h, "/ai salom", { chat: { id: -7, type: "group" } });
+  assert.doesNotMatch(last(), /limiti tugadi/);
+  await h.say(USER, "salom");
+  assert.doesNotMatch(last(), /limiti tugadi/);
+  assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).usesToday, 50);
+});
+
+test("a new day renews the group limit and a failed answer is not counted", async () => {
+  const h = setup({ gemini: () => jsonResponse(400, { error: { message: "bad", status: "INVALID_ARGUMENT" } }) });
+  await h.db.AiSettings.updateOne({ _id: `group:${GROUP}` }, { $set: { usesDay: "2020-01-01", usesToday: 50 } }, { upsert: true });
+  await groupMessage(h, "/ai salom");
+  assert.equal(h.calls.some((c) => /limiti tugadi/.test(c.payload.text || "")), false);
+  assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).usesToday, 0);
 });
