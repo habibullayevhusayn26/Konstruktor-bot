@@ -8,12 +8,17 @@
 const sharp = require("sharp");
 
 const HEADERS = { "User-Agent": "KonstruktorBot/1.0 (Telegram bot; image search)" };
-const SEARCH_TIMEOUT_MS = 10_000;
-const DOWNLOAD_TIMEOUT_MS = 15_000;
+const SEARCH_TIMEOUT_MS = 6000;
+const DOWNLOAD_TIMEOUT_MS = 8000;
 const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_CANDIDATES = 6;
 const DEFAULT_COOLDOWN_MS = 60_000;
 const RETRY_DELAY_MS = 1500;
+// Natija bor bo'lsa, sekin manba va sekin yuklanayotgan rasm shuncha kutiladi.
+const SEARCH_GRACE_MS = 600;
+const LOGO_GRACE_MS = 2000; // rasmiy logo eng aniq manba, unga ko'proq vaqt beriladi
+const DOWNLOAD_GRACE_MS = 400;
+const ENOUGH_IMAGES = 3;
 // Rasm faqat shu ishonchli serverlardan yuklanadi.
 const IMAGE_HOSTS = new Set([
   "commons.wikimedia.org",
@@ -27,7 +32,7 @@ const cooldowns = new Map();
 const plain = (value) => String(value || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
 /** Manba "juda ko'p so'rov" (429) desa, aytilgan vaqtgacha unga murojaat qilinmaydi. */
-async function getJson(fetchImpl, provider, url, retry = true) {
+async function getJson(fetchImpl, provider, url) {
   if ((cooldowns.get(provider) || 0) > Date.now()) return null;
   const response = await fetchImpl(url, { headers: HEADERS, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
   if (response.status === 429) {
@@ -38,11 +43,9 @@ async function getJson(fetchImpl, provider, url, retry = true) {
   const data = await response.json();
   // Wikimedia "qidiruv band" xatosini ham 200 kodi bilan qaytaradi.
   if (data?.error) {
-    if (retry && /too-busy/.test(data.error.code || "")) {
-      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
-      return getJson(fetchImpl, provider, url, false);
-    }
-    throw new Error(`${provider}: ${data.error.code || "noma'lum xato"}`);
+    throw Object.assign(new Error(`${provider}: ${data.error.code || "noma'lum xato"}`), {
+      busy: /too-busy/.test(data.error.code || ""),
+    });
   }
   return data;
 }
@@ -125,6 +128,8 @@ async function searchOpenverse(fetchImpl, query) {
     title: plain(item.title) || query,
     // Kichik nusxa ko'rinishi cheklangan, shuning uchun asl fayl ma'qul.
     url: IMAGE_HOSTS.has(hostOf(item.url)) ? item.url : item.thumbnail,
+    // Flickr ko'pincha 403 beradi: shunda Openverse'dagi nusxa olinadi.
+    fallbackUrl: item.thumbnail,
     pageUrl: item.foreign_landing_url || "",
     credit: [plain(item.creator).slice(0, 80), item.license ? `CC ${String(item.license).toUpperCase()}` : ""]
       .filter(Boolean).join(", "),
@@ -144,20 +149,18 @@ async function download(fetchImpl, candidate) {
   if (!IMAGE_HOSTS.has(hostOf(candidate.url))) return null;
   try {
     const response = await fetchImpl(candidate.url, { headers: HEADERS, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    if (!response.ok && candidate.fallbackUrl && candidate.fallbackUrl !== candidate.url) {
+      return download(fetchImpl, { ...candidate, url: candidate.fallbackUrl });
+    }
     if (!response.ok || Number(response.headers?.get?.("content-length")) > MAX_DOWNLOAD_BYTES) return null;
     const source = Buffer.from(await response.arrayBuffer());
     if (source.length > MAX_DOWNLOAD_BYTES) return null;
-    // SVG/WebP/shaffof logolar ham Telegram ko'rsata oladigan JPEG'ga aylanadi.
+    // Tanlash uchun kichik nusxa yetarli: to'liq rasm faqat tanlangani uchun tayyorlanadi.
     // Oq logo oq fonda ko'rinmay qolsa, to'q fon ishlatiladi.
     for (const background of ["#ffffff", "#1f2328"]) {
-      const image = await sharp(source, { limitInputPixels: 40_000_000 })
-        .rotate()
-        .resize(1280, 1280, { fit: "inside", withoutEnlargement: true })
-        .flatten({ background })
-        .jpeg({ quality: 90 })
-        .toBuffer();
-      const { channels } = await sharp(image).stats();
-      if (channels.some((channel) => channel.stdev > 3)) return { ...candidate, image };
+      const preview = await toJpeg(source, background, 384, 75);
+      const { channels } = await sharp(preview).stats();
+      if (channels.some((channel) => channel.stdev > 3)) return { ...candidate, source, background, preview };
     }
     return null;
   } catch {
@@ -165,38 +168,93 @@ async function download(fetchImpl, candidate) {
   }
 }
 
+/** SVG/WebP/shaffof rasm ham Telegram ko'rsata oladigan JPEG'ga aylanadi. */
+function toJpeg(source, background, side, quality) {
+  return sharp(source, { limitInputPixels: 40_000_000 })
+    .rotate()
+    .resize(side, side, { fit: "inside", withoutEnlargement: true })
+    .flatten({ background })
+    .jpeg({ quality })
+    .toBuffer();
+}
+
 /**
- * pick(candidates) mos nomzodni yoki null qaytaradi.
+ * Hammasi tugashini yoki yetarli natija yig'ilgach yana graceMs kutadi.
+ * Qaytadi: natijalar (tugamaganining o'rnida undefined), tartibi saqlanadi.
+ */
+function collect(promises, isEnough, graceMs) {
+  return new Promise((resolve) => {
+    const results = new Array(promises.length).fill(undefined);
+    let left = promises.length;
+    let timer = null;
+    const finish = () => {
+      clearTimeout(timer);
+      resolve([...results]);
+    };
+    if (!left) finish();
+    promises.forEach((promise, index) => promise.then((value) => {
+      results[index] = value;
+      if (--left === 0) finish();
+      else if (!timer && isEnough(results)) timer = setTimeout(finish, graceMs);
+    }));
+  });
+}
+
+/**
+ * pick(candidates) mos nomzodni yoki null qaytaradi; nomzodda kichik JPEG (preview) bor.
  * Natija: { title, pageUrl, credit, image } yoki null (mos rasm topilmadi).
  */
 async function findImage(fetchImpl, query, pick) {
-  const settled = async (searches) => (await Promise.allSettled(searches)).map((result) => {
-    if (result.status === "fulfilled") return result.value;
-    console.error("Rasm qidiruvi xatosi:", result.reason?.message);
+  const busy = [];
+  const run = (search) => search(fetchImpl, query).catch((error) => {
+    console.error("Rasm qidiruvi xatosi:", error.message);
+    if (error.busy) busy.push(search);
     return [];
   });
-  const sources = [
-    async () => {
-      const [logos, wiki, commons] = await settled([
-        wantsLogo(query) ? searchWikidataLogo(fetchImpl, query) : [],
-        searchWikipedia(fetchImpl, query),
-        searchCommons(fetchImpl, query),
-      ]);
-      const mixed = logos.slice(0, 2);
-      for (let i = 0; i < Math.max(wiki.length, commons.length); i++) {
-        mixed.push(...[wiki[i], commons[i]].filter(Boolean));
-      }
-      return mixed;
-    },
-    async () => (await settled([searchOpenverse(fetchImpl, query)]))[0],
-  ];
-  for (const search of sources) {
-    const unique = [...new Map((await search()).map((item) => [item.url, item])).values()].slice(0, MAX_CANDIDATES);
-    const ready = (await Promise.all(unique.map((item) => download(fetchImpl, item)))).filter(Boolean);
+  const seen = new Set();
+  const choose = async (found) => {
+    const unique = [...new Map(found.map((item) => [item.url, item])).values()]
+      .filter((item) => !seen.has(item.url)).slice(0, MAX_CANDIDATES);
+    unique.forEach((item) => seen.add(item.url));
+    const ready = (await collect(
+      unique.map((item) => download(fetchImpl, item)),
+      (images) => images.filter(Boolean).length >= ENOUGH_IMAGES,
+      DOWNLOAD_GRACE_MS,
+    )).filter(Boolean);
     const chosen = ready.length ? await pick(ready) : null;
-    if (chosen) return chosen;
+    if (!chosen) return null;
+    const { source, background, preview, ...info } = chosen;
+    return { ...info, image: await toJpeg(source, background, 1280, 90).catch(() => preview) };
+  };
+
+  const isLogo = wantsLogo(query);
+  const searches = [...(isLogo ? [searchWikidataLogo] : []), searchWikipedia, searchCommons].map(run);
+  const lists = await collect(
+    searches,
+    (results) => results.some((list) => list?.length),
+    isLogo ? LOGO_GRACE_MS : SEARCH_GRACE_MS,
+  );
+  const logos = isLogo ? lists[0] || [] : [];
+  const [wiki, commons] = lists.slice(-2).map((list) => list || []);
+  const mixed = logos.slice(0, 2);
+  for (let i = 0; i < Math.max(wiki.length, commons.length); i++) {
+    mixed.push(...[wiki[i], commons[i]].filter(Boolean));
   }
-  return null;
+  const chosen = await choose(mixed);
+  if (chosen) return chosen;
+
+  // Mos rasm chiqmadi: kechikkan manbalar, "band" degan manba va Openverse birga sinaladi.
+  const late = searches.filter((_search, index) => lists[index] === undefined);
+  const retries = busy.map(async (search) => {
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    return run(search);
+  });
+  const more = await collect(
+    [...late, ...retries, run(searchOpenverse)],
+    (results) => results.some((list) => list?.length),
+    SEARCH_GRACE_MS,
+  );
+  return choose(more.flatMap((list) => list || []));
 }
 
 module.exports = { findImage };

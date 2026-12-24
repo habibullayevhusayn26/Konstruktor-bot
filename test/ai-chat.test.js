@@ -1888,3 +1888,39 @@ test("a created PNG is sent as a light JPEG without extra edits before it", asyn
   assert.equal(sent.filename, "rasm.jpg");
   assert.equal(h.calls.some((c) => c.method === "editMessageText" && c.payload.chat_id === USER), false);
 });
+
+test("image search does not wait for a busy or hanging source when another one has a picture", async () => {
+  const { findImage } = require("../bots/image-search");
+  const png = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="9"/></svg>')).png().toBuffer();
+  for (const commons of [
+    async () => jsonResponse(200, { error: { code: "cirrussearch-too-busy-error" } }),
+    () => new Promise(() => {}),
+  ]) {
+    let commonsCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("commons.wikimedia.org/w/api.php")) return commonsCalls++, commons();
+      if (url.includes("en.wikipedia.org/w/api.php")) {
+        return jsonResponse(200, { query: { pages: { 1: { index: 1, title: "Horse", thumbnail: { source: "https://upload.wikimedia.org/horse.png" } } } } });
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => png };
+    };
+    const found = await findImage(fetchImpl, "horse", (candidates) => candidates[0]);
+    assert.equal(found.title, "Horse");
+    assert.equal((await sharp(found.image).metadata()).format, "jpeg");
+    assert.equal(commonsCalls, 1);
+  }
+});
+
+test("a blocked Flickr picture is replaced by its Openverse copy", async () => {
+  const { findImage } = require("../bots/image-search");
+  const png = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="9"/></svg>')).png().toBuffer();
+  const found = await findImage(async (url) => {
+    if (url.includes("/v1/images/?")) {
+      return jsonResponse(200, { results: [{ title: "Horse", url: "https://live.staticflickr.com/1.jpg", thumbnail: "https://api.openverse.org/v1/images/1/thumb/" }] });
+    }
+    if (url.includes("staticflickr")) return jsonResponse(403, {});
+    if (url.includes("/thumb/")) return { ok: true, status: 200, arrayBuffer: async () => png };
+    return jsonResponse(200, {});
+  }, "horse", (candidates) => candidates[0]);
+  assert.equal(found.title, "Horse");
+});

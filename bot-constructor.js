@@ -34,7 +34,8 @@ class BotConstructor {
     this.token = token;
     this.apiUrl = `https://api.telegram.org/bot${token}`;
     this.options = {
-      pollingTimeout: options.pollingTimeout ?? 30,
+      // Aloqa uzilib qolsa, bot buni 45 emas, 20 soniyada sezib qayta ulanadi.
+      pollingTimeout: options.pollingTimeout ?? 10,
       retryDelay: options.retryDelay ?? 2000,
       disableLoading: options.disableLoading ?? false,
       loadingDelay: options.loadingDelay ?? 700,
@@ -176,7 +177,7 @@ class BotConstructor {
       const polling = method === "getUpdates";
       // Muddatsiz so'rov osilib qolsa, bot javob bermay qo'yardi.
       const timeout = AbortSignal.timeout(
-        polling ? (this.options.pollingTimeout + 15) * 1000 : API_TIMEOUT_MS,
+        polling ? (this.options.pollingTimeout + 10) * 1000 : API_TIMEOUT_MS,
       );
       const response = await fetch(`${this.apiUrl}/${method}`, {
         method: "POST",

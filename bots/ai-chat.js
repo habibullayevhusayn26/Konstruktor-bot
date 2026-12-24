@@ -1477,9 +1477,8 @@ function registerAiChat(bot, {
     try {
       const parts = [];
       for (const [index, candidate] of candidates.entries()) {
-        const preview = await sharp(candidate.image).resize(384, 384, { fit: "inside" }).jpeg({ quality: 75 }).toBuffer();
         parts.push({ text: `Image ${index + 1}: ${candidate.title.slice(0, 120)}${candidate.file ? ` (file: ${candidate.file.slice(0, 120)})` : ""}` });
-        parts.push({ inline_data: { mime_type: "image/jpeg", data: preview.toString("base64") } });
+        parts.push({ inline_data: { mime_type: "image/jpeg", data: candidate.preview.toString("base64") } });
       }
       parts.push({ text: `Which image best shows: ${query}` });
       const result = await generate(
@@ -2728,12 +2727,22 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const used = await checkImageLimit(ctx, settings, today);
     if (used === null) return;
+    const startedAt = Date.now();
+    const queryReady = readyQuery || translateImagePrompt(request, subject, IMAGE_QUERY_TRANSLATOR);
     const progressMessage = await ctx.reply("🔎 Rasm qidirilmoqda...");
     const closeProgress = () =>
       bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
     try {
-      const query = readyQuery || (await translateImagePrompt(request, subject, IMAGE_QUERY_TRANSLATOR)).slice(0, 200);
-      const found = await findImage(fetchImpl, query, (candidates) => pickFoundImage(query, candidates));
+      const query = (await queryReady).slice(0, 200);
+      const queryAt = Date.now();
+      let pickMs = 0;
+      const found = await findImage(fetchImpl, query, async (candidates) => {
+        const pickAt = Date.now();
+        const chosen = await pickFoundImage(query, candidates);
+        pickMs += Date.now() - pickAt;
+        return chosen;
+      });
+      const foundAt = Date.now();
       if (!found) {
         await closeProgress();
         await ctx.reply(
@@ -2751,6 +2760,10 @@ function registerAiChat(bot, {
         parse_mode: "HTML",
         ...ctx.sendOptions,
       });
+      console.log(
+        `@${doc.username} rasm qidirish vaqti: so'z ${queryAt - startedAt} ms, qidirish ${foundAt - queryAt - pickMs} ms, ` +
+          `tanlash ${pickMs} ms, yuborish ${Date.now() - foundAt} ms`,
+      );
       await closeProgress();
       await AiUsers.updateOne(
         { _id: ctx.from.id },
