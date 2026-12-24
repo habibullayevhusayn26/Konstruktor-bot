@@ -726,15 +726,6 @@ function registerAiChat(bot, {
     if (label) ctx.text = ctx.message.text = label;
   });
 
-  async function sendBottomMenu(ctx) {
-    try {
-      await ctx.reply("👇 Tezkor tugmalar pastda, istalgan payt bosing.", { reply_markup: bottomMenu });
-      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { menuVersion: MENU_VERSION } });
-    } catch (error) {
-      console.error(`@${doc.username} pastki tugmalar yuborilmadi:`, error.message);
-    }
-  }
-
   /** Rich Message (sarlavha, jadval); Telegram qabul qilmasa, oddiy matn yuboriladi. */
   async function sendRich(ctx, richHtml, plainText, reply_markup) {
     try {
@@ -1219,8 +1210,10 @@ function registerAiChat(bot, {
     ]);
     const today = tashkentDay();
     const user = storedUser || {};
-    // Eski foydalanuvchilar /start bosmasdan ham tugmalarni bir marta oladi; javob buni kutmaydi.
-    if (!inGroup && user.menuVersion !== MENU_VERSION) sendBottomMenu(ctx);
+    // Pastki tugmalar alohida xabarsiz, javobning o'zi bilan bir marta keladi. Telegram bunday xabarni
+    // tahrirlashga ruxsat bermaydi, shuning uchun o'sha javob yozilishi ko'rsatilmay, tayyor holda yuboriladi.
+    const invite = inviteMarkup(ctx, nextInviteStep(user));
+    const withMenu = !inGroup && !invite && user.menuVersion !== MENU_VERSION;
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
     const dailyLimit = userLimit(settings.dailyLimit, user, INVITE_BONUS_REQUESTS);
     const overLimit = dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId;
@@ -1260,7 +1253,7 @@ function registerAiChat(bot, {
       ];
       let result;
       // Guruhda xabarni tez-tez tahrirlash cheklangan, javob tayyor holda yuboriladi.
-      const onText = () => (streaming && !inGroup ? live.update : null);
+      const onText = () => (streaming && !inGroup && !withMenu ? live.update : null);
       try {
         const withMemory = includeMemory && !inGroup;
         const memories = withMemory && Array.isArray(user.memory)
@@ -1394,7 +1387,7 @@ function registerAiChat(bot, {
       // Telegram bo'sh xabarni rad etadi.
       if (!answerText) answerText = memoryChanged ? "🧠 Xotira yangilandi." : "🤔 Javob tayyorlab bo'lmadi, savolni boshqacha yozib ko'ring.";
       if (inGroup) await sendAnswer(ctx.chat.id, answerText, ctx.sendOptions);
-      else await live.finish(answerText, inviteMarkup(ctx, nextInviteStep(user)));
+      else await live.finish(answerText, withMenu ? bottomMenu : invite);
       answersSinceSticker.set(userId, sinceSticker + 1);
       const stickerSent = stickerAllowed && stickerEmoji
         ? sendSticker(ctx.chat.id, userId, stickers, stickerEmoji)
@@ -1410,6 +1403,7 @@ function registerAiChat(bot, {
                 ? []
                 : trimHistory([...history, { role: "user", text: stored }, { role: "model", text: answerText }]),
             }),
+            ...(withMenu ? { menuVersion: MENU_VERSION } : {}),
             day: today,
             todayCount: usedToday + 1,
             firstName: ctx.from.first_name || "",
@@ -1996,8 +1990,9 @@ function registerAiChat(bot, {
       { text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai` },
       inviteButton,
     ];
+    // menuVersion: 0 — chat tozalangan bo'lsa, pastki tugmalar keyingi javob bilan qayta keladi.
     const startStep = Number((await AiUsers.findOne({ _id: ctx.from.id }))?.startStep) || 0;
-    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { startStep: startStep + 1 } });
+    await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { startStep: startStep + 1, menuVersion: 0 } });
     await ctx.reply(
       (bot.config?.welcome || "").replace(OLD_API_WELCOME_LINE, "").trim() ||
         "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
@@ -2005,7 +2000,6 @@ function registerAiChat(bot, {
           "🆕 Yangi suhbat: /new",
       { reply_markup: { inline_keyboard: [[buttons[startStep % buttons.length]]] } },
     );
-    await sendBottomMenu(ctx);
   });
 
   bot.command("taklif", async (ctx) => {

@@ -146,8 +146,8 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
   return { bot, calls, requests, db, controls, say, press, sendMedia };
 }
 
-// Bir marta yuboriladigan "pastki tugmalar" xabari.
-const isMenu = (call) => /^👇 Tezkor tugmalar/.test(call.payload.text || "");
+/** Pastki tugmalarni oldin olgan foydalanuvchi: javob yozilishi bilan ko'rinadi. */
+const markMenuShown = (h) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { menuVersion: 1 } }, { upsert: true });
 
 async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
@@ -614,7 +614,7 @@ test("the user API section is gone, also from welcome texts saved earlier", asyn
   }
   h.bot.config = { welcome: "👋 Salom!\n🔑 Shaxsiy API kaliti: /api\n🆕 Yangi suhbat: /new" };
   await h.say(USER, "/start");
-  assert.equal(h.calls.filter((c) => c.method === "sendMessage" && !isMenu(c)).at(-1).payload.text, "👋 Salom!\n🆕 Yangi suhbat: /new");
+  assert.equal(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, "👋 Salom!\n🆕 Yangi suhbat: /new");
   await h.press(OWNER, "aik:home");
   const panel = h.calls.filter((c) => c.payload.reply_markup?.inline_keyboard).at(-1).payload;
   assert.doesNotMatch(JSON.stringify(panel), /apiquota|kvotasi/);
@@ -738,7 +738,7 @@ test("changing facts are looked up on the web before answering", async () => {
   assert.match(second.systemInstruction.parts[0].text, /Bugungi sana: \d{4}[\s\S]*holatiga ko'ra» deb yozma/);
   assert.match(second.contents.at(-1).parts[0].text, /PSG won their second title\.[\s\S]*2026-05-30: PSG win again & celebrate/);
   assert.doesNotMatch(second.contents.at(-1).parts[0].text, /Eslatma/);
-  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
   assert.deepEqual(sent.map((c) => c.payload.text), ["PSJ 2 marta yutgan: 2025 va 2026."]);
   const user = await h.db.AiUsers.findOne({ _id: USER });
   assert.equal(user.tokens, 20);
@@ -1114,10 +1114,11 @@ const sse = (chunks, delay = 0) => ({
 test("answers appear while being written and end as one complete message", async () => {
   const first = "Oʻzbekiston haqida batafsil maʼlumot: bu Markaziy Osiyodagi mamlakat, poytaxti Toshkent. ";
   const h = setup({ streaming: true, gemini: () => sse([first, "**Tarixi** juda boy.", " [[STICKER:😂]]"], 30) });
+  await markMenuShown(h);
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "O'zbekiston haqida gapir");
   assert.ok(h.requests.some((r) => r.url.includes(":streamGenerateContent?alt=sse")));
-  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
+  const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
   assert.equal(sent.length, 1);
   assert.match(sent[0].payload.text, /^Oʻzbekiston haqida.* …$/);
   const final = h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text;
@@ -1140,6 +1141,7 @@ test("a broken stream removes the partial message and never leaves it hanging", 
       })(),
     }),
   });
+  await markMenuShown(h);
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "Savol");
   assert.ok(h.calls.some((c) => c.method === "deleteMessage" && c.payload.chat_id === USER));
@@ -1714,7 +1716,7 @@ test("new users get two answers before the required subscription is asked", asyn
   require("../bots/admin-panel").registerSubscriptionGate(h.bot, {
     doc: { _id: 1, ownerId: OWNER, type: "ai-chat", username: "ai_bot" }, Subs: fakeCollection(), freeAccess: h.controls.freeAccess,
   });
-  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c)).at(-1).payload;
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
   await h.say(USER, "/start");
   assert.match(last().text, /Assalomu alaykum/);
   for (const question of ["birinchi", "ikkinchi"]) {
@@ -1999,6 +2001,7 @@ test("a group joined before counting began appears in statistics once it writes"
 test("every fifth answer carries an invite button, alternating share and add-to-group", async () => {
   for (const streaming of [false, true]) {
     const h = setup({ streaming });
+    await markMenuShown(h);
     await addKeys(h, GOOD_KEY);
     const shown = [];
     for (let i = 1; i <= 10; i++) {
@@ -2025,7 +2028,7 @@ test("invite button goes under the last part of a long answer, under images, and
   assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 4, "group answers are not counted");
   h.calls.length = 0;
   await h.say(USER, "salom");
-  const parts = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER && !isMenu(c));
+  const parts = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
   assert.ok(parts.length > 1);
   assert.deepEqual(parts.map((c) => Boolean(c.payload.reply_markup)), parts.map((_c, i) => i === parts.length - 1));
   await set(9);
@@ -2106,10 +2109,12 @@ test("image bonus is spent only after the daily image limit", async () => {
 test("permanent bottom buttons are colored, sent once and work with or without the emoji", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
-  const menus = () => h.calls.filter((c) => isMenu(c) && c.payload.chat_id === USER);
+  const menus = () => h.calls.filter((c) => c.payload.reply_markup?.keyboard && c.payload.chat_id === USER);
   await h.say(USER, "salom");
   await h.say(USER, "yana salom");
   assert.equal(menus().length, 1, "existing users get the buttons once without /start");
+  assert.match(menus()[0].payload.text, /Salom!/, "they come with the answer itself");
+  assert.equal(h.calls.some((c) => /Tezkor tugmalar/.test(c.payload.text || "")), false);
   const markup = menus()[0].payload.reply_markup;
   assert.equal(markup.is_persistent, true);
   assert.deepEqual(markup.keyboard, [[
@@ -2151,4 +2156,24 @@ test("/start shows one button at a time and rotates them", async (t) => {
   };
   assert.deepEqual(await run(await plusSetup(t), 4), ["plus:home", "group", "invite:home", "plus:home"]);
   assert.deepEqual(await run(setup(), 3), ["group", "invite:home", "group"], "Plus is skipped while it is not on sale");
+});
+
+test("the answer that brings the bottom buttons is sent whole, because Telegram cannot edit it", async () => {
+  const h = setup({ streaming: true, gemini: (_key, url) => {
+    const parts = ["Birinchi jumla yetarlicha uzun bo'lib, darhol ko'rinishi mumkin edi. ", "Ikkinchi jumla."];
+    return url.includes(":streamGenerateContent")
+      ? sse(parts, 30)
+      : jsonResponse(200, { candidates: [{ content: { parts: [{ text: parts.join("") }] } }] });
+  } });
+  await addKeys(h, GOOD_KEY);
+  h.calls.length = 0;
+  await h.say(USER, "salom");
+  const visible = () => h.calls.filter((c) => /sendMessage|editMessageText/.test(c.method) && c.payload.chat_id === USER);
+  assert.equal(visible().length, 1);
+  assert.ok(visible()[0].payload.reply_markup.keyboard);
+  assert.match(visible()[0].payload.text, /Ikkinchi jumla\.$/);
+  await h.say(USER, "/start");
+  h.calls.length = 0;
+  await h.say(USER, "yana");
+  assert.ok(visible()[0].payload.reply_markup.keyboard, "/start brings the buttons back with the next answer");
 });
