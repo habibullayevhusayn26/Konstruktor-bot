@@ -570,7 +570,7 @@ test("AI prompt adapts tone and avoids robotic answers", async () => {
 
 test("owner configures Cloudflare and bot generates an image", async () => {
   const h = setup();
-  await h.press(OWNER, "aik:cf");
+  await h.press(OWNER, "aik:cfadd");
   await h.say(OWNER, "1234567890abcdefghijkl");
   await h.say(OWNER, "cloudflare-token-1234567890");
   await h.say(USER, "Menga quyosh bot qo'rg'oni rasmini yarat");
@@ -1738,7 +1738,7 @@ test("a used-up image quota is explained to the user and the owner", async () =>
     await h.say(USER, "menga mushuk rasmini chiz");
     await h.say(USER, "menga mushuk rasmini chiz");
     const texts = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).map((c) => c.payload.text);
-    return { user: texts(USER).at(-1), owner: texts(OWNER).filter((text) => /Rasm yasash ishlamadi/.test(text)), h };
+    return { user: texts(USER).at(-1), owner: texts(OWNER).filter((text) => /Rasm yasash ishlamadi|akkaunt o'chirildi/.test(text)), h };
   };
   const quota = await run();
   assert.match(quota.user, /Soat 05:00 dan keyin/);
@@ -1780,11 +1780,11 @@ test("the admin panel shows the remaining images and a used-up quota pauses them
   assert.match(h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text, /rasm yaratish imkoniyati tugagan/);
   const paused = await panel();
   assert.match(paused.text, /⛔ o'chirilgan/);
-  assert.ok(paused.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "aik:imageon"));
-  assert.equal((await h.db.AiSettings.findOne({ _id: "image-usage" })).paused, true, "survives a restart");
+  const account = [...h.db.AiSettings.docs.values()].find((doc) => doc.kind === "cloudflare");
+  assert.equal(account.paused, true, "survives a restart");
 
   ok = true;
-  await h.press(OWNER, "aik:imageon");
+  await h.press(OWNER, `aik:cfon:${account.id}`);
   const photos = () => h.calls.filter((c) => c.method === "sendPhoto").length;
   const before = photos();
   await h.say(USER, "it rasmini chizib ber");
@@ -1798,4 +1798,78 @@ test("a pause from an earlier UTC day ends by itself", async () => {
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "ot rasmini chizib ber");
   assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+});
+
+const CF = (letter) => letter.repeat(32);
+const CF_TOKEN = (name) => `${name}-${"t".repeat(30)}`;
+const cloudflareDocs = (h) => [...h.db.AiSettings.docs.values()].filter((doc) => doc.kind === "cloudflare");
+
+test("the owner adds many Cloudflare accounts at once; the next one takes over when a quota ends", async () => {
+  const quotaOver = new Set();
+  const h = setup({ cloudflare: (url, init) => {
+    if (init.headers.Authorization.includes("bad")) return jsonResponse(403, { errors: [{ code: 10000, message: "Authentication error" }] });
+    if (url.includes("/models/search")) return jsonResponse(200, { result: [] });
+    const account = /accounts\/(\w+)\//.exec(url)[1];
+    return quotaOver.has(account)
+      ? jsonResponse(429, { errors: [{ code: 4006, message: "daily free allocation of 10,000 neurons" }] })
+      : jsonResponse(200, { result: { image: "iVBORw0KGgo=" } });
+  } });
+  await addKeys(h, GOOD_KEY);
+  await h.press(OWNER, "aik:cfadd");
+  // Token avval yozilgan bo'lsa ham ID ajratib olinadi.
+  await h.say(OWNER, `${CF("a")} ${CF_TOKEN("one")}\n${CF_TOKEN("two")} ${CF("b")}\n${CF("c")} ${CF_TOKEN("bad")}`);
+  const report = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER).at(-1).payload.text;
+  assert.match(report, /Qo'shildi: <code>aaaa…aaaa<\/code>, <code>bbbb…bbbb/);
+  assert.match(report, /qabul qilmadi: <code>cccc…cccc/);
+  assert.ok(h.calls.some((c) => c.method === "deleteMessage"));
+  assert.equal(cloudflareDocs(h).length, 2);
+  assert.ok(cloudflareDocs(h).every((doc) => doc.tokenEncrypted.startsWith("enc:")));
+
+  await h.press(OWNER, "aik:cfadd");
+  await h.say(OWNER, `${CF("a")} ${CF_TOKEN("new")}`);
+  assert.equal(cloudflareDocs(h).length, 2, "a second token of the same account replaces the first");
+
+  quotaOver.add(CF("a"));
+  const photos = () => h.calls.filter((c) => c.method === "sendPhoto").length;
+  h.calls.length = 0;
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.equal(photos(), 1);
+  assert.equal(h.calls.filter((c) => c.payload.chat_id === OWNER && /Rasm yasash|Cloudflare/.test(c.payload.text || "")).length, 0, "the owner is not disturbed while another account works");
+  h.requests.length = 0;
+  await h.say(USER, "it rasmini chizib ber");
+  assert.ok(h.requests.filter((r) => r.url.includes("/ai/run/")).every((r) => r.url.includes(CF("b"))));
+
+  await h.press(OWNER, "aik:cfstats");
+  const stats = h.calls.filter((c) => c.method === "editMessageText" && c.payload.chat_id === OWNER).at(-1).payload.text;
+  assert.match(stats, /Cloudflare akkauntlar: <b>2<\/b> \(🟢 1 ⏳ 1 🔴 0\)/);
+  assert.match(stats, /taxminan 93 ta qoldi/);
+  assert.match(stats, /Bugun: <b>2<\/b> rasm, <b>1<\/b> xato/);
+  assert.match(stats, /⏳ <code>aaaa…aaaa<\/code> — bugun 0, jami 0[\s\S]*🟢 <code>bbbb…bbbb<\/code> — bugun 2, jami 2/);
+
+  quotaOver.add(CF("b"));
+  await h.say(USER, "qush rasmini chizib ber");
+  assert.match(h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text, /Soat 05:00/);
+  assert.equal(h.calls.filter((c) => /Barcha Cloudflare/.test(c.payload.text || "")).length, 1);
+});
+
+test("Cloudflare accounts can be paused, resumed and removed, and only by the owner", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await enableCloudflare(h);
+  await h.press(OWNER, "aik:cf");
+  const [{ id }] = cloudflareDocs(h);
+  const main = await h.db.AiSettings.findOne({ _id: "main" });
+  assert.equal(main.cloudflareApiTokenEncrypted, "", "the old single setting is moved into the list");
+  await h.press(USER, `aik:cfdelok:${id}`);
+  await h.press(OWNER, `aik:cfoff:${id}`);
+  assert.equal(cloudflareDocs(h)[0].active, false);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.equal(h.calls.some((c) => c.method === "sendPhoto"), false);
+  await h.press(OWNER, `aik:cfon:${id}`);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.ok(h.calls.some((c) => c.method === "sendPhoto"));
+  await h.press(OWNER, `aik:cfk:${id}`);
+  assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Bugun: <b>1<\/b> rasm/);
+  await h.press(OWNER, `aik:cfdelok:${id}`);
+  assert.equal(cloudflareDocs(h).length, 0);
 });

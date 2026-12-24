@@ -14,6 +14,7 @@ const sharp = require("sharp");
 const { findImage } = require("./image-search");
 const { searchWeb } = require("./web-search");
 const { createPlusPayments } = require("./plus-payments");
+const { API_URL: CLOUDFLARE_API_URL, NEURONS_PER_IMAGE, createImageAccounts, imageProblem } = require("./image-accounts");
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
@@ -123,11 +124,7 @@ const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const CLOUDFLARE_BEST_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
 const CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
-// Bepul kunlik kvota (UTC kuni bo'yicha) va rasm narxi, neyronlarda.
-// Manba: developers.cloudflare.com/workers-ai/platform/pricing
-const DAILY_NEURONS = 10_000;
-const NEURONS_PER_IMAGE = 104.2;
-const FAST_MODEL_NEURONS = 96; // 4 ta 512x512 bo'lak va 8 qadam
+const FAST_MODEL_NEURONS = 96; // narxi: 4 ta 512x512 bo'lak va 8 qadam
 const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const STREAM_TIMEOUT_MS = 120_000;
@@ -270,13 +267,6 @@ class GeminiError extends Error {
     this.reason = reason;
     this.kind = kind; // rate | invalid | retry | model | fatal | blocked
   }
-}
-
-/** Boshqa model yoki qayta urinish yordam bermaydigan Cloudflare xatosi. */
-function imageProblem(status, detail) {
-  if (/daily free allocation|neurons/i.test(detail)) return "quota";
-  if (status === 401 || status === 403) return "auth";
-  return null;
 }
 
 function classifyGeminiError(status, body) {
@@ -475,9 +465,18 @@ function registerAiChat(bot, {
     ...(reply_markup ? { reply_markup } : {}),
   });
 
+  const imageAccounts = createImageAccounts({
+    AiSettings, encryptSecret, decryptSecret, fetchImpl, username: doc.username, today: tashkentDay,
+    formatDate: (value) => shortDate(value),
+  });
+  // Akkauntlar getSettings() ichida yuklanadi.
+  const isImageReady = () => imageAccounts.isReady();
+  const imagesPaused = () => imageAccounts.isPaused();
+
   async function getSettings() {
     if (settingsCache.value && Date.now() - settingsCache.at < 15_000) return settingsCache.value;
     const stored = (await AiSettings.findOne({ _id: "main" })) || {};
+    await imageAccounts.sync(stored);
     // undefined -> standart, "" -> egasi o'chirgan, boshqa matn -> maxsus.
     // Doimiy xavfsizlik/uslub qoidalari har doim qo'shiladi.
     const storedPrompt = typeof stored.systemPrompt === "string" ? stored.systemPrompt.trim() : null;
@@ -495,11 +494,6 @@ function registerAiChat(bot, {
         dailyLimit: Number.isSafeInteger(stored.dailyLimit) ? stored.dailyLimit : 0,
         imageDailyLimit: Number.isSafeInteger(stored.imageDailyLimit) ? stored.imageDailyLimit : 0,
         stickerSet: typeof stored.stickerSet === "string" ? stored.stickerSet : DEFAULT_STICKER_SET,
-        cloudflareAccountId: typeof stored.cloudflareAccountId === "string" ? stored.cloudflareAccountId.trim() : "",
-        cloudflareApiToken: (() => {
-          if (!stored.cloudflareApiTokenEncrypted) return "";
-          try { return decryptSecret(stored.cloudflareApiTokenEncrypted); } catch { return ""; }
-        })(),
       },
     };
     return settingsCache.value;
@@ -1038,8 +1032,8 @@ function registerAiChat(bot, {
       return;
     }
 
-    const imagesOff = isImageReady(settings) && await imagesPaused();
-    const imageReady = isImageReady(settings) && !imagesOff;
+    const imagesOff = imagesPaused();
+    const imageReady = isImageReady() && !imagesOff;
     const stickers = systemPromptOverride || inGroup ? new Map() : readyStickers(settings.stickerSet);
     const sinceSticker = answersSinceSticker.get(userId) ?? STICKER_EVERY_ANSWERS;
     const stickerAllowed = stickers.size > 0 && sinceSticker >= STICKER_EVERY_ANSWERS;
@@ -1281,38 +1275,14 @@ function registerAiChat(bot, {
     return { width: round(1024 * Math.sqrt(ratio)), height: round(1024 / Math.sqrt(ratio)) };
   }
 
-  /* Kunlik rasm zaxirasi: Cloudflare qoldiqni aytmaydi, shuning uchun bot o'zi hisoblaydi. */
-  let imageUsage = null;
-  async function getImageUsage() {
-    imageUsage ||= (await AiSettings.findOne({ _id: "image-usage" })) || {};
-    const day = new Date().toISOString().slice(0, 10);
-    if (imageUsage.day !== day) imageUsage = { day, neurons: 0, images: 0, paused: false };
-    return imageUsage;
-  }
-  async function saveImageUsage(changes) {
-    const { _id, ...usage } = Object.assign(await getImageUsage(), changes);
-    await AiSettings.updateOne({ _id: "image-usage" }, { $set: usage }, { upsert: true })
-      .catch((error) => console.error(`@${doc.username} rasm hisobi saqlanmadi:`, error.message));
-  }
-  async function countImage(neurons) {
-    const usage = await getImageUsage();
-    await saveImageUsage({ neurons: usage.neurons + neurons, images: usage.images + 1 });
-  }
-  const imagesPaused = async () => (await getImageUsage()).paused;
-
   async function generateCloudflareImage(prompt, size = null) {
-    const settings = await getSettings();
-    if (!settings.cloudflareAccountId || !settings.cloudflareApiToken) {
-      throw new Error("Cloudflare Account ID yoki API token sozlanmagan.");
-    }
-    const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(settings.cloudflareAccountId)}/ai/run/`;
-
-    const runModel = async (model, payload) => {
+    await getSettings();
+    const runModel = async (account, token, model, payload) => {
       const isForm = payload instanceof FormData;
-      const response = await fetchImpl(`${accountUrl}${model}`, {
+      const response = await fetchImpl(`${CLOUDFLARE_API_URL}/${encodeURIComponent(account.accountId)}/ai/run/${model}`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${settings.cloudflareApiToken}`,
+          Authorization: `Bearer ${token}`,
           // FormData uchun sarlavhani (boundary bilan) fetch o'zi qo'yadi.
           ...(isForm ? {} : { "Content-Type": "application/json" }),
         },
@@ -1348,20 +1318,38 @@ function registerAiChat(bot, {
       [CLOUDFLARE_BEST_IMAGE_MODEL, form, NEURONS_PER_IMAGE * Math.max(1, native.width * native.height / 1024 ** 2)],
       [CLOUDFLARE_IMAGE_MODEL, { prompt, steps: 8 }, FAST_MODEL_NEURONS],
     ];
-    let lastError;
-    for (const [model, payload, neurons] of attempts) {
-      try {
-        const image = await runModel(model, payload);
-        await countImage(neurons);
-        return image;
-      } catch (error) {
-        lastError = error;
-        console.error(`Rasm modeli ishlamadi (${model}):`, error.message);
-        // Kvota va token hamma model uchun umumiy: qolganlarini sinash behuda.
-        if (error.imageProblem) break;
+    let lastError = new Error("Ishlaydigan Cloudflare akkaunt yo'q.");
+    for (const account of imageAccounts.available()) {
+      const token = imageAccounts.tokenOf(account);
+      if (!token) continue;
+      for (const [model, payload, neurons] of attempts) {
+        try {
+          const image = await runModel(account, token, model, payload);
+          imageAccounts.succeeded(account, neurons);
+          return image;
+        } catch (error) {
+          lastError = error;
+          console.error(`Rasm modeli ishlamadi (${account.mask}, ${model}):`, error.message);
+          // Kvota va token hamma model uchun umumiy: qolganlarini sinash behuda.
+          if (error.imageProblem) break;
+        }
       }
+      imageAccounts.failed(account, lastError);
+      if (lastError.imageProblem === "auth") await alertBadAccount(account);
+      // Boshqa xatolar akkauntga bog'liq emas: keyingisi ham o'sha xatoni beradi.
+      if (!lastError.imageProblem) break;
     }
+    if (imagesPaused()) lastError.imageProblem = "quota";
     throw lastError;
+  }
+
+  async function alertBadAccount(account) {
+    await bot.sendMessage(
+      ownerId,
+      `⚠️ <b>Cloudflare akkaunt o'chirildi</b>\n<code>${esc(account.mask)}</code>: Account ID yoki API token qabul qilinmadi.\n\n` +
+        "Token o'chirilmaganini va Workers AI ruxsati borligini tekshiring, so'ng yangi tokenni qo'shing.",
+      html({ inline_keyboard: [[{ text: "☁️ Cloudflare akkauntlar", callback_data: "aik:cf" }]] }),
+    ).catch(() => {});
   }
 
   function parseRequestedImageSize(text) {
@@ -1542,15 +1530,8 @@ function registerAiChat(bot, {
   }
 
   /* ---------- Admin: AI sozlamalari ---------- */
-  function imageUsageText(usage) {
-    if (usage.paused) return `🖼 Rasm yasash: <b>⛔ o'chirilgan</b>, kunlik limit tugadi (${usage.images} ta yasaldi). Soat 05:00 da o'zi yoqiladi\n`;
-    const left = Math.max(0, Math.floor((DAILY_NEURONS - usage.neurons) / NEURONS_PER_IMAGE));
-    return `🖼 Bugungi rasm zaxirasi: <b>${left ? `taxminan ${left} ta qoldi` : "bepul qismi tugadi"}</b> (${usage.images} ta yasaldi)\n`;
-  }
-
   async function aiPanel() {
     const settings = await getSettings();
-    const imageUsageNow = isImageReady(settings) ? await getImageUsage() : null;
     const keys = await AiKeys.find({}).toArray();
     const now = Date.now();
     const active = keys.filter((key) => key.active).length;
@@ -1563,8 +1544,7 @@ function registerAiChat(bot, {
       `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
       `🎨 Rasm kunlik limiti: <b>${settings.imageDailyLimit ? `${settings.imageDailyLimit} ta rasm` : "cheksiz"}</b>\n` +
       `📝 Tizim ko'rsatmasi: <b>${{ default: "standart", custom: "maxsus", off: "o'chirilgan" }[settings.promptMode]}</b>\n` +
-      `☁️ Cloudflare rasm generatsiyasi: <b>${settings.cloudflareAccountId && settings.cloudflareApiToken ? "sozlangan" : "sozlanmagan"}</b>\n` +
-      (imageUsageNow ? imageUsageText(imageUsageNow) : "") +
+      imageAccounts.summary() +
       `📈 Bugun: <b>${day.requests || 0}</b> so'rov` +
       (keys.length ? "" : "\n\n⚠️ Bot ishlashi uchun kamida bitta Gemini API token qo'shing.");
     return {
@@ -1585,10 +1565,12 @@ function registerAiChat(bot, {
             { text: "📊 AI statistika", callback_data: "aik:stats" },
           ],
           [
-            { text: "🎨 Cloudflare rasm", callback_data: "aik:cf" },
+            { text: `☁️ Cloudflare (${imageAccounts.size()})`, callback_data: "aik:cf" },
+            { text: "📊 Cloudflare statistika", callback_data: "aik:cfstats" },
+          ],
+          [
             { text: `🎭 Stikerlar: ${settings.stickerSet ? "yoqiq" : "o'chiq"}`, callback_data: "aik:stickers" },
           ],
-          ...(imageUsageNow?.paused ? [[{ text: "🔄 Rasm yasashni yoqish", callback_data: "aik:imageon" }]] : []),
           ...(plus ? [[{ text: `⭐ ${PLUS_NAME} tarifi`, callback_data: "aik:plus" }]] : []),
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
@@ -2062,6 +2044,7 @@ function registerAiChat(bot, {
       return;
     }
     const [, action, arg] = ctx.text.split(":");
+    if (action.startsWith("cf")) await getSettings(); // akkauntlar shu yerda yuklanadi
     const show = async (panel) => {
       try {
         await ctx.edit(panel.text, html(panel.markup));
@@ -2183,21 +2166,49 @@ function registerAiChat(bot, {
         );
         return;
       }
-      case "imageon":
-        await saveImageUsage({ paused: false });
-        await ctx.answer({ text: "Yoqildi. Limit hali tugagan bo'lsa, yana o'zi o'chadi.", show_alert: true });
-        await show(await aiPanel());
-        return;
-      case "cf": {
+      case "cf":
+        states.delete(ctx.from.id);
         await ctx.answer();
-        states.set(ctx.from.id, { type: "cf-account" });
+        await show(imageAccounts.listPanel(Number(arg) || 0));
+        return;
+      case "cfk":
+        await ctx.answer();
+        await show(imageAccounts.accountPanel(arg));
+        return;
+      case "cfon":
+      case "cfoff":
+        await imageAccounts.setActive(arg, action === "cfon");
+        await ctx.answer({ text: action === "cfon" ? "Akkaunt yoqildi" : "Akkaunt to'xtatildi" });
+        await show(imageAccounts.accountPanel(arg));
+        return;
+      case "cfdel":
+        await ctx.answer();
+        await show(imageAccounts.deletePanel(arg));
+        return;
+      case "cfdelok":
+        await imageAccounts.remove(arg);
+        await ctx.answer({ text: "Akkaunt o'chirildi" });
+        await show(imageAccounts.listPanel(0));
+        return;
+      case "cfstats":
+        await ctx.answer();
+        await show(await imageAccounts.statsPanel());
+        return;
+      case "cfadd":
+        await ctx.answer();
+        states.set(ctx.from.id, { type: "cf" });
         await ctx.reply(
-          "☁️ <b>Cloudflare Account/User ID</b>\n\n" +
-            "Cloudflare dashboard → Account/Home yoki Workers AI sahifasidagi Account ID ni yuboring.\nBekor qilish: /cancel",
-          html(),
+          "➕ <b>Cloudflare akkaunt qo'shish</b>\n\n" +
+            "1. https://dash.cloudflare.com sahifasiga kiring va <b>Workers AI</b> bo'limini oching.\n" +
+            "2. «Use REST API» ni bosib, <b>Account ID</b> ni nusxalang.\n" +
+            "3. «Create a Workers AI API Token» orqali <b>token</b> oling.\n" +
+            "4. Ikkalasini bitta xabarda, orasida bo'sh joy qoldirib yuboring:\n<code>ACCOUNT_ID TOKEN</code>\n\n" +
+            "📌 Bir nechta akkaunt bo'lsa, har birini yangi qatorda yuboring.\n" +
+            "💡 Kunlik limit akkaunt bo'yicha: bitta akkauntning ikkinchi tokeni zaxirani ko'paytirmaydi.\n" +
+            "🔒 Xavfsizlik uchun xabaringiz darhol o'chiriladi.",
+          html({ inline_keyboard: [[{ text: "❌ Bekor qilish", callback_data: "aik:cf" }]] }),
         );
         return;
-      }
       case "pdefault":
       case "poff":
         states.delete(ctx.from.id);
@@ -2436,34 +2447,36 @@ function registerAiChat(bot, {
       await ctx.reply(panel.text, html(panel.markup));
       return;
     }
-    if (state.type === "cf-account") {
-      if (!/^[A-Za-z0-9_-]{20,80}$/.test(text)) {
-        await ctx.reply("Account/User ID noto'g'ri ko'rinadi. Iltimos, Cloudflare Account ID ni qayta yuboring.");
-        return;
-      }
-      states.delete(ctx.from.id);
-      // Boshqa akkauntning kvotasi ham alohida.
-      if (text !== (await getSettings()).cloudflareAccountId) await saveImageUsage({ neurons: 0, images: 0, paused: false });
-      await saveSettings({ cloudflareAccountId: text });
-      states.set(ctx.from.id, { type: "cf-token", cfAccountId: text });
-      await ctx.reply(
-        "🔐 Endi <b>Cloudflare API token</b>ni yuboring.\n" +
-          "Workers AI Run Access huquqi bor API token kerak.\n" +
-          "Xavfsizlik uchun yuborilgan token xabari o'chiriladi.\nBekor qilish: /cancel",
-        html(),
-      );
-      return;
-    }
-    if (state.type === "cf-token") {
+    if (state.type === "cf") {
       states.delete(ctx.from.id);
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: ctx.message.message_id }).catch(() => {});
-      if (text.length < 20 || text.length > 300) {
-        await ctx.reply("API token noto'g'ri ko'rinadi.");
+      await getSettings();
+      const { accountId, pairs } = state.accountId
+        ? { accountId: null, pairs: [[state.accountId, text]] }
+        : imageAccounts.parse(text);
+      if (accountId) {
+        states.set(ctx.from.id, { type: "cf", accountId });
+        await ctx.reply("🔐 Account ID qabul qilindi. Endi shu akkauntning <b>API token</b>ini yuboring.\nBekor qilish: /cancel", html());
         return;
       }
-      await saveSettings({ cloudflareApiTokenEncrypted: encryptSecret(text) });
-      const panel = await aiPanel();
-      await ctx.reply(`✅ Cloudflare rasm sozlamalari saqlandi.\n\n${panel.text}`, html(panel.markup));
+      if (!pairs.length) {
+        states.set(ctx.from.id, state);
+        await ctx.reply("Tushunmadim. Har qatorda Account ID va token bo'lsin, orasida bo'sh joy:\n<code>ACCOUNT_ID TOKEN</code>\nBekor qilish: /cancel", html());
+        return;
+      }
+      const results = [];
+      for (const pair of pairs) results.push(await imageAccounts.add(...pair));
+      const masks = (status) =>
+        results.filter((result) => result.status === status).map((result) => `<code>${esc(result.mask)}</code>`).join(", ");
+      const wrongFormat = results.filter((result) => result.status === "format").length;
+      const lines = [
+        ...(masks("added") ? [`✅ Qo'shildi: ${masks("added")}`] : []),
+        ...(masks("updated") ? [`♻️ Bu akkaunt bor edi, tokeni yangilandi: ${masks("updated")}`] : []),
+        ...(masks("invalid") ? [`❌ Cloudflare qabul qilmadi: ${masks("invalid")}. ID va tokenni to'liq nusxalaganingizni, tokenda Workers AI Read va Edit ruxsati borligini tekshiring.`] : []),
+        ...(wrongFormat ? [`⚠️ ID yoki tokenga o'xshamaydi: ${wrongFormat} ta`] : []),
+      ];
+      const panel = imageAccounts.listPanel(0);
+      await ctx.reply(`${lines.join("\n")}\n\n${panel.text}`, html(panel.markup));
     }
   });
 
@@ -2565,7 +2578,7 @@ function registerAiChat(bot, {
     if (media) return answerMedia(ctx, media, question, { quoted });
     const settings = await getSettings();
     if (isImageSearchRequest(question)) return runLocked(ctx, () => handleImageSearch(ctx, question, settings));
-    if (isImageReady(settings) && isImageRequest(question)) {
+    if (isImageReady() && isImageRequest(question)) {
       return runLocked(ctx, () => handleImageRequest(ctx, question, settings));
     }
     return runLocked(ctx, () => handleChat(ctx, { text: question || "Shu xabarni tushuntir.", quoted }));
@@ -2607,7 +2620,7 @@ function registerAiChat(bot, {
     if (isImageSearchRequest(text)) {
       return runLocked(ctx, () => handleImageSearch(ctx, text, settings));
     }
-    if (isImageReady(settings) && isImageRequest(text)) {
+    if (isImageReady() && isImageRequest(text)) {
       return runLocked(ctx, () => handleImageRequest(ctx, text, settings));
     }
     const explicitSave = explicitMemorySaveText(text);
@@ -2635,10 +2648,6 @@ function registerAiChat(bot, {
     /(?<![\p{L}])(?:yarat(?!il|ish|uvchi)|yasa(?!l|sh)|chiz(?!iq|ma|gich|il)|hosil\s+qil|generat(?!ion|or)|create|make|draw|design)/iu;
   const QUESTION_WORD =
     /(?<![\p{L}])(?:qanday|qanaqa|nima|nega|nimaga|qaysi|how|what|why|which)(?![\p{L}])/iu;
-
-  function isImageReady(settings) {
-    return Boolean(settings.cloudflareAccountId && settings.cloudflareApiToken);
-  }
 
   /** Bitta harf xatosi yoki qo'shni ikki harf o'rin almashgani ("chiizb"). */
   function isOneTypoAway(word, target) {
@@ -2727,7 +2736,7 @@ function registerAiChat(bot, {
         await closeProgress();
         await ctx.reply(
           "🔎 Internetdan mos rasm topilmadi. Aniqroq yozib ko'ring" +
-            (isImageReady(settings) && !await imagesPaused() ? " yoki «... rasmini yasab ber» desangiz, o'zim yasab beraman." : "."),
+            (isImageReady() && !imagesPaused() ? " yoki «... rasmini yasab ber» desangiz, o'zim yasab beraman." : "."),
         );
         return;
       }
@@ -2757,28 +2766,30 @@ function registerAiChat(bot, {
     "🎨 Botning bugungi rasm yasash imkoniyati tugadi. Soat 05:00 dan keyin (Toshkent vaqti) qayta urinib ko'ring.\n\n" +
     "Hozircha tayyor rasm topib bera olaman, masalan: «mushuk rasmini topib ber».";
   let lastImageAlert = 0;
+  let quotaAlertDay = "";
   /** Egasi sababni loglarsiz bilsin; soatiga ko'pi bilan bitta xabar. */
   async function alertImageFailure(error) {
     if (error.imageProblem === "quota") {
-      if (await imagesPaused()) return; // egasiga allaqachon aytilgan
-      await saveImageUsage({ paused: true });
+      const day = new Date().toISOString().slice(0, 10);
+      if (quotaAlertDay === day) return;
+      quotaAlertDay = day;
+    } else if (error.imageProblem === "auth") {
+      return; // alertBadAccount() aytib bo'lgan
     } else {
       if (Date.now() - lastImageAlert < 60 * 60_000) return;
       lastImageAlert = Date.now();
     }
-    const reason = {
-      quota: "Cloudflare'ning kunlik bepul limiti (10 000 neyron) tugadi. Rasm yasash o'chirildi va soat 05:00 da (Toshkent) o'zi yoqiladi. " +
-        "Uzluksiz ishlashi uchun Cloudflare'da Workers Paid tarifini yoqing, so'ng AI sozlamalarida «Rasm yasashni yoqish»ni bosing.",
-      auth: "Cloudflare Account ID yoki API token qabul qilinmadi. Token o'chirilmaganini va Workers AI ruxsati borligini tekshiring, " +
-        "kerak bo'lsa AI sozlamalarida yangisini kiriting.",
-    }[error.imageProblem] || `Xato matni:\n<code>${esc(String(error.message).slice(0, 400))}</code>`;
+    const reason = error.imageProblem === "quota"
+      ? "Barcha Cloudflare akkauntlarning kunlik bepul limiti (har birida 10 000 neyron) tugadi. Rasm yasash o'chirildi va soat 05:00 da (Toshkent) o'zi yoqiladi. " +
+        "Uzluksiz ishlashi uchun Cloudflare'da Workers Paid tarifini yoqing, so'ng akkaunt sahifasida «Hozir yoqish»ni bosing."
+      : `Xato matni:\n<code>${esc(String(error.message).slice(0, 400))}</code>`;
     await bot.sendMessage(ownerId, `⚠️ <b>Rasm yasash ishlamadi</b>\n\n${reason}`, html()).catch(() => {});
   }
 
   /** englishPrompt — AI suhbati tayyorlagan prompt; bo'lsa qayta tarjima qilinmaydi. */
   async function handleImageRequest(ctx, text, settings, englishPrompt = "") {
     await trackAiUser(ctx);
-    if (await imagesPaused()) {
+    if (imagesPaused()) {
       await ctx.reply(IMAGES_PAUSED_TEXT);
       return;
     }
