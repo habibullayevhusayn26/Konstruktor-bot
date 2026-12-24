@@ -146,6 +146,10 @@ const DEFAULT_STICKER_SET = "UtyaDuck";
 const STICKER_EVERY_ANSWERS = 3;
 // Har nechanchi javob ostida taklif tugmasi chiqadi (navbat bilan: ulashish, guruhga qo'shish).
 const INVITE_EVERY_ANSWERS = 5;
+// Taklif qilingan do'st botdan birinchi javobni olgach, taklif qilganga beriladigan bonus.
+// Bonus kunlik limit tugagandan keyin sarflanadi va kuymaydi.
+const INVITE_BONUS_REQUESTS = 10;
+const INVITE_BONUS_IMAGES = 2;
 const STICKER_MARKER = /\[\[STICKER:([^\]]*)\]\]/;
 const stickerKey = (emoji) => String(emoji || "").replace(/\uFE0F/g, "").trim();
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
@@ -474,8 +478,9 @@ function registerAiChat(bot, {
     ...(reply_markup ? { reply_markup } : {}),
   });
 
-  const shareUrl = `https://t.me/share/url?${new URLSearchParams({
-    url: botUrl,
+  const inviteLink = (userId) => `${botUrl}?start=ref_${userId}`;
+  const shareUrl = (userId) => `https://t.me/share/url?${new URLSearchParams({
+    url: inviteLink(userId),
     text: "🤖 Savollarga javob beradigan va rasm yasaydigan sun'iy intellekt boti. Sinab ko'ring!",
   }).toString().replace(/\+/g, "%20")}`;
 
@@ -483,14 +488,66 @@ function registerAiChat(bot, {
   function inviteMarkup(ctx, step) {
     if (ctx.chat.type !== "private" || step % INVITE_EVERY_ANSWERS !== 0) return null;
     const button = (step / INVITE_EVERY_ANSWERS) % 2 === 1
-      ? { text: "📤 Do'stlarga ulashish", url: shareUrl, style: "primary" }
+      ? { text: "📤 Do'stlarga ulashish", url: shareUrl(ctx.from.id), style: "primary" }
       : { text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai`, style: "success" };
     return { inline_keyboard: [[button]] };
   }
   const nextInviteStep = (user) => (Number(user?.inviteStep) || 0) + 1;
   /** Rasm yuborilayotganda navbat raqami; o'qib bo'lmasa tugmasiz yuboriladi. */
   const loadInviteStep = (ctx) => AiUsers.findOne({ _id: ctx.from.id }).then(nextInviteStep, () => 1);
-  const countInvite = (ctx) => (ctx.chat.type === "private" ? { $inc: { inviteStep: 1 } } : {});
+  const countInvite = (ctx) => (ctx.chat.type === "private" ? { inviteStep: 1 } : {});
+  const inviteButton = { text: "🎁 Do'stlarni taklif qilish", callback_data: "invite:home", style: "success" };
+
+  /** Limit qo'yilmagan bo'lsa bonusning ma'nosi yo'q, shuning uchun aytilmaydi. */
+  const inviteBonusText = (settings) => [
+    settings.dailyLimit > 0 && `+${INVITE_BONUS_REQUESTS} ta so'rov`,
+    settings.imageDailyLimit > 0 && `+${INVITE_BONUS_IMAGES} ta rasm`,
+  ].filter(Boolean).join(" va ");
+  const bonusLeftText = (settings, user) => [
+    settings.dailyLimit > 0 && `${Math.max(0, Number(user.bonusRequests) || 0)} ta so'rov`,
+    settings.imageDailyLimit > 0 && `${Math.max(0, Number(user.bonusImages) || 0)} ta rasm`,
+  ].filter(Boolean).join(", ");
+
+  async function sendInvitePanel(ctx) {
+    const [settings, stored] = await Promise.all([getSettings(), AiUsers.findOne({ _id: ctx.from.id })]);
+    const user = stored || {};
+    const bonus = inviteBonusText(settings);
+    await ctx.reply(
+      "🎁 <b>Do'stlarni taklif qilish</b>\n\n" +
+        "Shaxsiy havolangizni do'stlaringizga yuboring." +
+        (bonus ? ` Har bir yangi do'stingiz botga birinchi savolini bersa, sizga <b>${bonus}</b> bonus beriladi.` : "") +
+        `\n\n🔗 Havolangiz:\n<code>${esc(inviteLink(ctx.from.id))}</code>\n\n` +
+        `👥 Taklif qilgan do'stlaringiz: <b>${Number(user.invitedCount) || 0}</b>` +
+        (bonus ? `\n🎁 Qolgan bonus: <b>${bonusLeftText(settings, user)}</b>\n\nBonus kunlik limitingiz tugagach ishlatiladi va kuymaydi.` : ""),
+      html({ inline_keyboard: [[{ text: "📤 Do'stlarga yuborish", url: shareUrl(ctx.from.id), style: "primary" }]] }),
+    );
+  }
+
+  /** Do'st botdan birinchi javobni olganda uni taklif qilgan odamga bir marta bonus beradi. */
+  async function rewardInviter(ctx) {
+    if (ctx.chat.type !== "private") return;
+    try {
+      const userId = ctx.from.id;
+      const claimed = await AiUsers.updateOne(
+        { _id: userId, invitedBy: { $exists: true }, inviteRewarded: { $exists: false } },
+        { $set: { inviteRewarded: new Date() } },
+      );
+      if (!claimed.matchedCount) return;
+      const { invitedBy } = await AiUsers.findOne({ _id: userId });
+      await AiUsers.updateOne({ _id: invitedBy }, {
+        $inc: { invitedCount: 1, bonusRequests: INVITE_BONUS_REQUESTS, bonusImages: INVITE_BONUS_IMAGES },
+      });
+      const bonus = inviteBonusText(await getSettings());
+      await bot.sendMessage(
+        invitedBy,
+        `🎉 <b>${esc(ctx.from.first_name || "Do'stingiz")}</b> sizning havolangiz orqali botga qo'shildi!` +
+          (bonus ? `\n🎁 Sizga <b>${bonus}</b> bonus berildi.` : ""),
+        html(),
+      );
+    } catch (error) {
+      console.error(`@${doc.username} taklif bonusi:`, error.message);
+    }
+  }
 
   const imageAccounts = createImageAccounts({
     AiSettings, encryptSecret, decryptSecret, fetchImpl, username: doc.username, today: tashkentDay,
@@ -570,9 +627,12 @@ function registerAiChat(bot, {
     const offer = !isPlus(user) && await plusOnSale();
     // Guruhda xarid tugmasi ishlamaydi: foydalanuvchi botning shaxsiy chatiga o'tadi.
     const button = ctx.chat.type === "private" ? plusButton : { text: "⭐ Botni ochish", url: botUrl };
+    const bonus = ctx.chat.type === "private" ? inviteBonusText(await getSettings()) : "";
+    const rows = [...(offer ? [[button]] : []), ...(bonus ? [[inviteButton]] : [])];
     await ctx.reply(
-      text + (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
-      offer ? { reply_markup: { inline_keyboard: [[button]] } } : {},
+      text + (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : "") +
+        (bonus ? `\n\n🎁 Do'stingizni taklif qiling: har bir yangi do'st uchun ${bonus}.` : ""),
+      rows.length ? { reply_markup: { inline_keyboard: rows } } : {},
     );
   }
 
@@ -1120,7 +1180,8 @@ function registerAiChat(bot, {
     const user = storedUser || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
     const dailyLimit = userLimit(settings.dailyLimit, user);
-    if (dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId) {
+    const overLimit = dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId;
+    if (overLimit && !(user.bonusRequests > 0)) {
       await replyLimitReached(ctx, `🚫 Bugungi limit tugadi (${dailyLimit} ta so'rov). Ertaga yana yozing.`, user);
       return;
     }
@@ -1312,7 +1373,7 @@ function registerAiChat(bot, {
             username: ctx.from.username || null,
             lastAt: new Date(),
           },
-          $inc: { total: 1, tokens: result.tokens, ...countInvite(ctx).$inc },
+          $inc: { total: 1, tokens: result.tokens, ...countInvite(ctx), ...(overLimit ? { bonusRequests: -1 } : {}) },
           // Faqat guruhda yozgan odam botga hali kirmagan: yangi foydalanuvchi deb /start da yoziladi.
           ...(inGroup ? {} : { $setOnInsert: { firstAt: new Date() } }),
         },
@@ -1323,6 +1384,7 @@ function registerAiChat(bot, {
         { $inc: { requests: 1, tokens: result.tokens } },
         { upsert: true },
       )]);
+      if (user.invitedBy && !user.inviteRewarded) await rewardInviter(ctx);
     } finally {
       typing.stopped = true;
     }
@@ -1854,6 +1916,7 @@ function registerAiChat(bot, {
     const users = await AiUsers.countDocuments({ firstAt: { $exists: true } });
     const activeToday = await AiUsers.countDocuments({ firstAt: { $exists: true }, day: today });
     const groups = await groupStats();
+    const invited = await AiUsers.countDocuments({ invitedBy: { $exists: true } });
     const top = await AiUsers.find({ firstAt: { $exists: true } }).sort({ total: -1 }).limit(5).toArray();
     const week = days.reduce((sum, item) => sum + item.requests, 0);
     return {
@@ -1861,6 +1924,7 @@ function registerAiChat(bot, {
         "📊 <b>AI statistika</b>\n\n" +
         `👥 AI'dan foydalanganlar: <b>${users}</b> (bugun ${activeToday})\n` +
         `🏘 Guruhlar: <b>${groups.total}</b> (bugun faol ${groups.today})\n` +
+        `🎁 Do'st taklifi bilan kelganlar: <b>${invited}</b>\n` +
         `💬 Bugun: <b>${days[0].requests}</b> so'rov · ${days[0].tokens.toLocaleString("uz-UZ")} token\n` +
         `📅 7 kun: <b>${week}</b> so'rov\n\n` +
         days.map((item) => `${item.day.slice(5)} — ${item.requests}`).join("\n") +
@@ -1876,7 +1940,12 @@ function registerAiChat(bot, {
   /* ---------- Buyruqlar ---------- */
   bot.command("start", async (ctx) => {
     if (ctx.chat?.type !== "private") return;
-    await trackAiUser(ctx);
+    const isNew = await trackAiUser(ctx);
+    // Taklif faqat botga birinchi marta kirgan odam uchun hisoblanadi.
+    const invitedBy = Number(/^\/start(?:@\w+)?\s+ref_(\d{1,15})$/.exec(ctx.text || "")?.[1]);
+    if (isNew && invitedBy && invitedBy !== ctx.from.id && await AiUsers.findOne({ _id: invitedBy })) {
+      await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { invitedBy } });
+    }
     states.delete(ctx.from?.id);
     await ctx.reply(
       (bot.config?.welcome || "").replace(OLD_API_WELCOME_LINE, "").trim() ||
@@ -1886,8 +1955,19 @@ function registerAiChat(bot, {
       { reply_markup: { inline_keyboard: [
         ...(await plusOnSale() ? [[plusButton]] : []),
         [{ text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai` }],
+        [inviteButton],
       ] } },
     );
+  });
+
+  bot.command("taklif", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    await trackAiUser(ctx);
+    await sendInvitePanel(ctx);
+  });
+  bot.onCallbackData(/^invite:home$/, async (ctx) => {
+    await ctx.answer();
+    if (ctx.chat?.type === "private") await sendInvitePanel(ctx);
   });
 
   bot.command("limit", async (ctx) => {
@@ -1898,7 +1978,7 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const usage = (icon, label, limit, used) => {
       const total = isOwner(ctx) ? 0 : userLimit(limit, user);
-      return { icon, label, used, total, left: Math.max(0, total - used) };
+      return { icon, label, used: total ? Math.min(used, total) : used, total, left: Math.max(0, total - used) };
     };
     const rows = [
       usage("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0),
@@ -1911,6 +1991,7 @@ function registerAiChat(bot, {
     const offer = !isOwner(ctx) && !isPlus(user) && await plusOnSale();
     const reply_markup = offer ? { inline_keyboard: [[plusButton]] } : undefined;
     const left = untilLimitReset();
+    const bonusLeft = !isOwner(ctx) && (user.bonusRequests > 0 || user.bonusImages > 0) ? bonusLeftText(settings, user) : "";
     // Sarlavha, jadval va to'lib boruvchi chiziq.
     await sendRich(
       ctx,
@@ -1922,12 +2003,14 @@ function registerAiChat(bot, {
           (total ? `<tr><td colspan="3" align="center">${usageBar(used, total)}</td></tr>` : "")).join("") +
         "</table>" +
         (limited ? `<h4>🔄 ${left}dan keyin yangilanadi</h4><footer>Har kuni soat 00:00 da, Toshkent vaqti</footer>` : "") +
+        (bonusLeft ? `<p>🎁 Bonus: <b>${bonusLeft}</b></p>` : "") +
         (offer ? `<blockquote>⭐ <b>${PLUS_NAME}</b> bilan limitingiz 2 baravar ko'payadi.</blockquote>` : ""),
       `📊 <b>Bugungi limitingiz</b>\n\nTarif: <b>${plan}</b>\n\n` +
         rows.map(({ icon, label, used, total, left: rest }) => `${icon} ${label}: ` + (total
           ? `<b>${used}/${total}</b> ishlatildi, <b>${rest} ta</b> qoldi\n${usageBar(used, total)}\n`
           : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`)).join("") +
         (limited ? `\n🔄 Yangilanishiga <b>${left}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
+        (bonusLeft ? `\n🎁 Bonus: <b>${bonusLeft}</b>` : "") +
         (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
       reply_markup,
     );
@@ -2104,7 +2187,7 @@ function registerAiChat(bot, {
     states.delete(ctx.from?.id);
     await ctx.reply(
       "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
-        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing.\n📊 Limit va tarifingiz: /limit\n👥 Guruhda: /ai va savolingiz" +
+        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing.\n📊 Limit va tarifingiz: /limit\n🎁 Do'stlarni taklif qilish: /taklif\n👥 Guruhda: /ai va savolingiz" +
         (await plusOnSale() ? `\n⭐ 2 baravar ko'p limit: /plus` : ""),
     );
   });
@@ -2816,11 +2899,22 @@ function registerAiChat(bot, {
     const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
     const used = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
     const limit = userLimit(settings.imageDailyLimit, user);
-    if (limit > 0 && used >= limit && ctx.from.id !== ownerId) {
+    ctx.imageBonus = limit > 0 && used >= limit && ctx.from.id !== ownerId;
+    if (ctx.imageBonus && !(user.bonusImages > 0)) {
       await replyLimitReached(ctx, `🚫 Bugungi rasm limiti tugadi (${limit} ta rasm). Ertaga yana urinib ko'ring.`, user);
       return null;
     }
     return used;
+  }
+
+  async function saveImageUse(ctx, imageDay, imageCount) {
+    const $inc = { ...countInvite(ctx), ...(ctx.imageBonus ? { bonusImages: -1 } : {}) };
+    await AiUsers.updateOne(
+      { _id: ctx.from.id },
+      { $set: { imageDay, imageCount }, ...(Object.keys($inc).length ? { $inc } : {}) },
+      { upsert: true },
+    );
+    await rewardInviter(ctx);
   }
 
   /** Internetdan mavjud rasmni topib yuboradi. */
@@ -2877,11 +2971,7 @@ function registerAiChat(bot, {
           `tanlash ${pickMs} ms, yuborish ${Date.now() - foundAt} ms`,
       );
       await closeProgress();
-      await AiUsers.updateOne(
-        { _id: ctx.from.id },
-        { $set: { imageDay: today, imageCount: used + 1 }, ...countInvite(ctx) },
-        { upsert: true },
-      );
+      await saveImageUse(ctx, today, used + 1);
     } catch (error) {
       await closeProgress();
       console.error("Rasm qidirish xatosi:", error.message);
@@ -2966,11 +3056,7 @@ function registerAiChat(bot, {
           `siqish ${convertedAt - createdAt} ms, yuborish ${Date.now() - convertedAt} ms (${Math.round(image.length / 1024)} KB)`,
       );
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
-      await AiUsers.updateOne(
-        { _id: ctx.from.id },
-        { $set: { imageDay: today, imageCount: imageDay + 1 }, ...countInvite(ctx) },
-        { upsert: true },
-      );
+      await saveImageUse(ctx, today, imageDay + 1);
     } catch (error) {
       clearInterval(progressTimer);
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});

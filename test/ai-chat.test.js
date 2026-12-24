@@ -1443,11 +1443,11 @@ test("both limit messages carry a button that leads to buying Astra Plus", async
   await h.say(USER, "ot rasmini chizib ber");
   await h.say(USER, "ot rasmini chizib ber");
   assert.match(last().text, /rasm limiti tugadi/);
-  assert.deepEqual(buttons(), ["plus:home"]);
+  assert.deepEqual(buttons(), ["plus:home", "invite:home"]);
   await h.say(USER, "salom");
   await h.say(USER, "salom");
   assert.match(last().text, /limit tugadi/);
-  assert.deepEqual(buttons(), ["plus:home"]);
+  assert.deepEqual(buttons(), ["plus:home", "invite:home"]);
   await h.press(USER, "plus:home");
   const panel = h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === USER).at(-1).payload;
   assert.equal(panel.reply_markup.inline_keyboard[0][0].callback_data, "plus:buy");
@@ -2005,7 +2005,7 @@ test("every fifth answer carries an invite button, alternating share and add-to-
       if (markup) shown.push([i, markup.inline_keyboard[0][0]]);
     }
     assert.deepEqual(shown.map(([i, button]) => [i, button.style]), [[5, "primary"], [10, "success"]]);
-    assert.match(shown[0][1].url, /^https:\/\/t\.me\/share\/url\?url=https%3A%2F%2Ft\.me%2Fai_bot&text=/);
+    assert.match(shown[0][1].url, /^https:\/\/t\.me\/share\/url\?url=https%3A%2F%2Ft\.me%2Fai_bot%3Fstart%3Dref_\d+&text=/);
     assert.equal(shown[1][1].url, "https://t.me/ai_bot?startgroup=ai");
   }
 });
@@ -2029,4 +2029,58 @@ test("invite button goes under the last part of a long answer, under images, and
   await h.say(USER, "ot rasmini chizib ber");
   assert.match(h.calls.find((c) => c.method === "sendPhoto").payload.reply_markup.inline_keyboard[0][0].text, /Guruhga/);
   assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 10);
+});
+
+test("an invited friend earns the inviter a bonus once, only after the first answer", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 1, imageDailyLimit: 1 } }, { upsert: true });
+  await h.say(USER, "/start");
+  await h.say(USER, "/taklif");
+  const link = /<code>https:\/\/t\.me\/ai_bot\?start=(ref_\d+)<\/code>/.exec(h.calls.at(-1).payload.text);
+  assert.equal(link[1], `ref_${USER}`);
+  const inviter = () => h.db.AiUsers.findOne({ _id: USER });
+
+  await h.say(701, "/start " + link[1]);
+  assert.equal((await inviter()).invitedCount, undefined, "opening the bot is not enough");
+  await h.say(701, "salom");
+  await h.say(701, "/start " + link[1]);
+  await h.say(701, "yana salom");
+  assert.deepEqual([(await inviter()).invitedCount, (await inviter()).bonusRequests, (await inviter()).bonusImages], [1, 10, 2]);
+  assert.equal(h.calls.filter((c) => c.payload.chat_id === USER && /U701<\/b> sizning havolangiz/.test(c.payload.text || "")).length, 1);
+
+  // O'zini, mavjud foydalanuvchini va noma'lum havolani taklif qilib bo'lmaydi.
+  await h.say(702, "/start ref_702");
+  await h.say(702, "salom");
+  await h.say(702, "/start " + link[1]);
+  await h.say(703, "/start ref_999999");
+  await h.say(703, "salom");
+  assert.equal((await inviter()).invitedCount, 1);
+
+  const lastText = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  await h.say(USER, "birinchi");
+  assert.equal((await inviter()).bonusRequests, 10, "the daily limit is used first");
+  await h.say(USER, "ikkinchi");
+  assert.equal((await inviter()).bonusRequests, 9);
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { bonusRequests: 0 } });
+  await h.say(USER, "uchinchi");
+  assert.match(lastText().text, /limit tugadi[\s\S]*Do'stingizni taklif qiling: har bir yangi do'st uchun \+10 ta so'rov va \+2 ta rasm/);
+  assert.ok(lastText().reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "invite:home"));
+  await h.press(USER, "invite:home");
+  assert.match(lastText().text, /do'stlaringiz: <b>1<\/b>[\s\S]*0 ta so'rov, 2 ta rasm/);
+});
+
+test("image bonus is spent only after the daily image limit", async () => {
+  const h = setup();
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { imageDailyLimit: 1 } }, { upsert: true });
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { bonusImages: 1 } }, { upsert: true });
+  const left = [];
+  for (let i = 0; i < 3; i++) {
+    await h.say(USER, "ot rasmini chizib ber");
+    left.push((await h.db.AiUsers.findOne({ _id: USER })).bonusImages);
+  }
+  assert.deepEqual(left, [1, 0, 0]);
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 2);
 });
