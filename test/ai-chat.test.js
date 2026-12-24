@@ -1449,7 +1449,35 @@ test("both limit messages carry a button that leads to buying Astra Plus", async
   assert.match(last().text, /limit tugadi/);
   assert.deepEqual(buttons(), ["plus:home"]);
   await h.press(USER, "plus:home");
-  assert.deepEqual(buttons(), ["plus:buy"]);
+  const panel = h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === USER).at(-1).payload;
+  assert.equal(panel.reply_markup.inline_keyboard[0][0].callback_data, "plus:buy");
+});
+
+test("/plus compares the plans in a table and falls back to plain text", async (t) => {
+  const h = await plusSetup(t, { limits: { dailyLimit: 3, imageDailyLimit: 0 } });
+  const last = () => h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === USER).at(-1).payload;
+  await h.say(USER, "/plus");
+  assert.match(last().rich_message.html, /So'rovlar<\/td><td align="center">3 ta<\/td><td align="center"><b>6 ta<\/b>[\s\S]*Rasmlar<\/td><td align="center">♾ cheksiz<\/td><td align="center"><b>♾ cheksiz[\s\S]*<h3>💰 15 000 so'm \/ 30 kun<\/h3>/);
+  assert.match(last().reply_markup.inline_keyboard[0][0].text, /Sotib olish/);
+
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { plusUntil: new Date(Date.now() + 86_400_000) } }, { upsert: true });
+  await h.say(USER, "/plus");
+  assert.match(last().rich_message.html, /Sizda faol: <b>\d\d\.\d\d\.\d{4}<\/b> gacha/);
+  assert.match(last().reply_markup.inline_keyboard[0][0].text, /uzaytirish/);
+
+  await h.db.AiSettings.updateOne({ _id: "plus" }, { $set: { enabled: false } });
+  await h.say(USER, "/plus");
+  assert.match(last().rich_message.html, /Hozircha sotuvda emas/);
+  assert.equal(last().reply_markup, undefined);
+
+  await h.db.AiSettings.updateOne({ _id: "plus" }, { $set: { enabled: true } });
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => {
+    if (method === "sendRichMessage") throw new Error("Not Found");
+    return api(method, payload);
+  };
+  await h.say(USER, "/plus");
+  assert.match(h.texts(USER).at(-1), /kuniga 3 o'rniga <b>6 ta<\/b>[\s\S]*Narxi: <b>15 000 so'm/);
 });
 
 test("the payment message falls back to plain text when large text is rejected", async (t) => {

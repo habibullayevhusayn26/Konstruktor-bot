@@ -512,27 +512,49 @@ function registerAiChat(bot, {
     );
   }
 
-  async function plusUserPanel(userId) {
+  /** Rich Message (sarlavha, jadval); Telegram qabul qilmasa, oddiy matn yuboriladi. */
+  async function sendRich(ctx, richHtml, plainText, reply_markup) {
+    try {
+      await bot.api("sendRichMessage", {
+        chat_id: ctx.chat.id,
+        rich_message: { html: richHtml },
+        ...(reply_markup ? { reply_markup } : {}),
+      });
+    } catch (error) {
+      console.error(`@${doc.username} rich xabar o'tmadi:`, error.message);
+      await ctx.reply(plainText, html(reply_markup));
+    }
+  }
+
+  async function sendPlusPanel(ctx) {
     const [settings, config, user, onSale] = await Promise.all([
-      getSettings(), plus.getConfig(), AiUsers.findOne({ _id: userId }), plusOnSale(),
+      getSettings(), plus.getConfig(), AiUsers.findOne({ _id: ctx.from.id }), plusOnSale(),
     ]);
-    const row = (icon, label, limit) =>
-      `${icon} ${label}: ${limit ? `kuniga ${limit} o'rniga <b>${limit * PLUS_MULTIPLIER} ta</b>` : "<b>cheksiz</b>"}\n`;
-    return {
-      text:
-        `⭐ <b>${PLUS_NAME}</b>\n\n` +
-        (isPlus(user) ? `✅ Sizda faol: <b>${dayMonthYear(new Date(user.plusUntil))}</b> gacha\n\n` : "") +
-        row("💬", "So'rovlar", settings.dailyLimit) +
-        row("🎨", "Rasmlar", settings.imageDailyLimit) +
+    const active = isPlus(user) ? dayMonthYear(new Date(user.plusUntil)) : "";
+    const rows = [["💬", "So'rovlar", settings.dailyLimit], ["🎨", "Rasmlar", settings.imageDailyLimit]];
+    const price = onSale ? `${money(config.price)} so'm` : "";
+    const cell = (limit) => (limit ? `${limit} ta` : "♾ cheksiz");
+    await sendRich(
+      ctx,
+      `<h2>⭐ ${PLUS_NAME}</h2>` +
+        (active ? `<p>✅ <mark>Sizda faol: <b>${active}</b> gacha</mark></p>` : "<p>Kunlik limitingizni 2 baravar oshiring.</p>") +
+        "<table bordered><tr><th>Kuniga</th><th>🆓 Bepul</th><th>⭐ Plus</th></tr>" +
+        rows.map(([icon, label, limit]) =>
+          `<tr><td>${icon} ${label}</td><td align="center">${cell(limit)}</td>` +
+          `<td align="center"><b>${cell(limit * PLUS_MULTIPLIER)}</b></td></tr>`).join("") +
+        "</table>" +
         (onSale
-          ? `⏳ Muddat: <b>${plus.PLUS_DAYS} kun</b>\n💰 Narxi: <b>${money(config.price)} so'm</b>`
-          : "\nHozircha sotuvda emas."),
-      markup: {
-        inline_keyboard: onSale
-          ? [[{ text: isPlus(user) ? "🔄 Muddatni uzaytirish" : "💳 Sotib olish", callback_data: "plus:buy" }]]
-          : [],
-      },
-    };
+          ? `<h3>💰 ${price} / ${plus.PLUS_DAYS} kun</h3><footer>To'lovni bot o'zi aniqlaydi va Plus'ni avtomatik yoqadi.</footer>`
+          : "<blockquote>Hozircha sotuvda emas.</blockquote>"),
+      `⭐ <b>${PLUS_NAME}</b>\n\n` +
+        (active ? `✅ Sizda faol: <b>${active}</b> gacha\n\n` : "") +
+        rows.map(([icon, label, limit]) =>
+          `${icon} ${label}: ${limit ? `kuniga ${limit} o'rniga <b>${limit * PLUS_MULTIPLIER} ta</b>` : "<b>cheksiz</b>"}\n`).join("") +
+        (onSale ? `⏳ Muddat: <b>${plus.PLUS_DAYS} kun</b>\n💰 Narxi: <b>${price}</b>` : "\nHozircha sotuvda emas."),
+      onSale
+        ? { inline_keyboard: [[{ text: active ? "🔄 Muddatni uzaytirish" : "💳 Sotib olish", callback_data: "plus:buy" }]] }
+        : undefined,
+    );
   }
 
   async function sendPlusOrder(ctx) {
@@ -559,24 +581,14 @@ function registerAiChat(bot, {
         { text: "📋 Summa", copy_text: { text: String(order.amount) } },
       ]],
     };
-    try {
-      // Rich Message: summa sarlavha bo'lib, oddiy matndan ancha katta ko'rinadi.
-      await bot.api("sendRichMessage", {
-        chat_id: ctx.chat.id,
-        rich_message: {
-          html:
-            `<p>${title}</p><p>${card.replace("{br}", "<br>")}</p>` +
-            `<h1>❗️ Aynan ${amount} o'tkazing</h1><h3><mark>${recognition}</mark></h3><p>${hint}</p>`,
-        },
-        reply_markup,
-      });
-    } catch (error) {
-      console.error(`@${doc.username} katta matnli to'lov xabari o'tmadi:`, error.message);
-      await ctx.reply(
-        `${title}\n\n${card.replace("{br}", "\n")}\n\n❗️ <b>Aynan ${amount} o'tkazing</b>\n<b>${recognition}</b>\n\n${hint}`,
-        html(reply_markup),
-      );
-    }
+    // Summa sarlavha bo'lib, oddiy matndan ancha katta ko'rinadi.
+    await sendRich(
+      ctx,
+      `<p>${title}</p><p>${card.replace("{br}", "<br>")}</p>` +
+        `<h1>❗️ Aynan ${amount} o'tkazing</h1><h3><mark>${recognition}</mark></h3><p>${hint}</p>`,
+      `${title}\n\n${card.replace("{br}", "\n")}\n\n❗️ <b>Aynan ${amount} o'tkazing</b>\n<b>${recognition}</b>\n\n${hint}`,
+      reply_markup,
+    );
   }
 
   async function plusAdminPanel(note = "") {
@@ -1693,44 +1705,33 @@ function registerAiChat(bot, {
     const offer = !isOwner(ctx) && !isPlus(user) && await plusOnSale();
     const reply_markup = offer ? { inline_keyboard: [[plusButton]] } : undefined;
     const left = untilLimitReset();
-    try {
-      // Rich Message: sarlavha, jadval va to'lib boruvchi chiziq.
-      await bot.api("sendRichMessage", {
-        chat_id: ctx.chat.id,
-        rich_message: {
-          html:
-            `<h2>📊 Bugungi limitingiz</h2><p>Tarif: <mark><b>${plan}</b></mark></p>` +
-            "<table bordered><tr><th>Tur</th><th>Ishlatildi</th><th>Qoldi</th></tr>" +
-            rows.map(({ icon, label, used, total, left: rest }) =>
-              `<tr><td>${icon} ${label}</td><td align="center">${total ? `${used} / ${total}` : used}</td>` +
-              `<td align="center"><b>${total ? `${rest} ta` : "♾ cheksiz"}</b></td></tr>` +
-              (total ? `<tr><td colspan="3" align="center">${usageBar(used, total)}</td></tr>` : "")).join("") +
-            "</table>" +
-            (limited ? `<h4>🔄 ${left}dan keyin yangilanadi</h4><footer>Har kuni soat 00:00 da, Toshkent vaqti</footer>` : "") +
-            (offer ? `<blockquote>⭐ <b>${PLUS_NAME}</b> bilan limitingiz 2 baravar ko'payadi.</blockquote>` : ""),
-        },
-        ...(reply_markup ? { reply_markup } : {}),
-      });
-    } catch (error) {
-      console.error(`@${doc.username} /limit jadvali o'tmadi:`, error.message);
-      await ctx.reply(
-        `📊 <b>Bugungi limitingiz</b>\n\nTarif: <b>${plan}</b>\n\n` +
-          rows.map(({ icon, label, used, total, left: rest }) => `${icon} ${label}: ` + (total
-            ? `<b>${used}/${total}</b> ishlatildi, <b>${rest} ta</b> qoldi\n${usageBar(used, total)}\n`
-            : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`)).join("") +
-          (limited ? `\n🔄 Yangilanishiga <b>${left}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
-          (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
-        html(reply_markup),
-      );
-    }
+    // Sarlavha, jadval va to'lib boruvchi chiziq.
+    await sendRich(
+      ctx,
+      `<h2>📊 Bugungi limitingiz</h2><p>Tarif: <mark><b>${plan}</b></mark></p>` +
+        "<table bordered><tr><th>Tur</th><th>Ishlatildi</th><th>Qoldi</th></tr>" +
+        rows.map(({ icon, label, used, total, left: rest }) =>
+          `<tr><td>${icon} ${label}</td><td align="center">${total ? `${used} / ${total}` : used}</td>` +
+          `<td align="center"><b>${total ? `${rest} ta` : "♾ cheksiz"}</b></td></tr>` +
+          (total ? `<tr><td colspan="3" align="center">${usageBar(used, total)}</td></tr>` : "")).join("") +
+        "</table>" +
+        (limited ? `<h4>🔄 ${left}dan keyin yangilanadi</h4><footer>Har kuni soat 00:00 da, Toshkent vaqti</footer>` : "") +
+        (offer ? `<blockquote>⭐ <b>${PLUS_NAME}</b> bilan limitingiz 2 baravar ko'payadi.</blockquote>` : ""),
+      `📊 <b>Bugungi limitingiz</b>\n\nTarif: <b>${plan}</b>\n\n` +
+        rows.map(({ icon, label, used, total, left: rest }) => `${icon} ${label}: ` + (total
+          ? `<b>${used}/${total}</b> ishlatildi, <b>${rest} ta</b> qoldi\n${usageBar(used, total)}\n`
+          : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`)).join("") +
+        (limited ? `\n🔄 Yangilanishiga <b>${left}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
+        (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
+      reply_markup,
+    );
   });
 
   if (plus) {
     bot.command("plus", async (ctx) => {
       if (ctx.chat?.type !== "private" || !ctx.from) return;
       await trackAiUser(ctx);
-      const panel = await plusUserPanel(ctx.from.id);
-      await ctx.reply(panel.text, html(panel.markup));
+      await sendPlusPanel(ctx);
     });
 
     bot.onCallbackData(/^plus:(home|buy)$/, async (ctx, match) => {
@@ -1738,8 +1739,7 @@ function registerAiChat(bot, {
       await trackAiUser(ctx);
       await ctx.answer();
       if (match[1] === "buy") return sendPlusOrder(ctx);
-      const panel = await plusUserPanel(ctx.from.id);
-      await ctx.reply(panel.text, html(panel.markup));
+      await sendPlusPanel(ctx);
     });
   }
 
