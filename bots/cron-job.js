@@ -10,6 +10,7 @@
 const crypto = require("node:crypto");
 const { describe, minGapMinutes, nextRun, parseCron } = require("./cron-job/schedule");
 const { parseHeaders, parseTargetUrl, runRequest } = require("./cron-job/request");
+const { buildLogFile } = require("./cron-job/log-file");
 const { explain } = require("./cron-job/reasons");
 const { CRON_LOGO } = require("./premium-emojis");
 
@@ -100,6 +101,9 @@ const reasonText = (log) => {
 const logLine = (log) =>
   `${log.ok ? "✅" : "❌"} <code>${fmtDate(log.at).slice(5)}</code> · ${esc(short(resultLabel(log), 50))} · ${log.ms} ms` +
   (log.manual ? " · qo'lda" : "");
+
+// Telegram'da shrift o'lchami yo'q; iqtibos bloki eng ixcham ko'rinish.
+const quote = (lines) => `<blockquote>${lines.join("\n")}</blockquote>`;
 
 function registerCronJob(bot, {
   doc, CronJobs, CronSettings, encryptSecret, decryptSecret, request = runRequest,
@@ -402,7 +406,7 @@ function registerCronJob(bot, {
       text:
         `📜 <b>${esc(job.title)}</b> — loglar\nOxirgi ${LOG_LIMIT} ta natija saqlanadi.\n\n` +
         (visible.length
-          ? `${visible.map((log, i) => `${first + i + 1}. ${logLine(log)}`).join("\n")}\n\nBatafsil ko'rish uchun raqamni bosing 👇`
+          ? `${quote(visible.map((log, i) => `${first + i + 1}. ${logLine(log)}`))}\nBatafsil ko'rish uchun raqamni bosing 👇`
           : "Hozircha log yo'q."),
       rows: [
         ...chunk(visible.map((log, i) => ({
@@ -414,6 +418,7 @@ function registerCronJob(bot, {
           { text: "🔄 Yangilash", callback_data: `cr:l:${job._id}:0` },
           ...(logs.length ? [{ text: "🗑 Tozalash", callback_data: `cr:lc:${job._id}` }] : []),
         ],
+        ...(logs.length ? [[{ text: "📄 HTML fayl", callback_data: `cr:html:${job._id}` }]] : []),
         [{ text: "⬅️ Ishga qaytish", callback_data: `cr:j:${job._id}` }],
       ],
     };
@@ -437,14 +442,26 @@ function registerCronJob(bot, {
     .flatMap((job) => (job.logs || []).map((log) => ({ ...log, job })))
     .sort((a, b) => new Date(b.at) - new Date(a.at));
 
+  async function sendLogFile(ctx, title, jobs, nameOf = (job) => job.title) {
+    const logs = mergeLogs(jobs).map((log) => ({ ...log, name: nameOf(log.job) }));
+    if (!logs.length) return ctx.reply("Hozircha log yo'q.");
+    const file = Buffer.from(buildLogFile({ title, logs, formatDate: fmtDate }));
+    return bot.sendDocument(ctx.chat.id, file, `cron-log-${dayKey()}.html`, {
+      caption: `📄 ${title}: ${logs.length} ta log. Faylni brauzerda oching.`,
+    });
+  }
+
   async function allLogsPage(userId) {
     const logs = mergeLogs(await userJobs(userId, { projection: { title: 1, logs: { $slice: -15 } } })).slice(0, 15);
     return {
       text: "📜 <b>Oxirgi loglar — barcha ishlar</b>\n\n" +
         (logs.length
-          ? logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 40))}`).join("\n")
+          ? quote(logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 40))}`))
           : "Hozircha log yo'q."),
-      rows: [[{ text: "🔄 Yangilash", callback_data: "cr:logs" }, { text: "📋 Ishlarim", callback_data: "cr:list:0" }], HOME],
+      rows: [[{ text: "🔄 Yangilash", callback_data: "cr:logs" }, { text: "📋 Ishlarim", callback_data: "cr:list:0" }],
+        ...(logs.length ? [[{ text: "📄 HTML fayl", callback_data: "cr:html" }]] : []),
+        HOME,
+      ],
     };
   }
 
@@ -662,6 +679,10 @@ function registerCronJob(bot, {
         return show(await allLogsPage(userId));
       case "help":
         return show(helpPage);
+      case "html":
+        if (arg) break; // bitta ishning loglari pastda
+        await ctx.answer({ text: "Fayl tayyorlanmoqda..." }).catch(() => {});
+        return sendLogFile(ctx, "Cron loglar", await userJobs(userId, { projection: { title: 1, logs: 1 } }));
       case "new": {
         const full = await limitMessage(userId);
         if (full) return ctx.answer({ text: full, show_alert: true });
@@ -676,7 +697,7 @@ function registerCronJob(bot, {
 
     // Qolgan amallar aniq bir ishga tegishli: faqat egasiniki ochiladi.
     const isDraft = arg === "new" && ["int", "daily", "expr", "test"].includes(action);
-    const withLogs = ["l", "ld"].includes(action);
+    const withLogs = ["l", "ld", "html"].includes(action);
     const job = isDraft ? null : await getJob(userId, String(arg), withLogs ? {} : NO_LOGS);
     if (isDraft ? !states.get(userId)?.url : !job) {
       return ctx.answer({
@@ -700,6 +721,9 @@ function registerCronJob(bot, {
         if (!log) return ctx.answer({ text: "Bu log endi saqlanmaydi.", show_alert: true });
         return show(logPage(job, log));
       }
+      case "html":
+        await ctx.answer({ text: "Fayl tayyorlanmoqda..." }).catch(() => {});
+        return sendLogFile(ctx, job.title, [job]);
       case "lc":
         await CronJobs.updateOne({ _id: job._id }, { $set: { logs: [] } });
         return show(jobLogsPage({ ...job, logs: [] }, 0), { text: "Loglar tozalandi" });
@@ -839,7 +863,7 @@ function registerCronJob(bot, {
         `🗓 ${esc(describe(job.schedule))} · ${job.method}\n` +
         `Holat: <b>${jobStatus(job)}</b>\n` +
         `📊 Jami: <b>${job.runs || 0}</b> · ✅ ${job.successes || 0} · ❌ ${job.errors || 0}\n\n` +
-        `📜 <b>Oxirgi loglar</b>\n${logs.map(logLine).join("\n") || "Hozircha log yo'q."}`,
+        `📜 <b>Oxirgi loglar</b>\n${logs.length ? quote(logs.map(logLine)) : "Hozircha log yo'q."}`,
       rows: [
         [
           job.blocked
@@ -852,19 +876,27 @@ function registerCronJob(bot, {
     };
   };
 
+  // Eng so'nggi ishlagan ishlarning o'zi yetadi: butun baza o'qilmaydi.
+  const recentJobs = (logsPerJob) => CronJobs.find(
+    { lastRunAt: { $ne: null } },
+    { projection: { title: 1, userId: 1, logs: { $slice: -logsPerJob } } },
+  ).sort({ lastRunAt: -1 }).limit(20).toArray();
+
   async function adminLogs() {
-    // Eng so'nggi ishlagan ishlarning o'zi yetadi: butun baza o'qilmaydi.
-    const jobs = await CronJobs.find(
-      { lastRunAt: { $ne: null } },
-      { projection: { title: 1, userId: 1, logs: { $slice: -5 } } },
-    ).sort({ lastRunAt: -1 }).limit(20).toArray();
+    const jobs = await recentJobs(5);
     const logs = mergeLogs(jobs).slice(0, 20);
     return {
       text: "📜 <b>Oxirgi loglar — barcha foydalanuvchilar</b>\n\n" +
         (logs.length
-          ? logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 30))} · <code>${log.job.userId}</code>`).join("\n")
+          ? quote(logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 30))} · <code>${log.job.userId}</code>`))
           : "Hozircha log yo'q."),
-      rows: [[{ text: "🔄 Yangilash", callback_data: "cra:logs" }], ADMIN_BACK],
+      rows: [
+        [
+          { text: "🔄 Yangilash", callback_data: "cra:logs" },
+          ...(logs.length ? [{ text: "📄 HTML fayl", callback_data: "cra:html" }] : []),
+        ],
+        ADMIN_BACK,
+      ],
     };
   }
 
@@ -896,7 +928,12 @@ function registerCronJob(bot, {
     if (action === "home") page = await adminHome();
     else if (action === "list" || action === "bad") page = await adminList(action, arg);
     else if (action === "logs") page = await adminLogs();
-    else if (action === "limits") page = await adminLimits();
+    else if (action === "html") {
+      await ctx.answer({ text: "Fayl tayyorlanmoqda..." }).catch(() => {});
+      return sendLogFile(
+        ctx, "Cron loglar (oxirgi 20 ta ish)", await recentJobs(LOG_LIMIT), (job) => `${job.title} · ${job.userId}`,
+      );
+    } else if (action === "limits") page = await adminLimits();
     else if (action === "max" || action === "min") {
       const value = Number(arg);
       if (!(action === "max" ? JOB_LIMIT_OPTIONS : MIN_INTERVAL_OPTIONS).includes(value)) return ctx.answer();

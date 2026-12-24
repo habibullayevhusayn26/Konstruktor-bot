@@ -421,6 +421,30 @@ test("logs explain why a run failed", async () => {
   assert.match(s.last("editMessageText").text, /faqat boshi o'qildi/);
 });
 
+test("logs are exported as a small-font HTML file", async () => {
+  const s = setup();
+  const files = [];
+  s.bot.sendDocument = async (chat, file, name) => { files.push({ chat, name, text: file.toString() }); };
+  const job = await s.create();
+  s.db.CronJobs.docs.get(job._id).title = "<script>x</script>";
+  await s.runDue(job);
+  s.state.result = { ...FAIL, status: 405, error: "HTTP 405" };
+  await s.runDue(job);
+  await s.press("cr:logs");
+  assert.match(s.last("editMessageText").text, /<blockquote>/);
+  await s.press("cr:html");
+  await s.press(`cr:html:${job._id}`);
+  await s.press(`cr:html:${job._id}`, 999);
+  await s.press("cra:html");
+  await s.press("cra:html", OWNER);
+  assert.deepEqual(files.map((file) => file.chat), [USER, USER, OWNER]);
+  assert.match(files[0].name, /^cron-log-[\d-]+\.html$/);
+  assert.match(files[0].text, /font:9px/);
+  assert.match(files[0].text, /jami 2 · muvaffaqiyatli 1 · xato 1/);
+  assert.match(files[0].text, /Usul mos emas/);
+  for (const file of files) assert.doesNotMatch(file.text, /<script|secret/);
+});
+
 test("bot logo replaces the clock in messages and the admin button", async () => {
   const s = setup();
   const id = "5291757144440356478";
