@@ -274,6 +274,22 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
   });
 }
 
+/** Xabar tayyor bo'lgandagi tugmalar: tugma qo'shish ixtiyoriy, yuborish doim mavjud. */
+function broadcastControls() {
+  const color = (text, style) => ({ text, callback_data: `admin:broadcast:style:${style}`, style });
+  return {
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "✅ Barchaga yuborish", callback_data: "admin:broadcast:send" }],
+        [{ text: "👁 Oldindan ko'rish", callback_data: "admin:broadcast:preview" }],
+        [color("Ko'k", "primary"), color("Yashil", "success")],
+        [color("Qizil", "danger"), color("Standart", "default")],
+        [{ text: "❌ Bekor qilish", callback_data: "admin:broadcast:cancel" }],
+      ],
+    },
+  };
+}
+
 function registerAdminPanel(bot, {
   doc,
   Bots,
@@ -289,6 +305,8 @@ function registerAdminPanel(bot, {
   let broadcastInProgress = false;
   let selectedUserId = null;
   const isOwner = (ctx) => ctx.from?.id === doc.ownerId;
+  const isDraftReady = () =>
+    Boolean(broadcastDraft) && ["broadcast-buttons", "broadcast-preview"].includes(pendingAction);
   async function startBroadcast(ctx, draftOrText) {
     if (broadcastInProgress) {
       await ctx.reply("Avvalgi ommaviy yuborish tugashini kuting.");
@@ -316,7 +334,9 @@ function registerAdminPanel(bot, {
         const result = await broadcast(bot, Subs, doc._id, draft, doc.ownerId);
         await bot.sendMessage(
           doc.ownerId,
-          `Yuborildi: ${result.sent}\nXatolar: ${result.failed}`,
+          `Yuborildi: ${result.sent}\nXatolar: ${result.failed}` +
+            (result.blocked ? `\nBotni bloklaganlar: ${result.blocked}` : "") +
+            (result.lastError ? `\nOxirgi xato: ${result.lastError}` : ""),
         );
       } catch (error) {
         console.error(`@${doc.username} ommaviy xabar yuborilmadi:`, error.message);
@@ -726,42 +746,24 @@ function registerAdminPanel(bot, {
       broadcastDraft.textMessageId = ctx.message.message_id;
       pendingAction = "broadcast-buttons";
       await ctx.reply(
-        "3/3 — Inline tugma rangini tanlang:",
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: "Ko'k", callback_data: "admin:broadcast:style:primary", style: "primary" },
-                { text: "Yashil", callback_data: "admin:broadcast:style:success", style: "success" },
-              ],
-              [
-                { text: "Qizil", callback_data: "admin:broadcast:style:danger", style: "danger" },
-                { text: "Standart", callback_data: "admin:broadcast:style:default", style: "default" },
-              ],
-            ],
-          },
-        },
+        "3/3 — Xabar tayyor. Darhol yuborishingiz mumkin.\n\n" +
+          "Xabar ostiga havolali tugma kerak bo'lsa, uni shu formatda yuboring:\n" +
+          "Tugma matni | https://havola.uz\n\n" +
+          "Quyidagi ranglar shu tugma uchun.",
+        broadcastControls(),
       );
       return;
     }
 
-    if (pendingAction === "broadcast-buttons") {
+    if (isDraftReady()) {
+      pendingAction = "broadcast-buttons";
       const match = ctx.text.trim().match(/^(.+?)\s*\|\s*(https?:\/\/\S+)$/i);
       if (!match) {
-        await ctx.reply("Format: Tugma matni | https://havola.uz");
+        await ctx.reply("Format: Tugma matni | https://havola.uz\nTugma kerak bo'lmasa, «✅ Barchaga yuborish» ni bosing.", broadcastControls());
         return;
       }
       broadcastDraft.buttons.push({ text: match[1].trim().slice(0, 64), url: match[2] });
-      await ctx.reply(
-        "Tugma qo'shildi. Yana tugma qo'shing yoki yuborishni boshlang.",
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "✅ Xabarni yuborish", callback_data: "admin:broadcast:send" }],
-            ],
-          },
-        },
-      );
+      await ctx.reply("Tugma qo'shildi. Yana tugma qo'shing yoki xabarni yuboring.", broadcastControls());
       return;
     }
 
@@ -1211,9 +1213,11 @@ function registerAdminPanel(bot, {
   bot.onCallbackData(/^admin:broadcast:(skip_media|style:(?:default|primary|success|danger)|preview|send|cancel)$/, async (ctx) => {
     await ctx.answer();
     if (!isOwner(ctx)) return;
+    // Bot qayta ishga tushgan yoki jarayon tugagan: tugma jim qolmasin.
+    const expired = () => ctx.reply("Bu tugma eskirgan. /admin → «📢 Xabar yuborish» orqali qaytadan boshlang.");
 
     if (ctx.text.endsWith("skip_media")) {
-      if (pendingAction !== "broadcast-media") return;
+      if (pendingAction !== "broadcast-media") return expired();
       broadcastDraft = {
         mediaMessageId: null,
         textMessageId: null,
@@ -1227,7 +1231,7 @@ function registerAdminPanel(bot, {
 
     const styleMatch = ctx.text.match(/^admin:broadcast:style:(default|primary|success|danger)$/);
     if (styleMatch) {
-      if (pendingAction !== "broadcast-buttons" || !broadcastDraft) return;
+      if (!isDraftReady()) return expired();
       broadcastDraft.style = styleMatch[1];
       const selected = {
         primary: "🔵 Ko'k",
@@ -1236,38 +1240,14 @@ function registerAdminPanel(bot, {
         default: "⚪ Standart",
       }[styleMatch[1]];
       await ctx.edit(
-        `Tanlangan rang: ${selected}\nTugmani formatda yuboring:\nTugma matni | https://havola.uz`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{
-                text: "Ko'k",
-                callback_data: "admin:broadcast:style:primary",
-                style: "primary",
-              }, {
-                text: "Yashil",
-                callback_data: "admin:broadcast:style:success",
-                style: "success",
-              }],
-              [{
-                text: "Qizil",
-                callback_data: "admin:broadcast:style:danger",
-                style: "danger",
-              }, {
-                text: "Standart",
-                callback_data: "admin:broadcast:style:default",
-                style: "default",
-              }],
-              [{ text: "✅ Xabarni ko'rish", callback_data: "admin:broadcast:preview" }],
-            ],
-          },
-        },
+        `Tanlangan rang: ${selected}\nTugmani shu formatda yuboring:\nTugma matni | https://havola.uz`,
+        broadcastControls(),
       );
       return;
     }
 
     if (ctx.text === "admin:broadcast:preview") {
-      if (pendingAction !== "broadcast-buttons" || !broadcastDraft) return;
+      if (!isDraftReady()) return expired();
       const inlineKeyboard = broadcastDraft.buttons.map((button) => [{
         text: button.text,
         url: button.url,
@@ -1321,10 +1301,10 @@ function registerAdminPanel(bot, {
     }
 
     if (ctx.text === "admin:broadcast:send") {
-      if (pendingAction !== "broadcast-preview" || !broadcastDraft) return;
+      if (!isDraftReady()) return expired();
+      // Avvalgi yuborish tugamagan bo'lsa, tayyor xabar yo'qolmaydi.
+      if (!(await startBroadcast(ctx, broadcastDraft))) return;
       pendingAction = null;
-      const started = await startBroadcast(ctx, broadcastDraft);
-      if (!started) return;
       broadcastDraft = null;
     }
   });
@@ -1413,72 +1393,61 @@ async function setRequiredChannel(bot, Bots, doc, channelInput) {
   Object.assign(bot.config, update);
 }
 
-async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
-  let sent = 0;
-  let failed = 0;
-  for await (const subscriber of Subs.find({ botId })) {
-    let shouldSend = true;
-    const channels = getRequiredChannels(bot.config);
-    for (const channel of channels) {
-      try {
-        const member = await bot.api("getChatMember", {
-          chat_id: channel.chatId,
-          user_id: subscriber.userId,
-        });
-        if (!isMember(member)) {
-          await Subs.deleteOne({ botId, userId: subscriber.userId });
-          shouldSend = false;
-          break;
-        }
-      } catch (error) {
-        failed++;
-        console.error("Obunachining majburiy chat a'zoligini tekshirib bo'lmadi:", error.message);
-        shouldSend = false;
-        break;
-      }
+/** Telegram "juda tez" (429) desa, aytilgan vaqtni kutib qayta yuboradi. */
+async function withRetry(send) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send();
+    } catch (error) {
+      const seconds = Number(error.parameters?.retry_after);
+      if (attempt >= 2 || error.error_code !== 429 || !(seconds >= 0) || seconds > 300) throw error;
+      await sleep(seconds * 1000 + 100);
     }
+  }
+}
 
-    if (shouldSend) {
-      try {
-        if (typeof draftOrText === "string") {
-          await bot.sendMessage(subscriber.userId, draftOrText);
-        } else {
-          if (draftOrText.mediaMessageId) {
-            await bot.api("copyMessage", {
-              chat_id: subscriber.userId,
-              from_chat_id: ownerId,
-              message_id: draftOrText.mediaMessageId,
-            });
-          }
-          if (draftOrText.textMessageId) {
-            const copied = await bot.api("copyMessage", {
-              chat_id: subscriber.userId,
-              from_chat_id: ownerId,
-              message_id: draftOrText.textMessageId,
-            });
-            if (draftOrText.buttons?.length) {
-              await bot.api("editMessageReplyMarkup", {
-                chat_id: subscriber.userId,
-                message_id: copied.message_id,
-                reply_markup: {
-                  inline_keyboard: draftOrText.buttons.map((button) => [{
-                    text: button.text,
-                    url: button.url,
-                    ...(draftOrText.style === "default" ? {} : { style: draftOrText.style }),
-                  }]),
-                },
-              });
-            }
-          }
+async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
+  const result = { sent: 0, failed: 0, blocked: 0, lastError: "" };
+  const buttons = typeof draftOrText === "string" ? [] : draftOrText.buttons || [];
+  const copy = (userId, messageId, extra = {}) => withRetry(() => bot.api("copyMessage", {
+    chat_id: userId,
+    from_chat_id: ownerId,
+    message_id: messageId,
+    ...extra,
+  }));
+  // Kanaldan chiqib ketganlar ham xabarni oladi: ular ro'yxatdan
+  // o'chirilmaydi, aks holda statistika kamayib, xabar hech kimga bormasdi.
+  for await (const { userId } of Subs.find({ botId })) {
+    try {
+      if (typeof draftOrText === "string") {
+        await withRetry(() => bot.sendMessage(userId, draftOrText));
+      } else {
+        if (draftOrText.mediaMessageId) await copy(userId, draftOrText.mediaMessageId);
+        if (draftOrText.textMessageId) {
+          await copy(userId, draftOrText.textMessageId, buttons.length ? {
+            reply_markup: {
+              inline_keyboard: buttons.map((button) => [{
+                text: button.text,
+                url: button.url,
+                ...(draftOrText.style === "default" ? {} : { style: draftOrText.style }),
+              }]),
+            },
+          } : {});
         }
-        sent++;
-      } catch {
-        failed++;
+      }
+      result.sent++;
+    } catch (error) {
+      if (error.error_code === 403) {
+        result.blocked++;
+      } else {
+        result.failed++;
+        result.lastError = String(error.message || "noma'lum").slice(0, 200);
+        console.error(`Ommaviy xabar ${userId} ga yuborilmadi:`, error.message);
       }
     }
     await sleep(50);
   }
-  return { sent, failed };
+  return result;
 }
 
 module.exports = { backfillSubscribers, registerAdminPanel, registerSubscriptionGate };

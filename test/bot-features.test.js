@@ -2651,3 +2651,83 @@ test("required subscription is enforced in AI Chat and User Bot without blocking
     assert.equal(handled, 3);
   }
 });
+
+function broadcastHarness({ failures = {} } = {}) {
+  const bot = new BotConstructor("test-token", { disableLoading: true });
+  const doc = {
+    _id: 460, ownerId: 55, username: "ai_bot", type: "ai-chat",
+    requiredChannels: [{ chatId: -1001, title: "Kanal", link: "https://t.me/test_channel" }],
+  };
+  bot.config = doc;
+  const calls = [];
+  let finish;
+  const finished = new Promise((resolve) => { finish = resolve; });
+  bot.api = async (method, payload) => {
+    calls.push({ method, payload });
+    if (method === "getChatMember") return { status: "left" };
+    if (method === "copyMessage" && failures[payload.chat_id]?.length) throw failures[payload.chat_id].shift();
+    if (method === "sendMessage" && /^Yuborildi:/.test(payload.text)) finish(payload.text);
+    return { message_id: calls.length };
+  };
+  const deleted = [];
+  registerAdminPanel(bot, {
+    doc,
+    Bots: {},
+    Subs: { find: () => [{ userId: 101 }, { userId: 102 }], deleteOne: async (filter) => deleted.push(filter) },
+  });
+  const base = { chat: { id: 55, type: "private" }, from: { id: 55 } };
+  return {
+    calls,
+    deleted,
+    finished,
+    press: (data) => bot.processUpdate({ callback_query: { id: "c", data, from: base.from, message: { ...base, message_id: 1 } } }),
+    say: (text, message_id = 7) => bot.processUpdate({ message: { ...base, message_id, text } }),
+    lastText: () => calls.filter((c) => c.method === "sendMessage").at(-1).payload.text,
+  };
+}
+
+test("broadcast can be sent without a link button and reaches users who left the channel", async () => {
+  const h = broadcastHarness();
+  await h.press("admin:broadcast");
+  await h.press("admin:broadcast:skip_media");
+  await h.say("Yangilik!");
+  const controls = h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.reply_markup.inline_keyboard.flat();
+  assert.ok(controls.some((button) => button.callback_data === "admin:broadcast:send"));
+  await h.press("admin:broadcast:send");
+  assert.match(await h.finished, /^Yuborildi: 2\nXatolar: 0$/);
+  assert.deepEqual(h.calls.filter((c) => c.method === "copyMessage").map((c) => c.payload.chat_id), [101, 102]);
+  assert.deepEqual(h.deleted, []);
+});
+
+test("broadcast send works right after adding a link button", async () => {
+  const h = broadcastHarness();
+  await h.press("admin:broadcast");
+  await h.press("admin:broadcast:skip_media");
+  await h.say("Yangilik!");
+  await h.press("admin:broadcast:style:success");
+  await h.say("Ochish | https://example.com");
+  await h.press("admin:broadcast:preview");
+  await h.say("Yana | https://example.org");
+  await h.press("admin:broadcast:send");
+  await h.finished;
+  const sent = h.calls.filter((c) => c.method === "copyMessage" && c.payload.chat_id === 101);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].payload.reply_markup.inline_keyboard, [
+    [{ text: "Ochish", url: "https://example.com", style: "success" }],
+    [{ text: "Yana", url: "https://example.org", style: "success" }],
+  ]);
+});
+
+test("broadcast retries rate limits and reports blocked users; stale buttons answer", async () => {
+  const fail = (error_code, message, parameters) => Object.assign(new Error(message), { error_code, parameters });
+  const h = broadcastHarness({
+    failures: { 101: [fail(429, "Too Many Requests", { retry_after: 0 })], 102: [fail(403, "bot was blocked by the user")] },
+  });
+  await h.press("admin:broadcast:send");
+  assert.match(h.lastText(), /eskirgan/);
+  await h.press("admin:broadcast");
+  await h.press("admin:broadcast:skip_media");
+  await h.say("Yangilik!");
+  await h.press("admin:broadcast:send");
+  assert.equal(await h.finished, "Yuborildi: 1\nXatolar: 0\nBotni bloklaganlar: 1");
+});
