@@ -330,7 +330,8 @@ test("admin manages limits, sees logs without secrets and blocks jobs", async ()
   await s.press("cra:home", OWNER);
   assert.match(s.page(), /Bugun: ✅ <b>1<\/b>/);
   await s.press("cra:logs", OWNER);
-  assert.match(s.page(), /700/);
+  assert.match(s.page(), /<a href="https:\/\/example\.com">[\s\S]*700/);
+  assert.doesNotMatch(s.page(), /secret/);
   await s.press("cra:list:0", OWNER);
   await s.press(`cra:j:${job._id}`, OWNER);
   assert.doesNotMatch(s.page(), /secret/);
@@ -434,7 +435,7 @@ test("logs use small footer text inside a quote and fall back to plain text", as
   await s.press("cr:logs");
   const { rich_message: rich, text } = s.last("editMessageText");
   assert.equal(text, undefined);
-  assert.match(rich.html, /<footer>✅ \d\d-\d\d [\d:]{8} · HTTP 200 · 12 ms · example\.com<\/footer>/);
+  assert.match(rich.html, /<footer>✅ \d\d-\d\d [\d:]{8} · HTTP 200 · 12 ms · <a href="https:\/\/example\.com">example\.com<\/a><\/footer>/);
   assert.equal(rich.html.replace(/<footer>.*?<\/footer>/g, ""), "<blockquote></blockquote>");
 
   await s.press(`cr:run:${job._id}`);

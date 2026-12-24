@@ -103,6 +103,15 @@ const logLine = (log) =>
   `${log.ok ? "✅" : "❌"} <code>${fmtDate(log.at).slice(5)}</code> · ${esc(short(resultLabel(log), 50))} · ${log.ms} ms` +
   (log.manual ? " · qo'lda" : "");
 
+/**
+ * Ish nomi saytga havola bo'lib chiqadi. Faqat bosh sahifa ochiladi: to'liq manzil
+ * bosilganda cron skripti ishga tushib ketardi va undagi maxfiy kalit ko'rinardi.
+ */
+const siteLink = (job, length = 40) => {
+  const title = esc(short(job.title, length));
+  return URL.canParse(job.url) ? `<a href="${esc(new URL(job.url).origin)}">${title}</a>` : title;
+};
+
 const quote = (lines) => `<blockquote>${lines.join("\n")}</blockquote>`;
 /**
  * Sahifa matnini eng kichik shriftli rich message'ga aylantiradi. <h6> hujjatda
@@ -450,7 +459,7 @@ function registerCronJob(bot, {
     return {
       small: true,
       text:
-        `📜 <b>${esc(job.title)}</b> — loglar\nOxirgi ${LOG_LIMIT} ta natija saqlanadi.\n\n` +
+        `📜 <b>${siteLink(job)}</b> — loglar\nOxirgi ${LOG_LIMIT} ta natija saqlanadi.\n\n` +
         (visible.length
           ? `${quote(visible.map((log, i) => `${first + i + 1}. ${logLine(log)}`))}\nBatafsil ko'rish uchun raqamni bosing 👇`
           : "Hozircha log yo'q."),
@@ -473,7 +482,7 @@ function registerCronJob(bot, {
   const logPage = (job, log) => ({
     small: true,
     text:
-      `📜 <b>${esc(job.title)}</b>\n\n<blockquote>` +
+      `📜 <b>${siteLink(job)}</b>\n\n<blockquote>` +
       `🗓 ${fmtDate(log.at)}${log.manual ? " (qo'lda)" : ""}\n` +
       `Natija: <b>${log.ok ? "✅ muvaffaqiyatli" : "❌ xato"}</b>\n` +
       `Javob kodi: <b>${log.status ?? "—"}</b>\n` +
@@ -500,12 +509,12 @@ function registerCronJob(bot, {
   }
 
   async function allLogsPage(userId) {
-    const logs = mergeLogs(await userJobs(userId, { projection: { title: 1, logs: { $slice: -15 } } })).slice(0, 15);
+    const logs = mergeLogs(await userJobs(userId, { projection: { title: 1, url: 1, logs: { $slice: -15 } } })).slice(0, 15);
     return {
       small: true,
       text: "📜 <b>Oxirgi loglar — barcha ishlar</b>\n\n" +
         (logs.length
-          ? quote(logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 40))}`))
+          ? quote(logs.map((log) => `${logLine(log)}\n     ${siteLink(log.job)}`))
           : "Hozircha log yo'q."),
       rows: [[{ text: "🔄 Yangilash", callback_data: "cr:logs" }, { text: "📋 Ishlarim", callback_data: "cr:list:0" }],
         ...(logs.length ? [[{ text: "📄 HTML fayl", callback_data: "cr:html" }]] : []),
@@ -959,7 +968,7 @@ function registerCronJob(bot, {
   // Eng so'nggi ishlagan ishlarning o'zi yetadi: butun baza o'qilmaydi.
   const recentJobs = (logsPerJob) => CronJobs.find(
     { lastRunAt: { $ne: null } },
-    { projection: { title: 1, userId: 1, logs: { $slice: -logsPerJob } } },
+    { projection: { title: 1, url: 1, userId: 1, logs: { $slice: -logsPerJob } } },
   ).sort({ lastRunAt: -1 }).limit(20).toArray();
 
   async function adminLogs() {
@@ -969,7 +978,7 @@ function registerCronJob(bot, {
       small: true,
       text: "📜 <b>Oxirgi loglar — barcha foydalanuvchilar</b>\n\n" +
         (logs.length
-          ? quote(logs.map((log) => `${logLine(log)}\n     ${esc(short(log.job.title, 30))} · <code>${log.job.userId}</code>`))
+          ? quote(logs.map((log) => `${logLine(log)}\n     ${siteLink(log.job, 30)} · <code>${log.job.userId}</code>`))
           : "Hozircha log yo'q."),
       rows: [
         [
