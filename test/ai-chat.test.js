@@ -1293,7 +1293,9 @@ test("images are realistic photos unless the user asks for an art style", async 
     "toshkentda kechqurun tirband yol rasmini yasab ber",
     "toy dasturxoni osh bilan rasmini yasab ber",
     "16:9 togda chodir va gulxan rasmini yasab ber",
-  ]) assert.match(await promptFor(text), /^Real photograph: [\s\S]*unretouched photo/, text);
+  ]) assert.match(await promptFor(text), /^Real photograph: [\s\S]*unretouched smartphone snapshot/, text);
+  assert.match(await promptFor("menga choyxonada choy ichib otirgan bobo rasmini yasab ber"), /Candid moment/);
+  assert.doesNotMatch(await promptFor("16:9 togda chodir va gulxan rasmini yasab ber"), /person|Candid/);
   for (const text of ["multik uslubida mushuk rasmini chizib ber", "anime qiz rasmini yasab ber", "kafe uchun logo yasab ber"]) {
     assert.doesNotMatch(await promptFor(text), /photo/i, text);
   }

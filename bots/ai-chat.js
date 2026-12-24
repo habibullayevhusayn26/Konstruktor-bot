@@ -52,10 +52,18 @@ const FIND_IMAGE_MARKER = /\[\[FIND_IMAGE:([\s\S]*?)\]\]/;
 const FIND_IMAGE_RULE =
   "\n\nRasm topish qoidasi: foydalanuvchi mavjud rasmni topib berish, yuborish yoki ko'rsatishni so'rasa (logo, odam, joy, " +
   "mashina, hayvon va hokazo), faqat bitta qator qaytar: [[FIND_IMAGE:short English search query]]. Boshqa hech narsa yozma.";
+// Rasm "sahnalashtirilgan" chiqmasligi uchun: harakat, oddiy kiyim, mahalliy buyumlar.
+const REAL_LIFE_DETAILS =
+  "If a person does something, show the action happening right now (drinking tea = the cup is raised to the lips) and mention it first; " +
+  "they are absorbed in it and not looking at the camera, unless a portrait is requested. People wear ordinary, slightly worn, " +
+  "non-matching everyday clothes, not costumes. For Uzbek everyday scenes use true local details only where they belong: older men in a plain shirt, " +
+  "dark jacket and black doppi skullcap with white embroidery; a small handleless piyola cup and a blue-and-white porcelain teapot; round flat non bread; " +
+  "a tapchan (raised wooden seating platform) in a teahouse. ";
 const IMAGE_READY_RULE =
   "\n\nRasm yaratish qoidasi: foydalanuvchi rasm chizish yoki yaratishni so'rasa (imlo xatosi bilan, boshqa tilda yoki " +
   "oldingi suhbatga ishora qilib yozgan bo'lsa ham), faqat bitta qator qaytar: [[IMAGE:English description of the picture]]. " +
-  "Tavsifda so'ralgan narsani, joyni, yorug'likni va tabiiy tafsilotlarni 1-3 jumlada yoz; u haqiqiy fotosurat kabi bo'lsin. " +
+  "Tavsifda so'ralgan narsani, joyni, yorug'likni va tabiiy tafsilotlarni 1-3 jumlada yoz; u telefonda tasodifan olingan haqiqiy surat kabi bo'lsin. " +
+  REAL_LIFE_DETAILS +
   "Multik, anime yoki chizma uslubini faqat foydalanuvchi o'zi so'rasa yoz. " +
   "Boshqa hech narsa yozma. Rasm haqidagi oddiy savollarga esa bu belgisiz, odatdagidek javob ber. " +
   "Hech qachon belgilardan (ASCII) rasm chizma va rasmni o'zing chizganingni aytma.";
@@ -1277,9 +1285,10 @@ function registerAiChat(bot, {
     "Start with the main subject exactly as requested (e.g. 'ot' = horse, 'mushuk' = cat, 'it' = dog, " +
     "'qush' = bird, 'tog'' = mountain, 'dengiz' = sea, 'gul' = flower, 'mashina' = car). " +
     "Then add the details the user mentioned (style, colors, background, mood). Then describe it in 1-3 sentences " +
-    "like a real photo taken by a photographer: a believable everyday setting, natural light and time of day, camera angle, true-to-life " +
-    "materials and textures; for people - natural skin with pores, ordinary faces, relaxed poses, realistic clothes. " +
-    "Never use words like cartoon, illustration, 3D, render, digital art, fantasy, perfect or masterpiece unless the user asked for that style. " +
+    "like a casual snapshot somebody took on a phone: an ordinary lived-in place with a little everyday clutter, plain natural light, " +
+    "slightly imperfect framing, true-to-life materials and wear. " +
+    REAL_LIFE_DETAILS +
+    "Never use words like cartoon, illustration, 3D, render, digital art, fantasy, perfect, masterpiece, cinematic, dramatic, editorial or ornate unless the user asked for that style. " +
     "Only if the user asked for a cartoon, anime, drawing, logo or another art style, describe that style instead of a photo. " +
     "If the subject is a well-known logo, brand, landmark, car or animal breed, describe its real appearance " +
     "(exact shapes, colors, composition) so the picture resembles the original. " +
@@ -1349,6 +1358,10 @@ function registerAiChat(bot, {
   const ART_STYLE =
     /(?<![\p{L}\d])(?:multik|multfilm|mult\s|anime|manga|karikatura|chizma|illyustr|illustrat|akvarel|moybo['’ʻ]?yoq|qalam(?:da|\s+bilan)|piksel|pixel|3d|render|logo|logotip|ikonka|icon|emblema|gerb|stiker|sticker|vektor|vector|cartoon|sketch|drawing|painting|watercolou?r|disney|pixar|comic|komiks|мульт|аниме|рисунок|логотип)/iu;
 
+  // Odam talablari faqat odam so'ralganda qo'shiladi, aks holda manzaraga begona odam kirib qoladi.
+  const HAS_PERSON =
+    /(?<![\p{L}])(?:m[ae]n|wom[ae]n|boys?|girls?|child(?:ren)?|kids?|bab(?:y|ies)|people|persons?|grand\p{L}+|father|mother|elder\p{L}*|farmers?|sellers?|vendors?|workers?|students?|teachers?|doctors?|drivers?|couples?|famil(?:y|ies)|bride|groom|odam|bobo|buvi|qiz|bola|ayol|erkak|yigit|kelin|kuyov|chol|kampir)/iu;
+
   function refineImagePrompt(rawPrompt, request = "") {
     const source = String(rawPrompt || "").trim();
     // Uslub faqat foydalanuvchi matnidan olinadi: AI o'zi qo'shgan "illustration" hisobga olinmaydi.
@@ -1357,9 +1370,13 @@ function registerAiChat(bot, {
     return [
       isPhoto ? `Real photograph: ${source}` : source,
       ...(isPhoto ? [
-        "Authentic unretouched photo of a real scene, shot on a full-frame camera with a 35mm lens, natural available light, " +
-          "true-to-life colors, realistic proportions, natural skin and surface texture with small imperfections, " +
-          "believable background with natural depth of field, subtle film grain.",
+        "Casual unretouched smartphone snapshot of real everyday life, taken by a bystander. Plain available light, neutral " +
+          "true-to-life colors, slightly off-center framing, background mostly in focus, correct real-world sizes, " +
+          "ordinary used objects with scratches and wear, slight sensor noise.",
+        ...(HAS_PERSON.test(source) ? [
+          "Candid moment: the person is in the middle of the described action, unposed. Ordinary asymmetric face, uneven skin with " +
+            "pores, wrinkles and blemishes, natural hands with five fingers, plain mismatched everyday clothes with creases.",
+        ] : []),
       ] : ["Clean, consistent, professionally finished artwork in the requested style."]),
       "The main subject is clearly visible and exactly what is described above.",
       "Preserve exact named characters, objects, brands and abbreviations.",
