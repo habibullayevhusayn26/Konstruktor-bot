@@ -959,3 +959,53 @@ test("FLUX is used first and SDXL only when FLUX fails", async () => {
   await ok.say(USER, "Mushuk rasmini chizib ber");
   assert.equal(ok.requests.filter((r) => r.url.includes("stable-diffusion")).length, 0);
 });
+
+test("misspelled image requests still generate an image", async () => {
+  for (const text of ["menga mushuk rasmini chiizb ber", "mushuk rasimni chizib ber", "mushuk rasmini chzib ber", "mushuk suratini yartib ber"]) {
+    const h = setup();
+    await enableCloudflare(h);
+    await h.say(USER, text);
+    const cf = h.requests.find((r) => r.url.includes("api.cloudflare.com"));
+    assert.ok(cf, text);
+    assert.match(cf.body.prompt, /^mushuk\n/, text);
+  }
+});
+
+test("words that merely resemble image commands stay in normal chat", async () => {
+  for (const text of ["Rasmiyni tekshirib chiqib ber", "Bu rasmdan chiqib ketdim", "Bu surat haqida gapir, u yerda yashab yurganman"]) {
+    const h = setup();
+    await addKeys(h, GOOD_KEY);
+    await enableCloudflare(h);
+    await h.say(USER, text);
+    assert.equal(h.requests.some((r) => r.url.includes("api.cloudflare.com")), false, text);
+  }
+});
+
+test("AI recognises image requests the patterns miss and the marker is never shown", async () => {
+  const h = setup({
+    gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "[[IMAGE:a cute cat]]" }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  await enableCloudflare(h);
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { imageDailyLimit: 1 } });
+  await h.say(USER, "Мушук расмини чизиб бер");
+  const cf = h.requests.filter((r) => r.url.includes("api.cloudflare.com"));
+  assert.equal(cf.length, 1);
+  assert.match(cf[0].body.prompt, /^a cute cat\n/);
+  assert.equal(h.requests.filter((r) => r.url.includes("generateContent")).length, 1);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).imageCount, 1);
+
+  await h.say(USER, "Яна битта");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
+  assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, /rasm limiti tugadi/);
+  assert.equal(h.calls.some((c) => /\[\[IMAGE/.test(c.payload.text || "")), false);
+});
+
+test("AI is told not to draw ASCII art when images are disabled", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "mushuk rasmini chizib ber");
+  const prompt = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
+  assert.match(prompt, /yoqilmagan/);
+  assert.doesNotMatch(prompt, /\[\[IMAGE:/);
+});

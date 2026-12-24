@@ -37,6 +37,17 @@ const ALWAYS_HELPFUL_POLICY =
   "- Fizika yoki boshqa ilmiy masalalarni tartibli yech: berilganlar, izlanayotgan kattalik, qo'llaniladigan qonun/formula, o'rniga qo'yish, hisob, yakuniy javob va birliklarni alohida ko'rsat.\n" +
   "- Formula va belgilarni LaTeX, dollor belgilari, orqaga burilishlar yoki kod bloklari ko'rinishida yozma. Oddiy, inson o'qiydigan matn va Unicode belgilaridan foydalan (masalan: θ, λ, Δ, Ω, π, ², ³). Kerak bo'lganda oddiy chiziqli yozuv ishlat: sin i / sin r = v1 / v2 yoki n1 sin θ1 = n2 sin θ2.\n" +
   "- Simvollarni bir xilda saqlashga, indexlarni tushunarli yozishga (masalan: v₁, v₂, R₁, R₂) va yakuniy javobni qalin yoki emoji bilan ajratishga e'tibor qil. Telegram HTML kodlaridan emas, oddiy matndan foydalan.";
+// Rasm so'rovini AI ham taniydi: imlo xatosi, kirill yozuvi, boshqa til yoki
+// "yana bittasini chiz" kabi gaplar kod ichidagi qoliplarga tushmasligi mumkin.
+const IMAGE_MARKER = /\[\[IMAGE:([\s\S]*?)\]\]/;
+const IMAGE_READY_RULE =
+  "\n\nRasm yaratish qoidasi: foydalanuvchi rasm chizish yoki yaratishni so'rasa (imlo xatosi bilan, boshqa tilda yoki " +
+  "oldingi suhbatga ishora qilib yozgan bo'lsa ham), faqat bitta qator qaytar: [[IMAGE:short English description of the picture]]. " +
+  "Boshqa hech narsa yozma. Rasm haqidagi oddiy savollarga esa bu belgisiz, odatdagidek javob ber. " +
+  "Hech qachon belgilardan (ASCII) rasm chizma va rasmni o'zing chizganingni aytma.";
+const IMAGE_OFF_RULE =
+  "\n\nRasm yaratish hozir yoqilmagan: foydalanuvchi rasm chizishni so'rasa, buni qisqa va samimiy ayt. " +
+  "Hech qachon belgilardan (ASCII) rasm chizma va rasm chizganingni aytma.";
 const HISTORY_MESSAGES = 20;
 const HISTORY_CHARS = 12_000;
 const MEMORY_ENTRIES = 20;
@@ -746,6 +757,7 @@ function registerAiChat(bot, {
       return;
     }
 
+    const imageReady = isImageReady(settings);
     const typing = { stopped: false };
     const typingDone = typingLoop(ctx.chat.id, typing);
     try {
@@ -770,7 +782,11 @@ function registerAiChat(bot, {
         const memories = includeMemory && Array.isArray(user.memory)
           ? user.memory.filter((item) => typeof item === "string" && item.trim()).slice(-MEMORY_ENTRIES)
           : includeMemory && typeof user.memory === "string" && user.memory.trim() ? [user.memory.trim()] : [];
-        result = await generate(contents, memories, systemPromptOverride);
+        result = await generate(
+          contents,
+          memories,
+          systemPromptOverride || `${settings.systemPrompt}${imageReady ? IMAGE_READY_RULE : IMAGE_OFF_RULE}`,
+        );
       } catch (error) {
         typing.stopped = true;
         console.error("AI Chat Gemini xatosi:", {
@@ -791,6 +807,15 @@ function registerAiChat(bot, {
       typing.stopped = true;
       let answerText = result.text;
       let memoryChanged = false;
+      const imageMatch = !systemPromptOverride && IMAGE_MARKER.exec(answerText);
+      if (imageMatch) {
+        const description = imageMatch[1].replace(/\s+/g, " ").trim().slice(0, 1000);
+        if (imageReady && description) {
+          await handleImageRequest(ctx, text || description, settings, description);
+          return;
+        }
+        answerText = answerText.replace(/\[\[IMAGE:[\s\S]*?\]\]/g, "").trim();
+      }
       if (memoryAssistant) {
         const saveMatch = answerText.match(/\[\[MEMORY_SAVE:([\s\S]*?)\]\]/);
         const deleteMatch = answerText.match(/\[\[MEMORY_DELETE:(\d+)\]\]/);
@@ -1937,8 +1962,7 @@ function registerAiChat(bot, {
     const settings = await getSettings();
     // Cloudflare sozlanmagan bo'lsa rasm so'rovi ham oddiy AI suhbatiga o'tadi:
     // foydalanuvchi "0%" dan keyin xato ko'rmaydi, AI o'zi javob beradi.
-    const imageReady = Boolean(settings.cloudflareAccountId && settings.cloudflareApiToken);
-    if (imageReady && isImageRequest(text)) {
+    if (isImageReady(settings) && isImageRequest(text)) {
       return runLocked(ctx, () => handleImageRequest(ctx, text, settings));
     }
     const explicitSave = explicitMemorySaveText(text);
@@ -1967,7 +1991,39 @@ function registerAiChat(bot, {
   const QUESTION_WORD =
     /(?<![\p{L}])(?:qanday|qanaqa|nima|nega|nimaga|qaysi|how|what|why|which)(?![\p{L}])/iu;
 
-  function isImageRequest(text) {
+  function isImageReady(settings) {
+    return Boolean(settings.cloudflareAccountId && settings.cloudflareApiToken);
+  }
+
+  /** Bitta harf xatosi yoki qo'shni ikki harf o'rin almashgani ("chiizb"). */
+  function isOneTypoAway(word, target) {
+    if (Math.abs(word.length - target.length) > 1) return false;
+    let i = 0;
+    while (i < word.length && i < target.length && word[i] === target[i]) i++;
+    const a = word.slice(i);
+    const b = target.slice(i);
+    return a.slice(1) === b.slice(1) || a.slice(1) === b || a === b.slice(1) ||
+      (a.length > 1 && a[0] === b[1] && a[1] === b[0] && a.slice(2) === b.slice(2));
+  }
+
+  const IMAGE_WORDS = [
+    "chizib", "chizing", "yaratib", "yarating", "yasab", "yasang",
+    "rasmni", "rasmini", "suratni", "suratini", "tasvirni", "tasvirini",
+  ];
+  // To'g'ri yozilgan, lekin rasm so'zlariga bir harf bilan o'xshash so'zlar.
+  const NOT_IMAGE_TYPO = /^(?:rasm|surat|tasvir|chiz|chiq|yarat|qarat|tarat|yasa|yasha)/;
+
+  /** Rasm buyrug'idagi imlo xatolarini tuzatadi: "rasmini chiizb ber" -> "rasmini chizib ber". */
+  function fixImageTypos(text) {
+    return text.replace(/[\p{L}'’ʻ]+/gu, (word) => {
+      const lower = word.toLowerCase();
+      if (lower.length < 5 || /['’ʻ]/.test(lower) || NOT_IMAGE_TYPO.test(lower)) return word;
+      return IMAGE_WORDS.find((target) => isOneTypoAway(lower, target)) || word;
+    });
+  }
+
+  function isImageRequest(rawText) {
+    const text = fixImageTypos(rawText);
     if (/\?\s*$/.test(text) && QUESTION_WORD.test(text)) return false;
     const noun = IMAGE_NOUN.exec(text);
     const verb = IMAGE_VERB.exec(text);
@@ -1977,11 +2033,12 @@ function registerAiChat(bot, {
       /generate\s+(?:an?\s+)?image|^image\s*:/i.test(text);
   }
 
-  async function handleImageRequest(ctx, text, settings) {
+  /** englishPrompt — AI suhbati tayyorlagan prompt; bo'lsa qayta tarjima qilinmaydi. */
+  async function handleImageRequest(ctx, text, settings, englishPrompt = "") {
     await trackAiUser(ctx);
     const requestedSize = parseRequestedImageSize(text) || parseRequestedAspectRatio(text);
     const request = removeImageSizeFromPrompt(text, requestedSize) || text;
-    const subject = extractImageSubject(request);
+    const subject = englishPrompt || extractImageSubject(fixImageTypos(request));
     if (!subject) {
       await ctx.reply("🎨 Qanday rasm yaratishni xohlaysiz? Masalan: «Tog'da chopayotgan oq ot rasmini chizib ber».");
       return;
@@ -2007,8 +2064,8 @@ function registerAiChat(bot, {
       }).catch(() => {});
     }, 1500);
     try {
-      const englishPrompt = await translateImagePrompt(request, subject);
-      let image = await generateCloudflareImage(await refineImagePrompt(englishPrompt));
+      const imagePrompt = englishPrompt || await translateImagePrompt(request, subject);
+      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt));
       image = await resizeGeneratedImage(image, requestedSize);
       clearInterval(progressTimer);
       await bot.api("editMessageText", {
