@@ -139,7 +139,8 @@ async function backfillSubscribers({ doc, Subs, AiUsers, UserSchedulerUsers }) {
 // Obuna tasdiqlangach, shu vaqt ichida Telegram'dan qayta so'ralmaydi.
 const MEMBER_CACHE_MS = 2 * 60_000;
 
-function registerSubscriptionGate(bot, { doc, Subs }) {
+/** freeAccess(ctx): obuna bo'lmagan yangi foydalanuvchiga hali sinab ko'rish mumkinmi. */
+function registerSubscriptionGate(bot, { doc, Subs, freeAccess = null }) {
   const persistedSubscribers = new Set();
   const memberCache = new Map();
   const persistSubscriber = async (ctx) => {
@@ -257,11 +258,24 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
       return;
     }
 
+    if (freeAccess) {
+      const allowed = await freeAccess(ctx).catch((error) => {
+        console.error(`@${doc.username} sinov savollarini tekshirib bo'lmadi:`, error.message);
+        return false;
+      });
+      if (allowed) {
+        ctx.handled = false;
+        return;
+      }
+    }
+
     if (ctx.callbackQuery) {
       await ctx.answer({ text: "Avval kanalga obuna bo'ling." }).catch(() => {});
     }
     await ctx.reply(
-      "Botdan foydalanish uchun barcha majburiy kanallar/guruhlarga obuna bo'ling:",
+      freeAccess
+        ? "🎁 Bepul sinov savollaringiz tugadi. Davom etish uchun quyidagilarga obuna bo'ling, so'ng savolingizni qayta yuboring:"
+        : "Botdan foydalanish uchun barcha majburiy kanallar/guruhlarga obuna bo'ling:",
       {
         reply_markup: {
           inline_keyboard: [

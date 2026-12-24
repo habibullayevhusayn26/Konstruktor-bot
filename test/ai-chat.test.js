@@ -1636,3 +1636,94 @@ test("/new during an answer really starts a new chat, and stop() waits for the a
   assert.ok(h.calls.some((c) => c.payload.text === "Kechikkan javob"));
   assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
 });
+
+const GROUP = -100500;
+const groupMessage = (h, text, extra = {}) => h.bot.processUpdate({
+  message: { message_id: 77, chat: { id: GROUP, type: "supergroup" }, from: { id: USER, first_name: "U" }, text, ...extra },
+});
+
+test("in groups the bot answers only when addressed and keeps private data out", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { memory: ["Maxfiy xotira"], history: [{ role: "user", text: "Maxfiy suhbat" }] } }, { upsert: true });
+  h.calls.length = 0;
+  h.requests.length = 0;
+  await groupMessage(h, "oddiy gap");
+  await groupMessage(h, "/new");
+  await groupMessage(h, "/ai@other_bot salom");
+  await groupMessage(h, "@ai_bot_fan salom");
+  assert.equal(h.calls.length, 0);
+
+  await groupMessage(h, "/ai@ai_bot eng baland tog' qaysi");
+  await groupMessage(h, "@AI_bot tarjima qil", { reply_to_message: { message_id: 5, from: { id: 99 }, text: "Good morning" } });
+  await groupMessage(h, "batafsilroq", { reply_to_message: { message_id: 6, from: { id: 1 }, text: "Oldingi javob" }, is_topic_message: true, message_thread_id: 9 });
+  const answers = h.calls.filter((c) => c.method === "sendMessage");
+  assert.equal(answers.length, 3);
+  for (const { payload } of answers) {
+    assert.equal(payload.chat_id, GROUP);
+    assert.equal(payload.reply_parameters.message_id, 77);
+  }
+  assert.equal(answers[2].payload.message_thread_id, 9);
+  const sent = h.requests.filter((r) => r.url.includes("generateContent")).map((r) => r.body);
+  assert.match(sent[1].contents.at(-1).parts[0].text, /«Good morning»[\s\S]*tarjima qil/);
+  assert.match(sent[2].contents.at(-1).parts[0].text, /«Oldingi javob»/);
+  assert.doesNotMatch(JSON.stringify(sent), /Maxfiy/);
+
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.equal(user.todayCount, 3, "group questions use the asker's own limit");
+  assert.deepEqual(user.history, [{ role: "user", text: "Maxfiy suhbat" }]);
+  assert.equal(user.firstAt, undefined, "still counts as new when they open the bot");
+});
+
+test("an empty /ai asks for the question and joining a group is greeted and counted", async () => {
+  const h = setup();
+  await groupMessage(h, "/ai");
+  assert.equal(h.calls.at(-1).payload.reply_markup.force_reply, true);
+  const member = (from, to) => h.bot.processUpdate({ my_chat_member: {
+    chat: { id: GROUP, type: "supergroup", title: "Sinf" }, from: { id: USER },
+    old_chat_member: { status: from }, new_chat_member: { status: to },
+  } });
+  await member("left", "member");
+  await member("member", "administrator");
+  assert.equal(h.calls.filter((c) => /yordamchisiman/.test(c.payload.text || "")).length, 1);
+  await h.press(OWNER, "aik:stats");
+  assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Guruhlar: <b>1<\/b>/);
+  await member("administrator", "kicked");
+  assert.equal((await h.db.AiSettings.findOne({ _id: `group:${GROUP}` })).active, false);
+});
+
+test("created images carry the bot's name, also in groups", async () => {
+  const h = setup();
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } }, { upsert: true });
+  await addKeys(h, GOOD_KEY);
+  await groupMessage(h, "/ai ot rasmini chizib ber");
+  const photo = h.calls.find((c) => c.method === "sendPhoto").payload;
+  assert.equal(photo.chat_id, GROUP);
+  assert.equal(photo.reply_parameters.message_id, 77);
+  assert.match(photo.caption, /✨ @ai_bot yasadi$/);
+});
+
+test("new users get two answers before the required subscription is asked", async () => {
+  const h = setup();
+  await addKeys(h, GOOD_KEY);
+  h.bot.config = { requiredChannels: [{ chatId: -1, title: "Kanal", link: "https://t.me/kanal" }] };
+  let status = "left";
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => (method === "getChatMember" ? { status } : api(method, payload));
+  require("../bots/admin-panel").registerSubscriptionGate(h.bot, {
+    doc: { _id: 1, ownerId: OWNER, type: "ai-chat", username: "ai_bot" }, Subs: fakeCollection(), freeAccess: h.controls.freeAccess,
+  });
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  await h.say(USER, "/start");
+  assert.match(last().text, /Assalomu alaykum/);
+  for (const question of ["birinchi", "ikkinchi"]) {
+    await h.say(USER, question);
+    assert.match(last().text, /Salom!/);
+  }
+  await h.say(USER, "uchinchi");
+  assert.match(last().text, /sinov savollaringiz tugadi/);
+  assert.equal(last().reply_markup.inline_keyboard[0][0].url, "https://t.me/kanal");
+  status = "member";
+  await h.say(USER, "to'rtinchi");
+  assert.match(last().text, /Salom!/);
+});

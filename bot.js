@@ -222,7 +222,7 @@ async function buildChild(doc) {
   } catch (error) {
     console.error(`@${doc.username} foydalanuvchilarini statistikaga tiklab bo'lmadi:`, error.message);
   }
-  registerSubscriptionGate(child, { doc, Subs });
+  registerSubscriptionGate(child, { doc, Subs, freeAccess: templateControls?.freeAccess });
   registerAdminPanel(child, {
     doc,
     Bots,
@@ -296,6 +296,14 @@ async function startChild(doc) {
   }).catch((error) => {
     console.error(`@${doc.username} komandalarini sozlab bo'lmadi:`, error.message);
   });
+  if (doc.type === "ai-chat") {
+    await child.api("setMyCommands", {
+      commands: [{ command: "ai", description: "Savol berish" }],
+      scope: { type: "all_group_chats" },
+    }).catch((error) => {
+      console.error(`@${doc.username} guruh komandasini sozlab bo'lmadi:`, error.message);
+    });
+  }
 }
 
 function stopChild(id) {
