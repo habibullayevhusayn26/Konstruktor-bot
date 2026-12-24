@@ -30,6 +30,7 @@ const {
 } = require("./bots/generated-file");
 const {
   registerAdminPanel,
+  backfillSubscribers,
   registerSubscriptionGate,
 } = require("./bots/admin-panel");
 const normalizeBotType = require("./bots/normalize-bot-type");
@@ -211,6 +212,12 @@ async function buildChild(doc) {
   }
   if (typeof templateControls?.handleApiRequest === "function" && doc.type === "ai-chat") {
     child.handleAiApiRequest = templateControls.handleApiRequest;
+  }
+  try {
+    const restored = await backfillSubscribers({ doc, Subs, AiUsers, UserSchedulerUsers });
+    if (restored) console.log(`@${doc.username}: ${restored} ta foydalanuvchi statistikaga tiklandi.`);
+  } catch (error) {
+    console.error(`@${doc.username} foydalanuvchilarini statistikaga tiklab bo'lmadi:`, error.message);
   }
   registerSubscriptionGate(child, { doc, Subs });
   registerAdminPanel(child, {

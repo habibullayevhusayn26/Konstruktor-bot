@@ -109,6 +109,33 @@ function channelsText(doc) {
   );
 }
 
+/**
+ * AI Chat va User Bot foydalanuvchilari bir muddat obunachilar ro'yxatiga
+ * yozilmagan. Ularni botning o'z bazasidan, birinchi kirgan sanasi bilan
+ * tiklaydi: aks holda eski foydalanuvchi "bugun qo'shilgan" bo'lib sanalardi.
+ */
+async function backfillSubscribers({ doc, Subs, AiUsers, UserSchedulerUsers }) {
+  const [source, filter, idField, dateField] = doc.type === "ai-chat"
+    ? [AiUsers, { firstAt: { $exists: true } }, "_id", "firstAt"]
+    : doc.type === "user-scheduler"
+      ? [UserSchedulerUsers, { botId: doc._id, createdAt: { $exists: true } }, "userId", "createdAt"]
+      : [];
+  if (!source) return 0;
+  const users = await source.find(filter, { projection: { [idField]: 1, [dateField]: 1 } }).toArray();
+  const operations = users
+    .filter((user) => Number.isSafeInteger(user[idField]))
+    .map((user) => ({
+      updateOne: {
+        filter: { botId: doc._id, userId: user[idField] },
+        update: { $setOnInsert: { createdAt: new Date(user[dateField]) } },
+        upsert: true,
+      },
+    }));
+  if (!operations.length) return 0;
+  const result = await Subs.bulkWrite(operations, { ordered: false });
+  return result.upsertedCount || 0;
+}
+
 function registerSubscriptionGate(bot, { doc, Subs }) {
   const persistedSubscribers = new Map();
   const memberCache = new Map();
@@ -122,7 +149,8 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
       { upsert: true },
     );
     persistedSubscribers.set(userId, now);
-    if (result.upsertedCount > 0 && userId !== doc.ownerId) {
+    // AI Chat yangi foydalanuvchi haqida egasiga o'zi xabar beradi.
+    if (result.upsertedCount > 0 && userId !== doc.ownerId && doc.type !== "ai-chat") {
       const label = ctx?.from?.username
         ? `@${ctx.from.username}`
         : ctx?.from?.first_name || `ID ${userId}`;
@@ -141,6 +169,15 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
   bot.use(async (ctx) => {
     if (!ctx.from || !ctx.chat) return;
     if (doc.type === "ai-chat" || doc.type === "user-scheduler") {
+      // Bu botlarda obuna tekshirilmaydi, lekin foydalanuvchi statistika va
+      // ommaviy xabar uchun baribir ro'yxatga olinishi kerak.
+      if (ctx.chat.type === "private") {
+        try {
+          await persistSubscriber(ctx);
+        } catch (error) {
+          console.error(`@${doc.username} foydalanuvchisini saqlab bo'lmadi:`, error.message);
+        }
+      }
       ctx.handled = false;
       return;
     }
@@ -1445,4 +1482,4 @@ async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
   return { sent, failed };
 }
 
-module.exports = { registerAdminPanel, registerSubscriptionGate };
+module.exports = { backfillSubscribers, registerAdminPanel, registerSubscriptionGate };

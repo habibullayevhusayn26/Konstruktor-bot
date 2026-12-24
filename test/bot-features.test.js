@@ -2540,3 +2540,60 @@ test("/cancel confirms input already cleared by the constructor's cancelPending"
   await send();
   assert.deepEqual(replies, ["Amal bekor qilindi.", "Bekor qilinadigan amal yo'q."]);
 });
+
+test("AI Chat and User Bot record new users for statistics", async () => {
+  const { registerSubscriptionGate } = require("../bots/admin-panel");
+  for (const [type, expectedNotices] of [["ai-chat", 0], ["user-scheduler", 1]]) {
+    const bot = new BotConstructor("test-token");
+    const doc = { _id: 457, ownerId: 1, username: "stat_bot", type };
+    bot.config = doc;
+    const saved = new Map();
+    const notices = [];
+    let handled = 0;
+    bot.sendMessage = async (chatId, text) => notices.push({ chatId, text });
+    registerSubscriptionGate(bot, {
+      doc,
+      Subs: {
+        updateOne: async ({ botId, userId }, update) => {
+          const isNew = !saved.has(userId);
+          if (isNew) saved.set(userId, { botId, ...update.$setOnInsert });
+          return { upsertedCount: isNew ? 1 : 0 };
+        },
+      },
+    });
+    bot.onText(/^salom$/, async () => handled++);
+    const send = (id, chatType = "private") => bot.processUpdate({
+      message: { chat: { id, type: chatType }, from: { id }, text: "salom" },
+    });
+    await send(7);
+    await send(7);
+    await send(8, "group");
+    assert.deepEqual([...saved.keys()], [7], type);
+    assert.equal(saved.get(7).botId, 457);
+    assert.ok(saved.get(7).createdAt instanceof Date);
+    assert.equal(notices.length, expectedNotices, type);
+    assert.equal(handled, 3);
+  }
+});
+
+test("missed users are restored to statistics with their first-use date", async () => {
+  const { backfillSubscribers } = require("../bots/admin-panel");
+  const firstAt = new Date("2026-12-23T10:00:00Z");
+  let operations = [];
+  const Subs = { bulkWrite: async (list) => { operations = list; return { upsertedCount: list.length }; } };
+  const source = (list) => ({ find: () => ({ toArray: async () => list }) });
+
+  assert.equal(await backfillSubscribers({
+    doc: { _id: 5, type: "ai-chat" }, Subs, AiUsers: source([{ _id: 70, firstAt }]),
+  }), 1);
+  assert.deepEqual(operations[0].updateOne, {
+    filter: { botId: 5, userId: 70 },
+    update: { $setOnInsert: { createdAt: firstAt } },
+    upsert: true,
+  });
+  assert.equal(await backfillSubscribers({
+    doc: { _id: 6, type: "user-scheduler" }, Subs, UserSchedulerUsers: source([{ userId: 71, createdAt: firstAt }]),
+  }), 1);
+  assert.equal(operations[0].updateOne.filter.userId, 71);
+  assert.equal(await backfillSubscribers({ doc: { _id: 7, type: "qr" }, Subs }), 0);
+});
