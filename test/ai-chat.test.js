@@ -1992,3 +1992,41 @@ test("a group joined before counting began appears in statistics once it writes"
   await h.press(OWNER, "aik:stats");
   assert.match(h.calls.filter((c) => c.method === "editMessageText").at(-1).payload.text, /Guruhlar: <b>1<\/b> \(bugun faol 1\)/);
 });
+
+test("every fifth answer carries an invite button, alternating share and add-to-group", async () => {
+  for (const streaming of [false, true]) {
+    const h = setup({ streaming });
+    await addKeys(h, GOOD_KEY);
+    const shown = [];
+    for (let i = 1; i <= 10; i++) {
+      h.calls.length = 0;
+      await h.say(USER, "savol " + i);
+      const markup = h.calls.filter((c) => /sendMessage|editMessageText/.test(c.method) && c.payload.chat_id === USER).at(-1).payload.reply_markup;
+      if (markup) shown.push([i, markup.inline_keyboard[0][0]]);
+    }
+    assert.deepEqual(shown.map(([i, button]) => [i, button.style]), [[5, "primary"], [10, "success"]]);
+    assert.match(shown[0][1].url, /^https:\/\/t\.me\/share\/url\?url=https%3A%2F%2Ft\.me%2Fai_bot&text=/);
+    assert.equal(shown[1][1].url, "https://t.me/ai_bot?startgroup=ai");
+  }
+});
+
+test("invite button goes under the last part of a long answer, under images, and never in groups", async () => {
+  const h = setup({ gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: "So'z. ".repeat(1200) }] } }] }) });
+  await enableCloudflare(h);
+  await addKeys(h, GOOD_KEY);
+  const set = (inviteStep) => h.db.AiUsers.updateOne({ _id: USER }, { $set: { inviteStep } }, { upsert: true });
+  await set(4);
+  h.calls.length = 0;
+  await groupMessage(h, "/ai salom");
+  assert.equal(h.calls.some((c) => c.payload.reply_markup), false);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 4, "group answers are not counted");
+  h.calls.length = 0;
+  await h.say(USER, "salom");
+  const parts = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
+  assert.ok(parts.length > 1);
+  assert.deepEqual(parts.map((c) => Boolean(c.payload.reply_markup)), parts.map((_c, i) => i === parts.length - 1));
+  await set(9);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.match(h.calls.find((c) => c.method === "sendPhoto").payload.reply_markup.inline_keyboard[0][0].text, /Guruhga/);
+  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 10);
+});

@@ -144,6 +144,8 @@ const STREAM_EDIT_MS = 1500;
 const STREAM_FIRST_CHARS = 25;
 const DEFAULT_STICKER_SET = "UtyaDuck";
 const STICKER_EVERY_ANSWERS = 3;
+// Har nechanchi javob ostida taklif tugmasi chiqadi (navbat bilan: ulashish, guruhga qo'shish).
+const INVITE_EVERY_ANSWERS = 5;
 const STICKER_MARKER = /\[\[STICKER:([^\]]*)\]\]/;
 const stickerKey = (emoji) => String(emoji || "").replace(/\uFE0F/g, "").trim();
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
@@ -471,6 +473,24 @@ function registerAiChat(bot, {
     link_preview_options: { is_disabled: true },
     ...(reply_markup ? { reply_markup } : {}),
   });
+
+  const shareUrl = `https://t.me/share/url?${new URLSearchParams({
+    url: botUrl,
+    text: "🤖 Savollarga javob beradigan va rasm yasaydigan sun'iy intellekt boti. Sinab ko'ring!",
+  }).toString().replace(/\+/g, "%20")}`;
+
+  /** step — foydalanuvchining nechanchi javobi. Tugma faqat shaxsiy chatda, har 5-javobda chiqadi. */
+  function inviteMarkup(ctx, step) {
+    if (ctx.chat.type !== "private" || step % INVITE_EVERY_ANSWERS !== 0) return null;
+    const button = (step / INVITE_EVERY_ANSWERS) % 2 === 1
+      ? { text: "📤 Do'stlarga ulashish", url: shareUrl, style: "primary" }
+      : { text: "👥 Guruhga qo'shish", url: `${botUrl}?startgroup=ai`, style: "success" };
+    return { inline_keyboard: [[button]] };
+  }
+  const nextInviteStep = (user) => (Number(user?.inviteStep) || 0) + 1;
+  /** Rasm yuborilayotganda navbat raqami; o'qib bo'lmasa tugmasiz yuboriladi. */
+  const loadInviteStep = (ctx) => AiUsers.findOne({ _id: ctx.from.id }).then(nextInviteStep, () => 1);
+  const countInvite = (ctx) => (ctx.chat.type === "private" ? { $inc: { inviteStep: 1 } } : {});
 
   const imageAccounts = createImageAccounts({
     AiSettings, encryptSecret, decryptSecret, fetchImpl, username: doc.username, today: tashkentDay,
@@ -960,8 +980,16 @@ function registerAiChat(bot, {
     }
   }
 
-  async function sendAnswer(chatId, text, options = {}) {
-    for (const chunk of splitMessage(text)) await sendChunk(chatId, chunk, options);
+  /** markup faqat oxirgi bo'lak ostida chiqadi. */
+  async function sendAnswer(chatId, text, options = {}, markup = null) {
+    await sendChunks(chatId, splitMessage(text), options, markup);
+  }
+
+  async function sendChunks(chatId, chunks, options = {}, markup = null) {
+    for (const [index, chunk] of chunks.entries()) {
+      const isLast = index === chunks.length - 1;
+      await sendChunk(chatId, chunk, isLast && markup ? { ...options, reply_markup: markup } : options);
+    }
   }
 
   async function sendChunk(chatId, chunk, options = {}) {
@@ -1014,20 +1042,20 @@ function registerAiChat(bot, {
           running = running.then(show);
         }, Math.max(0, nextAt - Date.now()));
       },
-      async finish(text) {
+      async finish(text, markup = null) {
         await close();
-        if (!messageId) return sendAnswer(chatId, text);
+        if (!messageId) return sendAnswer(chatId, text, {}, markup);
         const [first, ...rest] = splitMessage(text);
         try {
-          await bot.editMessageText(chatId, messageId, markdownToHtml(first), html());
+          await bot.editMessageText(chatId, messageId, markdownToHtml(first), html(rest.length ? null : markup));
         } catch (error) {
           if (!/not modified/i.test(error.message)) {
             // Tahrirlab bo'lmadi: chala xabar o'rniga javob yangidan yuboriladi.
             await deleteMessage();
-            return sendAnswer(chatId, text);
+            return sendAnswer(chatId, text, {}, markup);
           }
         }
-        for (const chunk of rest) await sendChunk(chatId, chunk);
+        await sendChunks(chatId, rest, {}, markup);
       },
       async discard() {
         await close();
@@ -1262,7 +1290,7 @@ function registerAiChat(bot, {
       // Telegram bo'sh xabarni rad etadi.
       if (!answerText) answerText = memoryChanged ? "🧠 Xotira yangilandi." : "🤔 Javob tayyorlab bo'lmadi, savolni boshqacha yozib ko'ring.";
       if (inGroup) await sendAnswer(ctx.chat.id, answerText, ctx.sendOptions);
-      else await live.finish(answerText);
+      else await live.finish(answerText, inviteMarkup(ctx, nextInviteStep(user)));
       answersSinceSticker.set(userId, sinceSticker + 1);
       const stickerSent = stickerAllowed && stickerEmoji
         ? sendSticker(ctx.chat.id, userId, stickers, stickerEmoji)
@@ -1284,7 +1312,7 @@ function registerAiChat(bot, {
             username: ctx.from.username || null,
             lastAt: new Date(),
           },
-          $inc: { total: 1, tokens: result.tokens },
+          $inc: { total: 1, tokens: result.tokens, ...countInvite(ctx).$inc },
           // Faqat guruhda yozgan odam botga hali kirmagan: yangi foydalanuvchi deb /start da yoziladi.
           ...(inGroup ? {} : { $setOnInsert: { firstAt: new Date() } }),
         },
@@ -2808,6 +2836,7 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const used = await checkImageLimit(ctx, settings, today);
     if (used === null || !(await takeGroupUse(ctx))) return;
+    const inviteStep = loadInviteStep(ctx);
     const startedAt = Date.now();
     const queryReady = readyQuery || translateImagePrompt(request, subject, IMAGE_QUERY_TRANSLATOR);
     const progressMessage = await ctx.reply("🔎 Rasm qidirilmoqda...");
@@ -2836,10 +2865,12 @@ function registerAiChat(bot, {
       const source = /^https:\/\//.test(found.pageUrl)
         ? `<a href="${esc(found.pageUrl).replace(/"/g, "&quot;")}">Manba</a>`
         : "Manba";
+      const invite = inviteMarkup(ctx, await inviteStep);
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🔎 <b>${esc(found.title.slice(0, 200))}</b>\n${source}${found.credit ? `: ${esc(found.credit)}` : ""}${imageCredit("topdi")}`,
         parse_mode: "HTML",
         ...ctx.sendOptions,
+        ...(invite ? { reply_markup: invite } : {}),
       });
       console.log(
         `@${doc.username} rasm qidirish vaqti: so'z ${queryAt - startedAt} ms, qidirish ${foundAt - queryAt - pickMs} ms, ` +
@@ -2848,7 +2879,7 @@ function registerAiChat(bot, {
       await closeProgress();
       await AiUsers.updateOne(
         { _id: ctx.from.id },
-        { $set: { imageDay: today, imageCount: used + 1 } },
+        { $set: { imageDay: today, imageCount: used + 1 }, ...countInvite(ctx) },
         { upsert: true },
       );
     } catch (error) {
@@ -2900,6 +2931,7 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const imageDay = await checkImageLimit(ctx, settings, today);
     if (imageDay === null) return;
+    const inviteStep = loadInviteStep(ctx);
     const generationStartedAt = Date.now();
     const promptReady = englishPrompt || translateImagePrompt(request, subject);
     const progressMessage = await ctx.reply("🎨 Rasm yaratilmoqda...\n0%");
@@ -2922,10 +2954,12 @@ function registerAiChat(bot, {
       clearInterval(progressTimer);
       image = await resizeGeneratedImage(image, requestedSize);
       const convertedAt = Date.now();
+      const invite = inviteMarkup(ctx, await inviteStep);
       await bot.sendPhoto(ctx.chat.id, image, "rasm.jpg", {
         caption: `🎨 <b>Rasm tayyor</b>${requestedSize ? ` (${requestedSize.width}×${requestedSize.height})` : ""}\n${esc(request.slice(0, 500))}${imageCredit("yasadi")}`,
         parse_mode: "HTML",
         ...ctx.sendOptions,
+        ...(invite ? { reply_markup: invite } : {}),
       });
       console.log(
         `@${doc.username} rasm vaqti: tayyorlov ${promptAt - generationStartedAt} ms, yasash ${createdAt - promptAt} ms, ` +
@@ -2934,7 +2968,7 @@ function registerAiChat(bot, {
       await bot.api("deleteMessage", { chat_id: ctx.chat.id, message_id: progressMessage.message_id }).catch(() => {});
       await AiUsers.updateOne(
         { _id: ctx.from.id },
-        { $set: { imageDay: today, imageCount: imageDay + 1 } },
+        { $set: { imageDay: today, imageCount: imageDay + 1 }, ...countInvite(ctx) },
         { upsert: true },
       );
     } catch (error) {
