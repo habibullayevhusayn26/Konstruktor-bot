@@ -779,7 +779,7 @@ test("AI memory can list and delete entries with natural text", async () => {
   assert.deepEqual(user.memory, ["men Toshkentda yashayman"]);
 });
 
-test("token panel shows bot-limit usage percent and cooldown countdown", async () => {
+test("token panel shows today's usage and cooldown countdown", async () => {
   const h = setup();
   await addKeys(h, GOOD_KEY);
   await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 10 } }, { upsert: true });
@@ -792,8 +792,8 @@ test("token panel shows bot-limit usage percent and cooldown countdown", async (
   await h.press(OWNER, `aik:k:${key._id}`);
   const panelText = h.calls.filter((c) => c.method === "editMessageText").at(-1)?.payload.text
     || h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text;
-  assert.match(panelText || "", /40%/);
-  assert.match(panelText || "", /Limit ochilishi/);
+  assert.match(panelText || "", /Bugun: <b>4<\/b> so'rov/);
+  assert.match(panelText || "", /Yana ishlaydi: <b>1 daqiqa \d+ soniya/);
 });
 
 test("questions containing 'saqlash' or device memory are answered, not stored", async () => {
@@ -1143,4 +1143,39 @@ test("ChatGPT logo search uses the official current logo and drops the word 'log
   urls.length = 0;
   await findImage(fetchImpl, "white horse", () => null);
   assert.equal(urls.some((url) => url.includes("wikidata.org")), false);
+});
+
+test("token list shows usage order, clear statuses and a warning when nothing works", async () => {
+  const h = setup();
+  const panel = () => h.calls.filter((c) => c.method === "editMessageText").at(-1).payload;
+  await h.press(OWNER, "aik:keys:0");
+  assert.match(panel().text, /Hali token qo'shilmagan/);
+  await addKeys(h, `${GOOD_KEY}\n${SECOND_KEY}`);
+  const [first, second] = [...h.db.AiKeys.docs.values()];
+  await h.db.AiKeys.updateOne({ _id: first._id }, { $set: { priority: 2 } });
+  await h.db.AiKeys.updateOne({ _id: second._id }, {
+    $set: { priority: 1, active: false, disabledReason: "API key not valid. Please pass a valid API key." },
+  });
+  await h.press(OWNER, "aik:keys:0");
+  assert.match(panel().text, /1\.<\/b> 🔴[\s\S]*2\.<\/b> 🟢/);
+  assert.doesNotMatch(panel().text, /ishlaydigan token yo'q/);
+
+  await h.press(OWNER, `aik:k:${second._id}`);
+  assert.match(panel().text, /Google bu tokenni yaroqsiz deb topdi/);
+  assert.doesNotMatch(panel().text, /API key not valid/);
+
+  await h.press(OWNER, `aik:del:${first._id}`);
+  assert.match(panel().text, /oxirgi yoqilgan token/);
+  await h.press(OWNER, `aik:off:${first._id}`);
+  assert.match(panel().text, /Yoqish/);
+  await h.press(OWNER, "aik:keys:0");
+  assert.match(panel().text, /ishlaydigan token yo'q/);
+});
+
+test("cancelling token input returns to the list and later text is not treated as a token", async () => {
+  const h = setup();
+  await h.press(OWNER, "aik:add");
+  await h.press(OWNER, "aik:keys:0");
+  await h.say(OWNER, GOOD_KEY);
+  assert.equal(h.db.AiKeys.docs.size, 0);
 });

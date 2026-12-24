@@ -4,8 +4,8 @@
  * AI Chat bot: foydalanuvchilar Google Gemini bilan suhbatlashadi.
  *
  * Gemini API tokenlari .env orqali emas, bot egasining admin paneli orqali
- * qo'shiladi (cheksiz). Tokenlar shifrlangan holda saqlanadi va navbat bilan
- * (round-robin) ishlatiladi: limiti tugagan token vaqtincha chetga olinadi,
+ * qo'shiladi (cheksiz). Tokenlar shifrlangan holda saqlanadi va ro'yxatdagi
+ * tartibda ishlatiladi: limiti tugagan token vaqtincha chetga olinadi,
  * yaroqsiz token avtomatik o'chiriladi va bot egasiga xabar beriladi.
  */
 
@@ -69,6 +69,7 @@ const SERVER_ERROR_COOLDOWN_MS = 15_000;
 const MAX_KEY_ATTEMPTS = 5;
 const TELEGRAM_CHUNK = 3900;
 const KEYS_PAGE_SIZE = 8;
+const ADMIN_PAUSED = "Admin tomonidan o'chirildi";
 const MIN_IMAGE_SIZE = 64;
 const MAX_IMAGE_SIZE = 4096;
 const DEFAULT_API_DAILY_LIMIT = 200;
@@ -439,19 +440,22 @@ function registerAiChat(bot, {
     return { status: "added", mask: maskKey(key) };
   }
 
+  /** Tokenlar ishlatiladigan tartib; admin ro'yxati ham shu tartibda chiqadi. */
+  function compareKeys(left, right) {
+    const leftPriority = Number(left.priority) || Number.MAX_SAFE_INTEGER;
+    const rightPriority = Number(right.priority) || Number.MAX_SAFE_INTEGER;
+    if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+    const addedOrder = new Date(left.addedAt || 0) - new Date(right.addedAt || 0);
+    if (addedOrder !== 0) return addedOrder;
+    return String(left._id).localeCompare(String(right._id));
+  }
+
   async function usableKeys() {
     const now = Date.now();
     const keys = await AiKeys.find({ active: true }).toArray();
     return keys
       .filter((key) => !key.cooldownUntil || new Date(key.cooldownUntil).getTime() <= now)
-      .sort((left, right) => {
-        const leftPriority = Number(left.priority) || Number.MAX_SAFE_INTEGER;
-        const rightPriority = Number(right.priority) || Number.MAX_SAFE_INTEGER;
-        if (leftPriority !== rightPriority) return leftPriority - rightPriority;
-        const addedOrder = new Date(left.addedAt || 0) - new Date(right.addedAt || 0);
-        if (addedOrder !== 0) return addedOrder;
-        return String(left._id).localeCompare(String(right._id));
-      });
+      .sort(compareKeys);
   }
 
   /** Gemini'ga so'rov: tokenlarni navbat bilan sinab chiqadi. */
@@ -1154,7 +1158,7 @@ function registerAiChat(bot, {
     const day = (await AiSettings.findOne({ _id: `day:${tashkentDay()}` })) || {};
     const text =
       "🤖 <b>AI Chat sozlamalari</b>\n\n" +
-      `🔑 API tokenlar: <b>${keys.length}</b> (faol ${active}${cooling ? `, kutishda ${cooling}` : ""}, o'chgan ${keys.length - active})\n` +
+      `🔑 API tokenlar: <b>${keys.length}</b> (🟢 ${active - cooling} ⏳ ${cooling} 🔴 ${keys.length - active})\n` +
       `🧠 Model: <code>${esc(settings.model)}</code>\n` +
       `📏 Kunlik limit: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta so'rov` : "cheksiz"}</b>\n` +
       `🎨 Rasm kunlik limiti: <b>${settings.imageDailyLimit ? `${settings.imageDailyLimit} ta rasm` : "cheksiz"}</b>\n` +
@@ -1180,7 +1184,7 @@ function registerAiChat(bot, {
             { text: "📊 AI statistika", callback_data: "aik:stats" },
           ],
           [{ text: "🔐 API foydalanuvchi kvotasi", callback_data: "aik:apiquota" }],
-          [{ text: "🎨 Cloudflare rasm so'lamlari", callback_data: "aik:cf" }],
+          [{ text: "🎨 Cloudflare rasm sozlamalari", callback_data: "aik:cf" }],
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
       },
@@ -1330,70 +1334,154 @@ function registerAiChat(bot, {
     );
   }
 
+  const secondsLeft = (key) =>
+    Math.max(0, Math.ceil((new Date(key.cooldownUntil || 0).getTime() - Date.now()) / 1000));
+  const usedToday = (key) => (key.usesDay === tashkentDay() ? Number(key.usesToday) || 0 : 0);
+  const duration = (seconds) => seconds >= 3600
+    ? `${Math.floor(seconds / 3600)} soat ${Math.floor(seconds % 3600 / 60)} daqiqa`
+    : seconds >= 60 ? `${Math.floor(seconds / 60)} daqiqa ${seconds % 60} soniya` : `${seconds} soniya`;
+  const shortDate = (value) => new Intl.DateTimeFormat("ru-RU", {
+    timeZone: "Asia/Tashkent", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(value));
+
   function keyStatus(key) {
-    if (!key.active) return "🔴";
-    if (key.cooldownUntil && new Date(key.cooldownUntil).getTime() > Date.now()) return "⏳";
-    return "🟢";
+    if (!key.active) return { icon: "🔴", label: "o'chiq" };
+    if (secondsLeft(key)) {
+      return { icon: "⏳", label: key.lastError === "Limit tugadi" ? "limiti tugagan" : "vaqtincha kutmoqda" };
+    }
+    return { icon: "🟢", label: "ishlayapti" };
   }
 
-  async function keysPanel(page) {
-    const keys = await AiKeys.find({}).sort({ addedAt: 1 }).toArray();
-    const pages = Math.max(1, Math.ceil(keys.length / KEYS_PAGE_SIZE));
+  /** Google'ning inglizcha xatosini egasiga tushunarli qilib beradi. */
+  function keyProblem(text) {
+    const source = String(text || "");
+    if (/not valid|API_KEY_INVALID|expired|UNAUTHENTICATED|Yaroqsiz/i.test(source)) return "Google bu tokenni yaroqsiz deb topdi";
+    if (/permission|denied|blocked|suspended|leaked/i.test(source)) return "Google bu tokenga ruxsat bermayapti";
+    if (/quota|exhausted|Limit tugadi/i.test(source)) return "Google limiti tugagan";
+    if (/Tarmoq xatosi|overloaded|unavailable|high demand|internal|HTTP 5\d\d/i.test(source)) return "Google serveri vaqtincha javob bermadi";
+    return source;
+  }
+
+  async function sortedKeys() {
+    return (await AiKeys.find({}).toArray()).sort(compareKeys);
+  }
+
+  async function keysPanel(page = 0) {
+    const keys = await sortedKeys();
+    if (!keys.length) {
+      return {
+        text:
+          "🔑 <b>Gemini API tokenlar</b>\n\n" +
+          "Hali token qo'shilmagan, shuning uchun bot javob bera olmaydi.\n\n" +
+          "Token — Google Gemini'dan foydalanish kaliti, uni bepul olish mumkin. Boshlash uchun «➕ Token qo'shish» ni bosing.",
+        markup: {
+          inline_keyboard: [
+            [{ text: "➕ Token qo'shish", callback_data: "aik:add" }],
+            [{ text: "⬅️ AI sozlamalari", callback_data: "aik:home" }],
+          ],
+        },
+      };
+    }
+    const pages = Math.ceil(keys.length / KEYS_PAGE_SIZE);
     page = Math.min(Math.max(0, page), pages - 1);
-    const list = keys.slice(page * KEYS_PAGE_SIZE, (page + 1) * KEYS_PAGE_SIZE);
-    const rows = list.map((key) => [{
-      text: `${keyStatus(key)} ${key.mask} · ${key.uses || 0} so'rov`,
-      callback_data: `aik:k:${key._id}`,
-    }]);
+    const start = page * KEYS_PAGE_SIZE;
+    const list = keys.slice(start, start + KEYS_PAGE_SIZE);
+    const count = (icon) => keys.filter((key) => keyStatus(key).icon === icon).length;
+    const working = count("🟢");
+    const lines = list.map((key, index) => {
+      const status = keyStatus(key);
+      const detail = status.icon === "⏳" ? `, ${duration(secondsLeft(key))} qoldi` : "";
+      return `<b>${start + index + 1}.</b> ${status.icon} <code>${esc(key.mask)}</code>\n     ${status.label}${detail} · bugun ${usedToday(key)} so'rov`;
+    });
+    const rows = [];
+    for (let index = 0; index < list.length; index += 2) {
+      rows.push(list.slice(index, index + 2).map((key, offset) => ({
+        text: `${start + index + offset + 1}. ${keyStatus(key).icon} …${key.mask.slice(-4)}`,
+        callback_data: `aik:k:${key._id}`,
+      })));
+    }
     if (pages > 1) {
       rows.push([
-        ...(page > 0 ? [{ text: "◀️", callback_data: `aik:keys:${page - 1}` }] : []),
-        { text: `${page + 1}/${pages}`, callback_data: `aik:keys:${page}` },
-        ...(page < pages - 1 ? [{ text: "▶️", callback_data: `aik:keys:${page + 1}` }] : []),
+        ...(page > 0 ? [{ text: "◀️ Oldingi", callback_data: `aik:keys:${page - 1}` }] : []),
+        ...(page < pages - 1 ? [{ text: "Keyingi ▶️", callback_data: `aik:keys:${page + 1}` }] : []),
       ]);
     }
-    rows.push([{ text: "➕ Token qo'shish", callback_data: "aik:add" }]);
-    rows.push([{ text: "⬅️ Orqaga", callback_data: "aik:home" }]);
+    rows.push([
+      { text: "➕ Token qo'shish", callback_data: "aik:add" },
+      { text: "🔄 Yangilash", callback_data: `aik:keys:${page}` },
+    ]);
+    rows.push([{ text: "⬅️ AI sozlamalari", callback_data: "aik:home" }]);
     return {
-      text: keys.length
-        ? `🔑 <b>Gemini API tokenlar: ${keys.length}</b>\n\n🟢 faol · ⏳ limit tugagan, kutishda · 🔴 o'chirilgan\n\nBoshqarish uchun tokenni tanlang.`
-        : "🔑 Hali API token qo'shilmagan.\n\nGemini API tokenini https://aistudio.google.com/apikey sahifasidan oling.",
+      text:
+        "🔑 <b>Gemini API tokenlar</b>\n\n" +
+        `Jami: <b>${keys.length}</b>  |  🟢 ishlayapti: <b>${working}</b>  |  ⏳ kutmoqda: <b>${count("⏳")}</b>  |  🔴 o'chiq: <b>${count("🔴")}</b>\n` +
+        `Bugungi so'rovlar: <b>${keys.reduce((sum, key) => sum + usedToday(key), 0)}</b>\n\n` +
+        (working ? "" : "⚠️ <b>Hozir ishlaydigan token yo'q</b> — bot javob bera olmaydi. Yangi token qo'shing yoki o'chiq tokenni yoqing.\n\n") +
+        `${lines.join("\n")}\n\n` +
+        (pages > 1 ? `Sahifa: ${page + 1}/${pages}\n` : "") +
+        "ℹ️ Bot birinchi ishlaydigan tokendan foydalanadi. Uning limiti tugasa, o'zi keyingisiga o'tadi.\n" +
+        "Batafsil ko'rish uchun tokenni tanlang 👇",
       markup: { inline_keyboard: rows },
     };
   }
 
   async function keyPanel(id) {
-    const key = await AiKeys.findOne({ _id: id });
-    if (!key) return keysPanel(0);
-    const cooling = key.cooldownUntil && new Date(key.cooldownUntil).getTime() > Date.now();
-    const settings = await getSettings();
-    const todayUses = key.usesDay === tashkentDay() ? (Number(key.usesToday) || 0) : 0;
-    const usagePercent = settings.dailyLimit > 0
-      ? Math.min(100, Math.round(todayUses / settings.dailyLimit * 100))
-      : null;
-    const cooldownLeft = cooling ? Math.max(0, Math.ceil((new Date(key.cooldownUntil).getTime() - Date.now()) / 1000)) : 0;
-    const cooldownText = cooling
-      ? `${Math.floor(cooldownLeft / 60)} daqiqa ${cooldownLeft % 60} soniya`
-      : "limitda emas";
+    const keys = await sortedKeys();
+    const index = keys.findIndex((item) => item._id === id);
+    if (index < 0) return keysPanel(0);
+    const key = keys[index];
+    const status = keyStatus(key);
+    const lastUsed = new Date(key.lastUsedAt || 0).getTime();
+    const problem = !key.active
+      ? keyProblem(key.disabledReason)
+      : status.icon === "⏳" ? keyProblem(key.lastError) : "";
+    const advice = !key.active
+      ? key.disabledReason === ADMIN_PAUSED
+        ? "Qayta ishlatish uchun «▶️ Yoqish» ni bosing."
+        : "Bu tokenni o'chirib tashlab, o'rniga yangisini qo'shing."
+      : status.icon === "⏳" ? "Hech narsa qilish shart emas: vaqt tugagach token o'zi ishlay boshlaydi." : "";
     return {
       text:
-        `🔑 <b>Token</b> <code>${esc(key.mask)}</code>\n\n` +
-        `Holat: <b>${key.active ? (cooling ? "limit tugagan, kutishda" : "faol") : "o'chirilgan"}</b>\n` +
-        `So'rovlar: <b>${key.uses || 0}</b> (bugun ${todayUses}) · Xatolar: <b>${key.fails || 0}</b>\n` +
-        `Foydalanish: <b>${usagePercent === null ? "noma'lum (kunlik bot limiti o'rnatilmagan)" : `${usagePercent}% (${todayUses}/${settings.dailyLimit})`}</b>\n` +
-        `Limit ochilishi: <b>${cooldownText}</b>\n` +
-        (key.disabledReason ? `Sabab: ${esc(key.disabledReason)}\n` : "") +
-        (key.lastError ? `Oxirgi xato: ${esc(key.lastError)}\n` : "") +
-        `Qo'shilgan: ${new Date(key.addedAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })}`,
+        `🔑 <b>${index + 1}-token</b>  <code>${esc(key.mask)}</code>\n\n` +
+        `Holati: ${status.icon} <b>${status.label}</b>\n` +
+        (status.icon === "⏳" ? `Yana ishlaydi: <b>${duration(secondsLeft(key))}</b>dan keyin\n` : "") +
+        (problem ? `Sababi: ${esc(problem)}\n` : "") +
+        (advice ? `💡 ${advice}\n` : "") +
+        "\n📈 <b>Foydalanish</b>\n" +
+        `Bugun: <b>${usedToday(key)}</b> so'rov\n` +
+        `Jami: <b>${key.uses || 0}</b> so'rov, <b>${key.fails || 0}</b> xato\n` +
+        `Oxirgi marta: ${lastUsed > 0 ? shortDate(lastUsed) : "hali ishlatilmagan"}\n` +
+        `Qo'shilgan: ${shortDate(key.addedAt)}`,
       markup: {
         inline_keyboard: [
           [
             key.active
-              ? { text: "⏸ O'chirish", callback_data: `aik:off:${key._id}` }
-              : { text: "✅ Yoqish", callback_data: `aik:on:${key._id}` },
-            { text: "🗑 Tokenni o'chirish", callback_data: `aik:del:${key._id}` },
+              ? { text: "⏸ To'xtatib turish", callback_data: `aik:off:${key._id}` }
+              : { text: "▶️ Yoqish", callback_data: `aik:on:${key._id}` },
+            { text: "🔄 Yangilash", callback_data: `aik:k:${key._id}` },
           ],
-          [{ text: "⬅️ Orqaga", callback_data: "aik:keys:0" }],
+          [{ text: "🗑 Butunlay o'chirish", callback_data: `aik:del:${key._id}`, style: "danger" }],
+          [{ text: "⬅️ Tokenlar ro'yxati", callback_data: `aik:keys:${Math.floor(index / KEYS_PAGE_SIZE)}` }],
+        ],
+      },
+    };
+  }
+
+  /** O'chirishdan oldin qaysi token ekani va oqibati ko'rsatiladi. */
+  async function deleteKeyPanel(id) {
+    const keys = await sortedKeys();
+    const index = keys.findIndex((item) => item._id === id);
+    if (index < 0) return keysPanel(0);
+    const isLastActive = keys[index].active && !keys.some((key, other) => other !== index && key.active);
+    return {
+      text:
+        `🗑 <b>${index + 1}-token butunlay o'chirilsinmi?</b>\n<code>${esc(keys[index].mask)}</code>\n\n` +
+        (isLastActive ? "⚠️ Bu oxirgi yoqilgan token. O'chirsangiz, <b>bot javob bera olmay qoladi</b>.\n\n" : "") +
+        "Vaqtincha kerak bo'lmasa, o'chirish o'rniga «To'xtatib turish» mumkin.",
+      markup: {
+        inline_keyboard: [
+          [{ text: "🗑 Ha, o'chirish", callback_data: `aik:delok:${id}`, style: "danger" }],
+          [{ text: "⬅️ Yo'q, qaytish", callback_data: `aik:k:${id}` }],
         ],
       },
     };
@@ -1659,6 +1747,7 @@ function registerAiChat(bot, {
         await show(await aiPanel());
         return;
       case "keys":
+        states.delete(ctx.from.id);
         await ctx.answer();
         await show(await keysPanel(Number(arg) || 0));
         return;
@@ -1671,22 +1760,14 @@ function registerAiChat(bot, {
         await AiKeys.updateOne({ _id: arg }, {
           $set: action === "on"
             ? { active: true, disabledReason: null, cooldownUntil: null }
-            : { active: false, disabledReason: "Admin tomonidan o'chirildi" },
+            : { active: false, disabledReason: ADMIN_PAUSED },
         });
-        await ctx.answer({ text: action === "on" ? "Token yoqildi" : "Token o'chirildi" });
+        await ctx.answer({ text: action === "on" ? "Token yoqildi" : "Token to'xtatildi" });
         await show(await keyPanel(arg));
         return;
       case "del":
         await ctx.answer();
-        await show({
-          text: "❗ Bu token butunlay o'chirilsinmi?",
-          markup: {
-            inline_keyboard: [[
-              { text: "🗑 Ha, o'chirish", callback_data: `aik:delok:${arg}` },
-              { text: "⬅️ Yo'q", callback_data: `aik:k:${arg}` },
-            ]],
-          },
-        });
+        await show(await deleteKeyPanel(arg));
         return;
       case "delok":
         await AiKeys.deleteOne({ _id: arg });
@@ -1697,11 +1778,14 @@ function registerAiChat(bot, {
         await ctx.answer();
         states.set(ctx.from.id, { type: "keys" });
         await ctx.reply(
-          "🔑 <b>Gemini API token qo'shish</b>\n\n" +
-            "Tokenni https://aistudio.google.com/apikey sahifasidan oling va shu yerga yuboring.\n" +
-            "Bir xabarda bir nechta tokenni (har birini yangi qatorda) yuborish mumkin — soni cheklanmagan.\n\n" +
-            "Xavfsizlik uchun token yuborilgan xabar o'chiriladi.\nBekor qilish: /cancel",
-          html(),
+          "➕ <b>Gemini API token qo'shish</b>\n\n" +
+            "1. https://aistudio.google.com/apikey sahifasini oching va Google akkauntingiz bilan kiring.\n" +
+            "2. «Create API key» ni bosib, tokenni nusxalang.\n" +
+            "3. Tokenni shu yerga yuboring.\n\n" +
+            "📌 Bir nechta token bo'lsa, har birini yangi qatorda yuboring.\n" +
+            "💡 Bitta Google loyihasidagi tokenlarning limiti umumiy bo'ladi.\n" +
+            "🔒 Xavfsizlik uchun token yozilgan xabaringiz darhol o'chiriladi.",
+          html({ inline_keyboard: [[{ text: "❌ Bekor qilish", callback_data: "aik:keys:0" }]] }),
         );
         return;
       case "model": {
@@ -1869,14 +1953,16 @@ function registerAiChat(bot, {
       const results = [];
       for (const candidate of candidates) results.push(await addKey(candidate));
       const count = (status) => results.filter((result) => result.status === status).length;
+      const masks = (status) =>
+        results.filter((result) => result.status === status).map((result) => `<code>${esc(result.mask)}</code>`).join(", ");
       const lines = [
         `✅ Qo'shildi: <b>${count("added")}</b>`,
-        ...(count("duplicate") ? [`♻️ Avval qo'shilgan: ${count("duplicate")}`] : []),
-        ...(count("invalid") ? [`❌ Yaroqsiz: ${results.filter((r) => r.status === "invalid").map((r) => `<code>${esc(r.mask)}</code>`).join(", ")}`] : []),
-        ...(count("format") ? [`⚠️ Token emas: ${count("format")}`] : []),
+        ...(count("duplicate") ? [`♻️ Avvaldan bor: ${masks("duplicate")}`] : []),
+        ...(count("invalid") ? [`❌ Yaroqsiz: ${masks("invalid")}. Tokenni to'liq nusxalaganingizni tekshiring.`] : []),
+        ...(count("format") ? [`⚠️ Tokenga o'xshamaydi: ${count("format")} ta`] : []),
       ];
       const panel = await keysPanel(0);
-      await ctx.reply(`🔑 <b>Natija</b>\n\n${lines.join("\n")}`, html(panel.markup));
+      await ctx.reply(`${lines.join("\n")}\n\n${panel.text}`, html(panel.markup));
       return;
     }
     if (state.type === "prompt") {
