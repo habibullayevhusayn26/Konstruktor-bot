@@ -10,6 +10,7 @@
 const crypto = require("node:crypto");
 const { describe, minGapMinutes, nextRun, parseCron } = require("./cron-job/schedule");
 const { parseHeaders, parseTargetUrl, runRequest } = require("./cron-job/request");
+const { explain } = require("./cron-job/reasons");
 const { CRON_LOGO } = require("./premium-emojis");
 
 const TICK_MS = 15_000;
@@ -87,9 +88,17 @@ const jobStatus = (job) =>
     : !job.enabled
       ? job.autoDisabled ? "⏸ ko'p xato sabab to'xtatilgan" : "⏸ to'xtatilgan"
       : job.lastOk === false ? "🔴 xato bermoqda" : "🟢 faol";
-const resultLabel = (log) => (log.status ? `HTTP ${log.status}` : log.error || "xato");
+const resultLabel = (log) => (log.status
+  ? `HTTP ${log.status}${log.ok ? "" : ` (${explain(log).title})`}`
+  : log.error || "xato");
+/** Xato sababi va maslahat, HTML ko'rinishida. */
+const reasonText = (log) => {
+  const reason = explain(log);
+  if (!reason) return "";
+  return `⚠️ <b>Sabab:</b> ${esc(reason.title)}` + (reason.hint ? `\n💡 ${esc(reason.hint)}` : "");
+};
 const logLine = (log) =>
-  `${log.ok ? "✅" : "❌"} <code>${fmtDate(log.at).slice(5)}</code> · ${esc(short(resultLabel(log), 45))} · ${log.ms} ms` +
+  `${log.ok ? "✅" : "❌"} <code>${fmtDate(log.at).slice(5)}</code> · ${esc(short(resultLabel(log), 50))} · ${log.ms} ms` +
   (log.manual ? " · qo'lda" : "");
 
 function registerCronJob(bot, {
@@ -137,6 +146,8 @@ function registerCronJob(bot, {
       status: result.status,
       ms: result.ms,
       error: result.error,
+      code: result.code || null,
+      truncated: Boolean(result.truncated),
       body: String(result.body || "").replace(/[\u0000-\u0008\u000b-\u001f\u007f\ufffd]/g, "").slice(0, LOG_BODY_LENGTH),
       manual,
     };
@@ -166,13 +177,13 @@ function registerCronJob(bot, {
       await notify(
         job.userId,
         `⏸ <b>${esc(job.title)}</b> ketma-ket ${MAX_FAILURES} marta xato berdi va to'xtatildi.\n` +
-          `Oxirgi xato: ${esc(log.error)}\n\nMuammoni tuzatib, ishni qayta yoqing.`,
+          `Oxirgi xato: ${esc(resultLabel(log))}\n${reasonText(log)}\n\nMuammoni tuzatib, ishni qayta yoqing.`,
         { inline_keyboard: open },
       );
     } else if (job.notify !== false && failures === 1) {
       await notify(
         job.userId,
-        `🔴 <b>${esc(job.title)}</b> xato berdi\n${esc(log.error)} · ${log.ms} ms`,
+        `🔴 <b>${esc(job.title)}</b> xato berdi\n${esc(resultLabel(log))} · ${log.ms} ms\n\n${reasonText(log)}`,
         { inline_keyboard: open },
       );
     } else if (job.notify !== false && log.ok && job.failures > 0) {
@@ -190,7 +201,7 @@ function registerCronJob(bot, {
     try {
       if (job.headers) headers = JSON.parse(decryptSecret(job.headers));
     } catch {
-      return { ok: false, status: null, ms: 0, error: "Headerlarni o'qib bo'lmadi, qayta kiriting", body: "" };
+      return { ok: false, status: null, ms: 0, error: "Headerlar o'qilmadi", code: "headers", body: "" };
     }
     return request(
       { url: job.url, method: job.method, body: job.body, headers },
@@ -340,7 +351,7 @@ function registerCronJob(bot, {
         `📊 Jami: <b>${runs}</b>` +
         (runs ? ` · muvaffaqiyatli ${Math.floor(((job.successes || 0) / runs) * 100)}%` : "") +
         `\n⏱ Oxirgi: ${job.lastRunAt
-          ? `${job.lastOk ? "✅" : "❌"} ${fmtDate(job.lastRunAt)}\n${esc(resultLabel({ status: job.lastStatus, error: job.lastError }))} · ${job.lastMs} ms`
+          ? `${job.lastOk ? "✅" : "❌"} ${fmtDate(job.lastRunAt)}\n${esc(resultLabel({ ok: job.lastOk, status: job.lastStatus, error: job.lastError }))} · ${job.lastMs} ms`
           : "hali ishga tushmagan"}` +
         (upcoming.length
           ? `\n\n⏳ <b>Keyingi ishga tushishlar</b>\n${upcoming.map((at) => `<code>${fmtDate(at).slice(0, 16)}</code>`).join("\n")}`
@@ -415,7 +426,9 @@ function registerCronJob(bot, {
       `Natija: <b>${log.ok ? "✅ muvaffaqiyatli" : "❌ xato"}</b>\n` +
       `Javob kodi: <b>${log.status ?? "—"}</b>\n` +
       `⏱ Vaqt: <b>${log.ms} ms</b>` +
-      (log.error ? `\n⚠️ ${esc(log.error)}` : "") +
+      (log.error && !log.status ? `\n❗ ${esc(log.error)}` : "") +
+      (log.ok ? "" : `\n\n${reasonText(log)}`) +
+      (log.truncated ? "\n\nℹ️ Javob katta edi: faqat boshi o'qildi, qolgani yuklanmadi. Bu xato emas." : "") +
       (log.body ? `\n\n<b>Javob boshi:</b>\n<pre>${esc(log.body)}</pre>` : ""),
     rows: [[{ text: "⬅️ Loglar", callback_data: `cr:l:${job._id}:0` }]],
   });
@@ -727,7 +740,7 @@ function registerCronJob(bot, {
         return safeEdit(ctx, await schedulePage("new", new URL(url).hostname,
           result.ok
             ? `✅ <b>${result.status} OK</b> · ${result.ms} ms`
-            : `❌ <b>${esc(result.error)}</b> · ${result.ms} ms`));
+            : `❌ <b>${esc(resultLabel(result))}</b> · ${result.ms} ms\n${reasonText(result)}`));
       }
       case "sch":
         return show(await schedulePage(job._id, job.title));

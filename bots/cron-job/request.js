@@ -11,6 +11,7 @@ const dns = require("node:dns/promises");
 const http = require("node:http");
 const https = require("node:https");
 const net = require("node:net");
+const { errorCode, explain } = require("./reasons");
 
 const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
@@ -118,7 +119,7 @@ async function pickAddress(url, resolve) {
   const addresses = net.isIP(host) ? [host] : await resolve(host);
   if (!addresses.length) throw Object.assign(new Error("Domen topilmadi"), { code: "ENOTFOUND" });
   if (!addresses.every(isPublicAddress)) {
-    throw Object.assign(new Error("Ichki manzilga so'rov bloklandi"), { code: "EBLOCKED" });
+    throw Object.assign(new Error("Ichki manzilga so'rov bloklandi"), { code: "blocked" });
   }
   return addresses[0];
 }
@@ -153,6 +154,7 @@ function send(url, address, { method, body, headers, signal }) {
         resolve({
           status: response.statusCode,
           location: response.headers.location,
+          truncated: size > MAX_BODY_BYTES,
           body: Buffer.concat(chunks).subarray(0, MAX_BODY_BYTES).toString("utf8"),
         });
         response.destroy();
@@ -160,7 +162,7 @@ function send(url, address, { method, body, headers, signal }) {
       response.on("data", (chunk) => {
         chunks.push(chunk);
         size += chunk.length;
-        if (size >= MAX_BODY_BYTES) finish(); // qolgani yuklab olinmaydi
+        if (size > MAX_BODY_BYTES) finish(); // qolgani yuklab olinmaydi
       });
       response.on("end", finish);
       response.on("error", reject);
@@ -178,20 +180,9 @@ function isJson(body) {
   }
 }
 
-function describeError(error) {
-  const code = String(error.code || "");
-  if (["ENOTFOUND", "ENODATA"].includes(code)) return "Domen topilmadi";
-  if (code === "ECONNREFUSED") return "Server ulanishni rad etdi";
-  if (["ECONNRESET", "EPIPE"].includes(code)) return "Server ulanishni uzdi";
-  if (["EHOSTUNREACH", "ENETUNREACH"].includes(code)) return "Serverga yetib bo'lmadi";
-  if (code === "ETIMEDOUT" || code === "ETIMEOUT") return "Server javob bermadi";
-  if (/CERT|SSL|TLS|SELF_SIGNED|ISSUER|VERIFY/.test(code)) return "SSL sertifikat xatosi";
-  return String(error.message || "Noma'lum xato").slice(0, 150);
-}
-
 /**
  * So'rovni bajaradi va hech qachon xato otmaydi:
- * { ok, status, ms, error, body }. Butun ish (DNS, redirectlar) timeoutMs ichida.
+ * { ok, status, ms, error, code, body, truncated }. Butun ish (DNS, redirectlar) timeoutMs ichida.
  */
 async function runRequest({ url, method = "GET", body = "", headers = {} }, options = {}) {
   const { timeoutMs = TIMEOUT_MS, signal, resolve = resolveHost, transport = send } = options;
@@ -202,7 +193,10 @@ async function runRequest({ url, method = "GET", body = "", headers = {} }, opti
   let timer;
   const expired = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`${Math.round(timeoutMs / 1000)} soniyada javob kelmadi`));
+      reject(Object.assign(
+        new Error(`${Math.round(timeoutMs / 1000)} soniyada javob kelmadi`),
+        { code: "timeout" },
+      ));
       abort();
     }, timeoutMs);
     deadline.signal.addEventListener("abort", () => reject(new Error("To'xtatildi")), { once: true });
@@ -219,7 +213,7 @@ async function runRequest({ url, method = "GET", body = "", headers = {} }, opti
         method: currentMethod, body, headers: currentHeaders, signal: deadline.signal,
       });
       if (!REDIRECT_STATUSES.has(response.status) || !response.location) return response;
-      if (hop >= MAX_REDIRECTS) throw new Error("Redirectlar juda ko'p");
+      if (hop >= MAX_REDIRECTS) throw Object.assign(new Error("Redirectlar juda ko'p"), { code: "redirects" });
       const next = parseTargetUrl(new URL(response.location, target).href);
       // Maxfiy kalit (Authorization va h.k.) boshqa saytga o'tib ketmasligi kerak.
       if (next.origin !== target.origin) currentHeaders = {};
@@ -236,10 +230,23 @@ async function runRequest({ url, method = "GET", body = "", headers = {} }, opti
       status: response.status,
       ms: Date.now() - startedAt,
       error: ok ? null : `HTTP ${response.status}`,
+      code: null,
       body: response.body,
+      truncated: Boolean(response.truncated),
     };
   } catch (error) {
-    return { ok: false, status: null, ms: Date.now() - startedAt, error: describeError(error), body: "" };
+    const code = errorCode(error);
+    const message = String(error.message || "Noma'lum xato").slice(0, 150);
+    return {
+      ok: false,
+      status: null,
+      ms: Date.now() - startedAt,
+      // Vaqt tugaganda necha soniya kutilgani ham ko'rinadi.
+      error: code && code !== "timeout" ? explain({ code }).title : message,
+      code,
+      body: "",
+      truncated: false,
+    };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);

@@ -6,6 +6,7 @@ const { BotConstructor } = require("../bot-constructor");
 const registerCronJob = require("../bots/cron-job");
 const { registerAdminPanel } = require("../bots/admin-panel");
 const { describe, minGapMinutes, nextRun, parseCron } = require("../bots/cron-job/schedule");
+const { errorCode, explain } = require("../bots/cron-job/reasons");
 const { isPublicAddress, parseHeaders, parseTargetUrl, runRequest, send } = require("../bots/cron-job/request");
 const { BOT_TYPES } = require("../bots/generated-file");
 const { getBillingSettings } = require("../billing");
@@ -109,6 +110,7 @@ function setup() {
     return [...db.CronJobs.docs.values()].at(-1);
   };
   const runDue = async (job) => {
+    await new Promise((resolve) => setTimeout(resolve, 3)); // log kaliti uning vaqti (ms)
     db.CronJobs.docs.get(job._id).nextRunAt = new Date(Date.now() - 1000);
     await controls.processDue();
     await controls.idle();
@@ -201,10 +203,13 @@ test("requests are really sent, limited in size and time", async (t) => {
   assert.equal((await run("/move")).ok, true);
   assert.equal(seen.at(-1).url, "/final");
   assert.equal((await run("/bad")).error, "HTTP 503");
-  assert.ok((await run("/big")).body.length <= 2048);
+  const big = await run("/big");
+  assert.deepEqual([big.ok, big.truncated, big.body.length], [true, true, 2048]);
+  assert.equal(post.truncated, false);
   const slow = await run("/slow", {}, { timeoutMs: 150 });
   assert.equal(slow.ok, false);
   assert.match(slow.error, /javob kelmadi/);
+  assert.equal(slow.code, "timeout");
 });
 
 test("limiter never exceeds its concurrency", async () => {
@@ -354,7 +359,7 @@ test("a link can be tested before the job is saved", async () => {
   await s.press("cr:new", 701);
   await s.say("https://example.com", 701);
   await s.press("cr:test:new", 701);
-  assert.match(s.last("editMessageText").text, /❌ <b>HTTP 500<\/b> · 20 ms/);
+  assert.match(s.last("editMessageText").text, /❌ <b>HTTP 500 \(Server ichki xatosi\)<\/b> · 20 ms\n⚠️ <b>Sabab/);
 });
 
 test("headers are validated and never follow a redirect to another site", async () => {
@@ -388,6 +393,32 @@ test("job headers are stored encrypted, hidden, and sent with the chosen timeout
   await s.say("-");
   await s.runDue(job);
   assert.deepEqual(s.state.requests[1].headers, {});
+});
+
+test("logs explain why a run failed", async () => {
+  for (const [raw, code] of [["ENOTFOUND", "dns"], ["ECONNREFUSED", "refused"], ["CERT_HAS_EXPIRED", "ssl-expired"],
+    ["DEPTH_ZERO_SELF_SIGNED_CERT", "ssl-self"], ["EPROTO", "ssl"], ["HPE_INVALID_CONSTANT", "protocol"]]) {
+    assert.equal(errorCode({ code: raw }), code);
+    assert.ok(explain({ code }).hint);
+  }
+  assert.match(explain({ status: 418 }).title, /rad etildi/);
+  assert.equal(explain({ ok: true, status: 200 }), null);
+
+  const s = setup();
+  const job = await s.create();
+  s.state.result = { ...FAIL, status: 404, error: "HTTP 404" };
+  let saved = await s.runDue(job);
+  assert.match(s.last("sendMessage").text, /HTTP 404 \(Sahifa topilmadi\)[\s\S]*Sabab[\s\S]*Havolani tekshiring/);
+  await s.press(`cr:l:${job._id}:0`);
+  assert.match(s.last("editMessageText").text, /HTTP 404 \(Sahifa topilmadi\)/);
+  s.state.result = { ok: false, status: null, ms: 9, error: "10 soniyada javob kelmadi", code: "timeout", body: "" };
+  saved = await s.runDue(job);
+  await s.press(`cr:ld:${job._id}:${saved.logs.at(-1).at.getTime()}`);
+  assert.match(s.last("editMessageText").text, /10 soniyada javob kelmadi[\s\S]*Vaqt tugadi[\s\S]*30 soniya/);
+  s.state.result = { ...OK, truncated: true };
+  saved = await s.runDue(job);
+  await s.press(`cr:ld:${job._id}:${saved.logs.at(-1).at.getTime()}`);
+  assert.match(s.last("editMessageText").text, /faqat boshi o'qildi/);
 });
 
 test("bot logo replaces the clock in messages and the admin button", async () => {
