@@ -54,7 +54,9 @@ const FIND_IMAGE_RULE =
   "mashina, hayvon va hokazo), faqat bitta qator qaytar: [[FIND_IMAGE:short English search query]]. Boshqa hech narsa yozma.";
 const IMAGE_READY_RULE =
   "\n\nRasm yaratish qoidasi: foydalanuvchi rasm chizish yoki yaratishni so'rasa (imlo xatosi bilan, boshqa tilda yoki " +
-  "oldingi suhbatga ishora qilib yozgan bo'lsa ham), faqat bitta qator qaytar: [[IMAGE:short English description of the picture]]. " +
+  "oldingi suhbatga ishora qilib yozgan bo'lsa ham), faqat bitta qator qaytar: [[IMAGE:English description of the picture]]. " +
+  "Tavsifda so'ralgan narsani, joyni, yorug'likni va tabiiy tafsilotlarni 1-3 jumlada yoz; u haqiqiy fotosurat kabi bo'lsin. " +
+  "Multik, anime yoki chizma uslubini faqat foydalanuvchi o'zi so'rasa yoz. " +
   "Boshqa hech narsa yozma. Rasm haqidagi oddiy savollarga esa bu belgisiz, odatdagidek javob ber. " +
   "Hech qachon belgilardan (ASCII) rasm chizma va rasmni o'zing chizganingni aytma.";
 const IMAGE_OFF_RULE =
@@ -1274,8 +1276,11 @@ function registerAiChat(bot, {
     "for a text-to-image model. Rules: output only the prompt, one line, no quotes, no explanations. " +
     "Start with the main subject exactly as requested (e.g. 'ot' = horse, 'mushuk' = cat, 'it' = dog, " +
     "'qush' = bird, 'tog'' = mountain, 'dengiz' = sea, 'gul' = flower, 'mashina' = car). " +
-    "Then add the details the user mentioned (style, colors, background, mood). Then enrich the picture in 1-2 sentences with " +
-    "concrete quality details that fit it: lighting, composition, textures, and either photorealistic camera look or the requested art style. " +
+    "Then add the details the user mentioned (style, colors, background, mood). Then describe it in 1-3 sentences " +
+    "like a real photo taken by a photographer: a believable everyday setting, natural light and time of day, camera angle, true-to-life " +
+    "materials and textures; for people - natural skin with pores, ordinary faces, relaxed poses, realistic clothes. " +
+    "Never use words like cartoon, illustration, 3D, render, digital art, fantasy, perfect or masterpiece unless the user asked for that style. " +
+    "Only if the user asked for a cartoon, anime, drawing, logo or another art style, describe that style instead of a photo. " +
     "If the subject is a well-known logo, brand, landmark, car or animal breed, describe its real appearance " +
     "(exact shapes, colors, composition) so the picture resembles the original. " +
     "Never add people, rooms or objects the user did not ask for. Keep names, brands and abbreviations exactly. " +
@@ -1340,17 +1345,25 @@ function registerAiChat(bot, {
     return candidates.find(({ title }) => words.every((word) => title.toLowerCase().includes(word))) || null;
   }
 
-  async function refineImagePrompt(rawPrompt) {
+  // Foydalanuvchi o'zi so'ragan badiiy uslub; bo'lmasa rasm haqiqiy surat qilinadi.
+  const ART_STYLE =
+    /(?<![\p{L}\d])(?:multik|multfilm|mult\s|anime|manga|karikatura|chizma|illyustr|illustrat|akvarel|moybo['’ʻ]?yoq|qalam(?:da|\s+bilan)|piksel|pixel|3d|render|logo|logotip|ikonka|icon|emblema|gerb|stiker|sticker|vektor|vector|cartoon|sketch|drawing|painting|watercolou?r|disney|pixar|comic|komiks|мульт|аниме|рисунок|логотип)/iu;
+
+  function refineImagePrompt(rawPrompt, request = "") {
     const source = String(rawPrompt || "").trim();
-    if (!source) return source;
-    // Asosiy obyekt birinchi turadi: FLUX promptning boshiga ko'proq e'tibor beradi.
+    // Uslub faqat foydalanuvchi matnidan olinadi: AI o'zi qo'shgan "illustration" hisobga olinmaydi.
+    const isPhoto = !ART_STYLE.test(request);
+    // Asosiy obyekt boshida turadi: FLUX promptning boshiga ko'proq e'tibor beradi.
     return [
-      source,
-      "The main subject must be clearly visible and exactly what is described above.",
+      isPhoto ? `Real photograph: ${source}` : source,
+      ...(isPhoto ? [
+        "Authentic unretouched photo of a real scene, shot on a full-frame camera with a 35mm lens, natural available light, " +
+          "true-to-life colors, realistic proportions, natural skin and surface texture with small imperfections, " +
+          "believable background with natural depth of field, subtle film grain.",
+      ] : ["Clean, consistent, professionally finished artwork in the requested style."]),
+      "The main subject is clearly visible and exactly what is described above.",
       "Preserve exact named characters, objects, brands and abbreviations.",
-      "Do not invent or replace them with similar objects. No extra people or unrelated objects.",
-      "No text unless explicitly requested.",
-      "High detail, coherent anatomy, single main scene.",
+      "Do not invent or replace them with similar objects.",
     ].join("\n");
   }
 
@@ -2527,7 +2540,7 @@ function registerAiChat(bot, {
     }, 1500);
     try {
       const imagePrompt = englishPrompt || await translateImagePrompt(request, subject);
-      let image = await generateCloudflareImage(await refineImagePrompt(imagePrompt), requestedSize);
+      let image = await generateCloudflareImage(refineImagePrompt(imagePrompt, request), requestedSize);
       image = await resizeGeneratedImage(image, requestedSize);
       clearInterval(progressTimer);
       await bot.api("editMessageText", {
