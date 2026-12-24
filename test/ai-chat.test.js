@@ -2031,23 +2031,25 @@ test("invite button goes under the last part of a long answer, under images, and
   assert.equal((await h.db.AiUsers.findOne({ _id: USER })).inviteStep, 10);
 });
 
-test("an invited friend earns the inviter a bonus once, only after the first answer", async () => {
+test("every three invited friends raise the inviter's daily limits for good", async () => {
   const h = setup();
+  await enableCloudflare(h);
   await addKeys(h, GOOD_KEY);
   await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { dailyLimit: 1, imageDailyLimit: 1 } }, { upsert: true });
   await h.say(USER, "/start");
   await h.say(USER, "/taklif");
   const link = /<code>https:\/\/t\.me\/ai_bot\?start=(ref_\d+)<\/code>/.exec(h.calls.at(-1).payload.text);
   assert.equal(link[1], `ref_${USER}`);
-  const inviter = () => h.db.AiUsers.findOne({ _id: USER });
+  const count = async () => (await h.db.AiUsers.findOne({ _id: USER })).invitedCount;
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
 
   await h.say(701, "/start " + link[1]);
-  assert.equal((await inviter()).invitedCount, undefined, "opening the bot is not enough");
+  assert.equal(await count(), undefined, "opening the bot is not enough");
   await h.say(701, "salom");
   await h.say(701, "/start " + link[1]);
   await h.say(701, "yana salom");
-  assert.deepEqual([(await inviter()).invitedCount, (await inviter()).bonusRequests, (await inviter()).bonusImages], [1, 10, 2]);
-  assert.equal(h.calls.filter((c) => c.payload.chat_id === USER && /U701<\/b> sizning havolangiz/.test(c.payload.text || "")).length, 1);
+  assert.equal(await count(), 1);
+  assert.match(last().text, /U701<\/b> sizning havolangiz[\s\S]*Yana <b>2 ta do'st/);
 
   // O'zini, mavjud foydalanuvchini va noma'lum havolani taklif qilib bo'lmaydi.
   await h.say(702, "/start ref_702");
@@ -2055,19 +2057,32 @@ test("an invited friend earns the inviter a bonus once, only after the first ans
   await h.say(702, "/start " + link[1]);
   await h.say(703, "/start ref_999999");
   await h.say(703, "salom");
-  assert.equal((await inviter()).invitedCount, 1);
+  assert.equal(await count(), 1);
 
-  const lastText = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  await h.say(704, "/start " + link[1]);
+  await h.say(704, "salom");
   await h.say(USER, "birinchi");
-  assert.equal((await inviter()).bonusRequests, 10, "the daily limit is used first");
   await h.say(USER, "ikkinchi");
-  assert.equal((await inviter()).bonusRequests, 9);
-  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { bonusRequests: 0 } });
-  await h.say(USER, "uchinchi");
-  assert.match(lastText().text, /limit tugadi[\s\S]*Do'stingizni taklif qiling: har bir yangi do'st uchun \+10 ta so'rov va \+2 ta rasm/);
-  assert.ok(lastText().reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "invite:home"));
+  assert.match(last().text, /limit tugadi \(1 ta[\s\S]*3 ta do'stingizni taklif qiling: limitingiz har kuni \+10 ta so'rov va \+1 ta rasm ga oshadi/);
+  assert.ok(last().reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "invite:home"));
+
+  await h.say(705, "/start " + link[1]);
+  await h.say(705, "salom");
+  assert.match(last().text, /har kuni \+10 ta so'rov va \+1 ta rasm<\/b> ga oshdi/);
   await h.press(USER, "invite:home");
-  assert.match(lastText().text, /do'stlaringiz: <b>1<\/b>[\s\S]*0 ta so'rov, 2 ta rasm/);
+  assert.match(last().text, /do'stlaringiz: <b>3<\/b>[\s\S]*har kuni \+10 ta so'rov va \+1 ta rasm[\s\S]*<b>3 ta do'st/);
+  for (let n = 0; n < 10; n++) await h.say(USER, "savol");
+  assert.doesNotMatch(last().text, /limit tugadi/);
+  await h.say(USER, "savol");
+  assert.match(last().text, /limit tugadi \(11 ta/);
+  for (let n = 0; n < 3; n++) await h.say(USER, "ot rasmini chizib ber");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 2);
+  assert.match(last().text, /rasm limiti tugadi \(2 ta/);
+
+  // Ertasi kuni ham oshgan limit saqlanadi.
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { day: "2020-01-01" } });
+  await h.say(USER, "/limit");
+  assert.match(h.calls.filter((c) => c.method === "sendRichMessage").at(-1).payload.rich_message.html, /0 \/ 11/);
 });
 
 test("image bonus is spent only after the daily image limit", async () => {

@@ -146,10 +146,11 @@ const DEFAULT_STICKER_SET = "UtyaDuck";
 const STICKER_EVERY_ANSWERS = 3;
 // Har nechanchi javob ostida taklif tugmasi chiqadi (navbat bilan: ulashish, guruhga qo'shish).
 const INVITE_EVERY_ANSWERS = 5;
-// Taklif qilingan do'st botdan birinchi javobni olgach, taklif qilganga beriladigan bonus.
-// Bonus kunlik limit tugagandan keyin sarflanadi va kuymaydi.
+// Botdan birinchi javobini olgan har 3 ta do'st taklif qilganning kunlik limitini doimiy oshiradi.
+// (Eski qoidada berilgan bir martalik bonusRequests/bonusImages ham sarflanguncha ishlaydi.)
+const INVITE_FRIENDS_PER_BONUS = 3;
 const INVITE_BONUS_REQUESTS = 10;
-const INVITE_BONUS_IMAGES = 2;
+const INVITE_BONUS_IMAGES = 1;
 const STICKER_MARKER = /\[\[STICKER:([^\]]*)\]\]/;
 const stickerKey = (emoji) => String(emoji || "").replace(/\uFE0F/g, "").trim();
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
@@ -185,7 +186,10 @@ const PLUS_MULTIPLIER = 2;
 const money = (value) => String(value).replace(/\B(?=(\d{3})+$)/g, " ");
 const isPlus = (user) => new Date(user?.plusUntil || 0).getTime() > Date.now();
 /** 0 — cheksiz; Plus egalariga limit ikki baravar. */
-const userLimit = (limit, user) => (isPlus(user) ? limit * PLUS_MULTIPLIER : limit);
+const inviteLevel = (user) => Math.floor((Number(user?.invitedCount) || 0) / INVITE_FRIENDS_PER_BONUS);
+/** Kunlik limit: tarif va taklif qilingan do'stlar bilan. 0 — cheksiz. */
+const userLimit = (limit, user, inviteBonus) =>
+  (limit > 0 ? limit * (isPlus(user) ? PLUS_MULTIPLIER : 1) + inviteLevel(user) * inviteBonus : 0);
 const dayMonthYear = (date) =>
   new Intl.DateTimeFormat("ru-RU", { timeZone: "Asia/Tashkent", day: "2-digit", month: "2-digit", year: "numeric" }).format(date);
 const keyHash = (key) => crypto.createHash("sha256").update(key).digest("hex");
@@ -499,9 +503,9 @@ function registerAiChat(bot, {
   const inviteButton = { text: "🎁 Do'stlarni taklif qilish", callback_data: "invite:home", style: "success" };
 
   /** Limit qo'yilmagan bo'lsa bonusning ma'nosi yo'q, shuning uchun aytilmaydi. */
-  const inviteBonusText = (settings) => [
-    settings.dailyLimit > 0 && `+${INVITE_BONUS_REQUESTS} ta so'rov`,
-    settings.imageDailyLimit > 0 && `+${INVITE_BONUS_IMAGES} ta rasm`,
+  const inviteBonusText = (settings, level = 1) => [
+    settings.dailyLimit > 0 && `+${level * INVITE_BONUS_REQUESTS} ta so'rov`,
+    settings.imageDailyLimit > 0 && `+${level * INVITE_BONUS_IMAGES} ta rasm`,
   ].filter(Boolean).join(" va ");
   const bonusLeftText = (settings, user) => [
     settings.dailyLimit > 0 && `${Math.max(0, Number(user.bonusRequests) || 0)} ta so'rov`,
@@ -512,18 +516,24 @@ function registerAiChat(bot, {
     const [settings, stored] = await Promise.all([getSettings(), AiUsers.findOne({ _id: ctx.from.id })]);
     const user = stored || {};
     const bonus = inviteBonusText(settings);
+    const count = Number(user.invitedCount) || 0;
+    const level = inviteLevel(user);
+    const need = INVITE_FRIENDS_PER_BONUS - (count % INVITE_FRIENDS_PER_BONUS);
     await ctx.reply(
       "🎁 <b>Do'stlarni taklif qilish</b>\n\n" +
         "Shaxsiy havolangizni do'stlaringizga yuboring." +
-        (bonus ? ` Har bir yangi do'stingiz botga birinchi savolini bersa, sizga <b>${bonus}</b> bonus beriladi.` : "") +
+        (bonus ? ` Har ${INVITE_FRIENDS_PER_BONUS} ta yangi do'st uchun limitingiz <b>har kuni ${bonus}</b> ga oshadi. Do'stingiz botga birinchi savolini berganda hisoblanadi.` : "") +
         `\n\n🔗 Havolangiz:\n<code>${esc(inviteLink(ctx.from.id))}</code>\n\n` +
-        `👥 Taklif qilgan do'stlaringiz: <b>${Number(user.invitedCount) || 0}</b>` +
-        (bonus ? `\n🎁 Qolgan bonus: <b>${bonusLeftText(settings, user)}</b>\n\nBonus kunlik limitingiz tugagach ishlatiladi va kuymaydi.` : ""),
+        `👥 Taklif qilgan do'stlaringiz: <b>${count}</b>` +
+        (bonus
+          ? `\n🎁 Hozirgi bonusingiz: <b>${level ? `har kuni ${inviteBonusText(settings, level)}` : "hali yo'q"}</b>` +
+            `\n⏭ Keyingi bonusgacha: <b>${need} ta do'st</b>`
+          : ""),
       html({ inline_keyboard: [[{ text: "📤 Do'stlarga yuborish", url: shareUrl(ctx.from.id), style: "primary" }]] }),
     );
   }
 
-  /** Do'st botdan birinchi javobni olganda uni taklif qilgan odamga bir marta bonus beradi. */
+  /** Do'st botdan birinchi javobni olganda uni taklif qilgan odamga bir marta hisoblaydi. */
   async function rewardInviter(ctx) {
     if (ctx.chat.type !== "private") return;
     try {
@@ -534,14 +544,16 @@ function registerAiChat(bot, {
       );
       if (!claimed.matchedCount) return;
       const { invitedBy } = await AiUsers.findOne({ _id: userId });
-      await AiUsers.updateOne({ _id: invitedBy }, {
-        $inc: { invitedCount: 1, bonusRequests: INVITE_BONUS_REQUESTS, bonusImages: INVITE_BONUS_IMAGES },
-      });
+      await AiUsers.updateOne({ _id: invitedBy }, { $inc: { invitedCount: 1 } });
+      const count = Number((await AiUsers.findOne({ _id: invitedBy }))?.invitedCount) || 0;
+      const need = (INVITE_FRIENDS_PER_BONUS - (count % INVITE_FRIENDS_PER_BONUS)) % INVITE_FRIENDS_PER_BONUS;
       const bonus = inviteBonusText(await getSettings());
       await bot.sendMessage(
         invitedBy,
         `🎉 <b>${esc(ctx.from.first_name || "Do'stingiz")}</b> sizning havolangiz orqali botga qo'shildi!` +
-          (bonus ? `\n🎁 Sizga <b>${bonus}</b> bonus berildi.` : ""),
+          (!bonus ? "" : need
+            ? `\n👥 Yana <b>${need} ta do'st</b> taklif qilsangiz, limitingiz har kuni ${bonus} ga oshadi.`
+            : `\n🎁 Limitingiz endi <b>har kuni ${bonus}</b> ga oshdi!`),
         html(),
       );
     } catch (error) {
@@ -631,7 +643,7 @@ function registerAiChat(bot, {
     const rows = [...(offer ? [[button]] : []), ...(bonus ? [[inviteButton]] : [])];
     await ctx.reply(
       text + (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : "") +
-        (bonus ? `\n\n🎁 Do'stingizni taklif qiling: har bir yangi do'st uchun ${bonus}.` : ""),
+        (bonus ? `\n\n🎁 ${INVITE_FRIENDS_PER_BONUS} ta do'stingizni taklif qiling: limitingiz har kuni ${bonus} ga oshadi.` : ""),
       rows.length ? { reply_markup: { inline_keyboard: rows } } : {},
     );
   }
@@ -1179,7 +1191,7 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const user = storedUser || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
-    const dailyLimit = userLimit(settings.dailyLimit, user);
+    const dailyLimit = userLimit(settings.dailyLimit, user, INVITE_BONUS_REQUESTS);
     const overLimit = dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId;
     if (overLimit && !(user.bonusRequests > 0)) {
       await replyLimitReached(ctx, `🚫 Bugungi limit tugadi (${dailyLimit} ta so'rov). Ertaga yana yozing.`, user);
@@ -1976,13 +1988,13 @@ function registerAiChat(bot, {
     const [settings, stored] = await Promise.all([getSettings(), AiUsers.findOne({ _id: ctx.from.id })]);
     const user = stored || {};
     const today = tashkentDay();
-    const usage = (icon, label, limit, used) => {
-      const total = isOwner(ctx) ? 0 : userLimit(limit, user);
+    const usage = (icon, label, limit, used, inviteBonus) => {
+      const total = isOwner(ctx) ? 0 : userLimit(limit, user, inviteBonus);
       return { icon, label, used: total ? Math.min(used, total) : used, total, left: Math.max(0, total - used) };
     };
     const rows = [
-      usage("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0),
-      usage("🎨", "Rasmlar", settings.imageDailyLimit, user.imageDay === today ? Number(user.imageCount) || 0 : 0),
+      usage("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0, INVITE_BONUS_REQUESTS),
+      usage("🎨", "Rasmlar", settings.imageDailyLimit, user.imageDay === today ? Number(user.imageCount) || 0 : 0, INVITE_BONUS_IMAGES),
     ];
     const plan = isOwner(ctx)
       ? "👑 Bot egasi"
@@ -2898,7 +2910,7 @@ function registerAiChat(bot, {
   async function checkImageLimit(ctx, settings, today) {
     const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
     const used = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
-    const limit = userLimit(settings.imageDailyLimit, user);
+    const limit = userLimit(settings.imageDailyLimit, user, INVITE_BONUS_IMAGES);
     ctx.imageBonus = limit > 0 && used >= limit && ctx.from.id !== ownerId;
     if (ctx.imageBonus && !(user.bonusImages > 0)) {
       await replyLimitReached(ctx, `🚫 Bugungi rasm limiti tugadi (${limit} ta rasm). Ertaga yana urinib ko'ring.`, user);
