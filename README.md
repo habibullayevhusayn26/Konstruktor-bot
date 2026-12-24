@@ -34,13 +34,9 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
 - Rasm sarlavhasi tahrirlovchi: `images/uzum.png` shabloniga O'tkazildi yozuvi
   ostida beshta alohida yozuv so'raydi — `10 000 quti`, `Katta Mahsulot`,
   `1728`, `1:42` va `50`; tayyor rasmda tahrirlash tugmalari ham mavjud.
-- AI Chat bot: Telegramda Gemini bilan suhbatlashadi. Foydalanuvchi `/api`
-  orqali bitta shaxsiy Gemini-compatible API kalitini yaratib, keyin yangilashi
-  mumkin; kalit faqat yaratilganda ko'rsatiladi va yangilanganda eskisi bekor
-  bo'ladi. So'rovlar `POST /api/ai/<bot-id>/v1beta/models/<model>:generateContent`
-  manziliga `x-goog-api-key` sarlavhasi bilan yuboriladi. Standart kvota har bir
-  foydalanuvchiga kuniga 200 so'rov; bot egasi uni AI admin panelida foydalanuvchi
-  Telegram ID'si bo'yicha o'zgartirishi mumkin.
+- AI Chat bot: Telegramda Gemini bilan suhbatlashadi. Rasm yasaydi,
+  internetdan rasm va yangi ma'lumot topadi. Gemini tokenlari va limitlar bot
+  ichidagi AI admin panelida boshqariladi.
 - Zayavka bot: maxfiy va ommaviy kanal/guruhlarga kelgan qo'shilish so'rovlarini
   avtomatik (darhol yoki kechikish bilan) yoki admin panel orqali qo'lda qabul/rad
   qiladi. Bir nechta kanal ulash, har biriga alohida rejim, salom xabari,

@@ -24,25 +24,6 @@ function matches(doc, filter) {
   });
 }
 
-function evaluateExpression(expression, doc) {
-  if (typeof expression === "string" && expression.startsWith("$")) return doc[expression.slice(1)];
-  if (!expression || typeof expression !== "object") return expression;
-  if ("$cond" in expression) {
-    const [condition, whenTrue, whenFalse] = expression.$cond;
-    return evaluateExpression(condition, doc) ? evaluateExpression(whenTrue, doc) : evaluateExpression(whenFalse, doc);
-  }
-  if ("$eq" in expression) {
-    const [left, right] = expression.$eq;
-    return evaluateExpression(left, doc) === evaluateExpression(right, doc);
-  }
-  if ("$add" in expression) return expression.$add.reduce((sum, item) => sum + evaluateExpression(item, doc), 0);
-  if ("$ifNull" in expression) {
-    const [value, fallback] = expression.$ifNull;
-    return evaluateExpression(value, doc) ?? evaluateExpression(fallback, doc);
-  }
-  return expression;
-}
-
 function fakeCollection() {
   const docs = new Map();
   const list = (filter) => [...docs.values()].filter((d) => matches(d, filter));
@@ -84,14 +65,6 @@ function fakeCollection() {
         doc = { _id: filter._id, ...(update.$setOnInsert || {}) };
         docs.set(doc._id, doc);
       }
-      if (Array.isArray(update)) {
-        for (const stage of update) {
-          for (const [key, value] of Object.entries(stage.$set || {})) {
-            doc[key] = evaluateExpression(value, doc);
-          }
-        }
-        return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
-      }
       Object.assign(doc, update.$set || {});
       for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
       return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
@@ -111,7 +84,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = false, streaming = false, stickers = null } = {}) {
+function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -155,7 +128,6 @@ function setup({ gemini, cloudflare, web, publicApiBaseUrl = "", background = fa
     encryptSecret: encryptTestSecret,
     decryptSecret: decryptTestSecret,
     fetchImpl,
-    publicApiBaseUrl,
     background,
     streaming,
   });
@@ -175,49 +147,6 @@ async function addKeys(h, text) {
   await h.press(OWNER, "aik:add");
   await h.say(OWNER, text);
 }
-
-async function createUserApiKey(h) {
-  await h.say(USER, "/api");
-  await h.press(USER, "userapi:rotate");
-  const message = h.calls
-    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
-    .at(-1)?.payload.text || "";
-  const apiKey = message.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
-  assert.ok(apiKey, "user receives the newly created API key once");
-  return apiKey;
-}
-
-test("API settings hide the Render host and provide copy buttons for endpoint and key", async () => {
-  const h = setup({ publicApiBaseUrl: "https://konstruktor-bot.onrender.com" });
-  await h.say(USER, "/api");
-  const settings = h.calls
-    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
-    .at(-1).payload;
-  assert.doesNotMatch(settings.text, /onrender\.com/i);
-  const endpointButton = settings.reply_markup.inline_keyboard.flat()
-    .find((button) => button.copy_text?.text.includes("onrender.com"));
-  assert.equal(
-    endpointButton.copy_text.text,
-    "https://konstruktor-bot.onrender.com/api/ai/1/v1beta/models/gemini-3.5-flash-lite:generateContent",
-  );
-
-  await h.press(USER, "userapi:rotate");
-  const issued = h.calls
-    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
-    .at(-1).payload;
-  assert.doesNotMatch(issued.text, /onrender\.com/i);
-  assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.startsWith("kbai_")));
-  assert.ok(issued.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text.includes("onrender.com")));
-
-  await h.say(USER, "/api");
-  const reopened = h.calls
-    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
-    .at(-1).payload;
-  const key = issued.text.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
-  assert.match(reopened.text, new RegExp(`API kalit: <code>${key}</code>`));
-  assert.ok(reopened.reply_markup.inline_keyboard.flat().some((button) => button.copy_text?.text === key));
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiKeyEncrypted, encryptTestSecret(key));
-});
 
 test("ai-chat bot type is registered with a price", () => {
   assert.equal(BOT_TYPES["ai-chat"].module, "ai-chat");
@@ -670,75 +599,24 @@ test("image limit is separate and blocks image requests independently", async ()
   assert.match(h.calls.filter((c) => c.method === "sendMessage").at(-1)?.payload.text || "", /rasm limiti tugadi/);
 });
 
-test("user API key calls Gemini and rotating it immediately invalidates the previous key", async () => {
+test("the user API section is gone, also from welcome texts saved earlier", async () => {
   const h = setup();
-  await addKeys(h, GOOD_KEY);
-  const oldKey = await createUserApiKey(h);
-  const body = { contents: [{ role: "user", parts: [{ text: "Salom" }] }] };
-  const result = await h.controls.handleApiRequest({ apiKey: oldKey, model: "gemini-2.0-flash", body });
-  assert.equal(result.candidates[0].content.parts[0].text, "**Salom!** Qanday yordam bera olaman?");
-  assert.ok(h.requests.some((request) => request.url.includes("/models/gemini-2.0-flash:generateContent")));
-  assert.deepEqual(h.requests.filter((request) => request.url.includes("generateContent")).at(-1).body, body);
-  assert.equal(JSON.stringify(await h.db.AiUsers.findOne({ _id: USER })).includes(oldKey), false);
-
-  await h.press(USER, "userapi:rotate");
-  await h.press(USER, "userapi:confirm");
-  const newMessage = h.calls
-    .filter((call) => call.method === "sendMessage" && call.payload.chat_id === USER)
-    .at(-1)?.payload.text || "";
-  const newKey = newMessage.match(/API kalit: (kbai_[a-f0-9]{64})/)?.[1];
-  assert.ok(newKey && newKey !== oldKey);
-  await assert.rejects(
-    h.controls.handleApiRequest({ apiKey: oldKey, model: "gemini-2.0-flash", body }),
-    (error) => error.statusCode === 401,
-  );
-  await h.controls.handleApiRequest({ apiKey: newKey, model: "gemini-2.0-flash", body });
-});
-
-test("user API requests have a separate atomic daily quota", async () => {
-  const h = setup();
-  await addKeys(h, GOOD_KEY);
-  const apiKey = await createUserApiKey(h);
-  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { apiDailyLimit: 1 } });
-  const body = { contents: [{ role: "user", parts: [{ text: "API savol" }] }] };
-  await h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body });
-  await assert.rejects(
-    h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body }),
-    (error) => error.statusCode === 429 && error.apiStatus === "RESOURCE_EXHAUSTED",
-  );
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, 1);
-  await h.say(USER, "Oddiy chat limiti API limitidan alohida");
-  assert.ok(h.calls.some((call) => call.method === "sendMessage" && call.payload.chat_id === USER && /Salom/.test(call.payload.text)));
-});
-
-test("API rejects invalid keys and does not charge quota when provider keys are unavailable", async () => {
-  const h = setup();
-  const apiKey = await createUserApiKey(h);
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiDailyLimit, 200);
-  await assert.rejects(
-    h.controls.handleApiRequest({ apiKey: "kbai_invalid", model: "gemini-2.0-flash", body: {} }),
-    (error) => error.statusCode === 401,
-  );
-  await assert.rejects(
-    h.controls.handleApiRequest({
-      apiKey,
-      model: "gemini-2.0-flash",
-      body: { contents: [{ role: "user", parts: [{ text: "Test" }] }] },
-    }),
-    (error) => error.statusCode === 503,
-  );
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, undefined);
-});
-
-test("AI owner can set an individual API daily quota", async () => {
-  const h = setup();
-  await createUserApiKey(h);
-  await h.press(OWNER, "aik:apiquota");
-  await h.say(OWNER, String(USER));
-  await h.press(OWNER, `aik:apilimit:${USER}`);
-  await h.say(OWNER, "37");
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiDailyLimit, 37);
-  assert.ok(h.calls.some((call) => call.method === "sendMessage" && /37 ta qilib saqlandi/.test(call.payload.text)));
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text;
+  for (const command of ["/start", "/help"]) {
+    await h.say(USER, command);
+    assert.doesNotMatch(last(), /API/);
+  }
+  h.bot.config = { welcome: "👋 Salom!\n🔑 Shaxsiy API kaliti: /api\n🆕 Yangi suhbat: /new" };
+  await h.say(USER, "/start");
+  assert.equal(last(), "👋 Salom!\n🆕 Yangi suhbat: /new");
+  await h.press(OWNER, "aik:home");
+  const panel = h.calls.filter((c) => c.payload.reply_markup?.inline_keyboard).at(-1).payload;
+  assert.doesNotMatch(JSON.stringify(panel), /apiquota|kvotasi/);
+  assert.equal(h.controls.handleApiRequest, undefined);
+  const before = h.calls.length;
+  await h.say(USER, "/api");
+  assert.equal(h.requests.length, 0);
+  assert.doesNotMatch(JSON.stringify(h.calls.slice(before)), /kbai_|API kalit/);
 });
 
 test("xotira without text keeps normal AI chat available", async () => {
@@ -837,7 +715,7 @@ test("memory assistant numbers memories and never sends an empty answer", async 
 });
 
 test("changing facts are looked up on the web before answering", async () => {
-  const answers = ["[[SEARCH:PSG Champions League titles]]", "PSJ 2 marta yutgan: 2025 va 2026."];
+  const answers = ["[[SEARCH:PSG Champions League titles]]", "2026-12-24 holatiga ko'ra, pSJ 2 marta yutgan: 2025 va 2026."];
   const h = setup({
     gemini: () => jsonResponse(200, {
       candidates: [{ content: { parts: [{ text: answers.shift() }] } }], usageMetadata: { totalTokenCount: 10 },
@@ -851,7 +729,7 @@ test("changing facts are looked up on the web before answering", async () => {
   const [first, second] = h.requests.filter((r) => r.url.includes("generateContent")).map((r) => r.body);
   assert.match(first.systemInstruction.parts[0].text, /Bugungi sana: \d{4}-\d\d-\d\d/);
   assert.match(first.contents.at(-1).parts[0].text, /avval \[\[SEARCH/);
-  assert.match(second.systemInstruction.parts[0].text, /Bugungi sana: \d{4}[\s\S]*bugungi sana holatiga ko'ra/);
+  assert.match(second.systemInstruction.parts[0].text, /Bugungi sana: \d{4}[\s\S]*holatiga ko'ra» deb yozma/);
   assert.match(second.contents.at(-1).parts[0].text, /PSG won their second title\.[\s\S]*2026-05-30: PSG win again & celebrate/);
   assert.doesNotMatch(second.contents.at(-1).parts[0].text, /Eslatma/);
   const sent = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER);
@@ -897,17 +775,6 @@ test("system prompt panel reports standart / maxsus / o'chirilgan correctly", as
   const prompt = h.requests.filter((r) => r.url.includes("generateContent")).at(-1).body.systemInstruction.parts[0].text;
   assert.doesNotMatch(prompt, /Sen foydali, aniq/);
   assert.match(prompt, /Doimiy qoidalar/);
-});
-
-test("API quota is refunded when every provider key fails", async () => {
-  const h = setup({ gemini: () => jsonResponse(500, { error: { message: "server down" } }) });
-  await addKeys(h, GOOD_KEY);
-  const apiKey = await createUserApiKey(h);
-  await assert.rejects(
-    h.controls.handleApiRequest({ apiKey, model: "gemini-2.0-flash", body: { contents: [] } }),
-    (error) => error.statusCode === 503,
-  );
-  assert.equal((await h.db.AiUsers.findOne({ _id: USER })).apiTodayCount, 0);
 });
 
 test("image-like text goes to normal chat when Cloudflare is not configured", async () => {

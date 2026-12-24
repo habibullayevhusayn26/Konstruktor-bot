@@ -180,9 +180,6 @@ async function buildChild(doc) {
   if (doc.type === "user-scheduler") {
     await AiKeys.createIndex({ hash: 1 }, { unique: true, sparse: true });
   }
-  if (doc.type === "ai-chat") {
-    await AiUsers.createIndex({ apiKeyHash: 1 }, { unique: true, sparse: true });
-  }
   const templateControls = generated.register(child, {
     doc,
     Bots,
@@ -209,9 +206,6 @@ async function buildChild(doc) {
   }
   if (typeof templateControls?.handleApiRequest === "function" && doc.type === "user-scheduler") {
     child.handleUserSchedulerApiRequest = templateControls.handleApiRequest;
-  }
-  if (typeof templateControls?.handleApiRequest === "function" && doc.type === "ai-chat") {
-    child.handleAiApiRequest = templateControls.handleApiRequest;
   }
   try {
     const restored = await backfillSubscribers({ doc, Subs, AiUsers, UserSchedulerUsers });
@@ -286,7 +280,6 @@ async function startChild(doc) {
   await child.api("setMyCommands", {
     commands: [
       { command: "start", description: "Boshlash" },
-      ...(doc.type === "ai-chat" ? [{ command: "api", description: "Shaxsiy AI API kaliti" }] : []),
       { command: "admin", description: "Admin panel" },
       { command: "cancel", description: "Amalni bekor qilish" },
     ],
@@ -367,7 +360,7 @@ async function createBot(ownerId, botType, token) {
                   : botType === "join-request"
                     ? "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi."
                   : botType === "ai-chat"
-                    ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🔑 Shaxsiy API kaliti: /api\n🆕 Yangi suhbat: /new"
+                    ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🆕 Yangi suhbat: /new"
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
     requiredChannel: null,
     banned: false,
@@ -451,38 +444,6 @@ async function readSmmApiBody(request) {
     return value;
   } catch {
     const error = new Error("So'rov tanasi noto'g'ri formatda.");
-    error.statusCode = 400;
-    throw error;
-  }
-}
-
-async function readGeminiApiBody(request) {
-  const contentType = String(request.headers["content-type"] || "")
-    .split(";", 1)[0].trim().toLowerCase();
-  if (contentType !== "application/json") {
-    const error = new Error("Content-Type application/json bo'lishi kerak.");
-    error.statusCode = 415;
-    throw error;
-  }
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 20 * 1024 * 1024) {
-      const error = new Error("So'rov hajmi 20 MB dan oshmasin.");
-      error.statusCode = 413;
-      throw error;
-    }
-    chunks.push(chunk);
-  }
-  try {
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      throw new Error("Object expected.");
-    }
-    return body;
-  } catch {
-    const error = new Error("So'rov tanasi noto'g'ri JSON formatida.");
     error.statusCode = 400;
     throw error;
   }
@@ -697,58 +658,6 @@ async function startHealthServer(mother) {
       return;
     }
 
-    const aiApiMatch = routePath.match(
-      /^\/api\/ai\/(\d+)\/v1beta\/models\/([A-Za-z0-9._-]{1,128}):generateContent$/,
-    );
-    if (aiApiMatch) {
-      const jsonHeaders = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      };
-      if (request.method !== "POST") {
-        response.writeHead(405, { ...jsonHeaders, Allow: "POST" });
-        response.end(JSON.stringify({
-          error: { code: 405, status: "METHOD_NOT_ALLOWED", message: "Only POST is supported." },
-        }));
-        return;
-      }
-      const child = children.get(Number(aiApiMatch[1]));
-      if (typeof child?.handleAiApiRequest !== "function") {
-        response.writeHead(404, jsonHeaders);
-        response.end(JSON.stringify({
-          error: { code: 404, status: "NOT_FOUND", message: "AI API not found or bot is unavailable." },
-        }));
-        return;
-      }
-      try {
-        const body = await readGeminiApiBody(request);
-        const authorization = request.headers.authorization || "";
-        const bearerKey = authorization.startsWith("Bearer ")
-          ? authorization.slice("Bearer ".length).trim()
-          : "";
-        const result = await child.handleAiApiRequest({
-          apiKey: request.headers["x-goog-api-key"] || bearerKey,
-          model: aiApiMatch[2],
-          body,
-        });
-        response.writeHead(200, jsonHeaders);
-        response.end(JSON.stringify(result));
-      } catch (error) {
-        const statusCode = error.statusCode || 500;
-        if (statusCode >= 500) console.error("AI tashqi API xatosi:", error.apiStatus || error.name);
-        response.writeHead(statusCode, jsonHeaders);
-        response.end(JSON.stringify({
-          error: {
-            code: statusCode,
-            status: error.apiStatus || (statusCode >= 500 ? "INTERNAL" : "INVALID_ARGUMENT"),
-            message: error.statusCode ? error.message : "Ichki server xatosi.",
-          },
-        }));
-      }
-      return;
-    }
-
     const smmApiMatch = pathname.match(/^\/api\/smm\/(\d+)\/v2$/);
     if (smmApiMatch) {
       if (request.method !== "POST") {
@@ -895,7 +804,7 @@ const botPanel = (b) => [
           : b.type === "image-text"
             ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
           : b.type === "ai-chat"
-            ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini tokenlari va foydalanuvchi API kvotalarini boshqaring. Foydalanuvchilar /api orqali shaxsiy API kalit oladi."
+            ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini tokenlari, limitlar va rasm sozlamalarini boshqaring."
           : b.type === "join-request"
             ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
