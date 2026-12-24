@@ -103,6 +103,7 @@ function setup() {
     callback_query: { id: "cb", data, from: { id: from }, message: { message_id: 9, chat: { id: from, type: "private" } } },
   });
   const last = (method) => calls.filter((call) => !method || call.method === method).at(-1).payload;
+  const page = () => last("editMessageText").text ?? last("editMessageText").rich_message.html;
   const create = async (from = USER) => {
     await press("cr:new", from);
     await say("https://example.com/cron.php?key=secret", from);
@@ -116,7 +117,7 @@ function setup() {
     await controls.idle();
     return db.CronJobs.docs.get(job._id);
   };
-  return { bot, calls, db, state, controls, say, press, last, create, runDue };
+  return { bot, calls, db, state, controls, say, press, last, page, create, runDue };
 }
 
 test("cron-job type is registered with a price", () => {
@@ -227,11 +228,13 @@ test("limiter never exceeds its concurrency", async () => {
 
 test("a user creates a job and only they can open it", async () => {
   const s = setup();
+  await s.press("cr:new");
+  assert.match(s.page(), /Yangi cron ish/);
   const job = await s.create();
   assert.equal(job.userId, USER);
   assert.equal(job.title, "example.com");
   assert.deepEqual(job.schedule, { kind: "interval", minutes: 5 });
-  assert.match(s.last("editMessageText").text, /har 5 daqiqada/);
+  assert.match(s.page(), /har 5 daqiqada/);
 
   for (const action of ["j", "off", "delok", "run", "l"]) await s.press(`cr:${action}:${job._id}`, 999);
   assert.equal(s.db.CronJobs.docs.get(job._id).enabled, true);
@@ -267,11 +270,11 @@ test("due job runs once, is rescheduled and its logs are shown escaped", async (
   assert.ok(saved.nextRunAt > new Date());
   assert.equal(saved.successes, 1);
   await s.press(`cr:l:${job._id}:0`);
-  assert.match(s.last("editMessageText").text, /HTTP 200/);
+  assert.match(s.page(), /HTTP 200/);
   await s.press(`cr:ld:${job._id}:${saved.logs[0].at.getTime()}`);
-  assert.match(s.last("editMessageText").text, /&lt;b&gt;done&lt;\/b&gt;/);
+  assert.match(s.page(), /&lt;b&gt;done&lt;\/b&gt;/);
   await s.press("cr:logs");
-  assert.match(s.last("editMessageText").text, /example\.com/);
+  assert.match(s.page(), /example\.com/);
 });
 
 test("failure and recovery are reported once, then repeated failures stop the job", async () => {
@@ -322,12 +325,12 @@ test("admin manages limits, sees logs without secrets and blocks jobs", async ()
   await s.say("/admin", OWNER);
   assert.ok(s.last("sendMessage").reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "cra:home"));
   await s.press("cra:home", OWNER);
-  assert.match(s.last("editMessageText").text, /Bugun: ✅ <b>1<\/b>/);
+  assert.match(s.page(), /Bugun: ✅ <b>1<\/b>/);
   await s.press("cra:logs", OWNER);
-  assert.match(s.last("editMessageText").text, /700/);
+  assert.match(s.page(), /700/);
   await s.press("cra:list:0", OWNER);
   await s.press(`cra:j:${job._id}`, OWNER);
-  assert.doesNotMatch(s.last("editMessageText").text, /secret/);
+  assert.doesNotMatch(s.page(), /secret/);
 
   await s.press(`cra:block:${job._id}`, OWNER);
   await s.press(`cr:on:${job._id}`);
@@ -348,7 +351,7 @@ test("a link can be tested before the job is saved", async () => {
   await s.press("cr:new");
   await s.say("https://example.com/cron.php");
   await s.press("cr:test:new");
-  assert.match(s.last("editMessageText").text, /✅ <b>200 OK<\/b> · 12 ms/);
+  assert.match(s.page(), /✅ <b>200 OK<\/b> · 12 ms/);
   await s.press("cr:test:new");
   assert.equal(s.state.requests.length, 1);
   assert.equal(s.db.CronJobs.docs.size, 0);
@@ -359,7 +362,7 @@ test("a link can be tested before the job is saved", async () => {
   await s.press("cr:new", 701);
   await s.say("https://example.com", 701);
   await s.press("cr:test:new", 701);
-  assert.match(s.last("editMessageText").text, /❌ <b>HTTP 500 \(Server ichki xatosi\)<\/b> · 20 ms\n⚠️ <b>Sabab/);
+  assert.match(s.page(), /❌ <b>HTTP 500 \(Server ichki xatosi\)<\/b> · 20 ms\n⚠️ <b>Sabab/);
 });
 
 test("headers are validated and never follow a redirect to another site", async () => {
@@ -410,39 +413,39 @@ test("logs explain why a run failed", async () => {
   let saved = await s.runDue(job);
   assert.match(s.last("sendMessage").text, /HTTP 404 \(Sahifa topilmadi\)[\s\S]*Sabab[\s\S]*Havolani tekshiring/);
   await s.press(`cr:l:${job._id}:0`);
-  assert.match(s.last("editMessageText").text, /HTTP 404 \(Sahifa topilmadi\)/);
+  assert.match(s.page(), /HTTP 404 \(Sahifa topilmadi\)/);
   s.state.result = { ok: false, status: null, ms: 9, error: "10 soniyada javob kelmadi", code: "timeout", body: "" };
   saved = await s.runDue(job);
   await s.press(`cr:ld:${job._id}:${saved.logs.at(-1).at.getTime()}`);
-  assert.match(s.last("editMessageText").text, /10 soniyada javob kelmadi[\s\S]*Vaqt tugadi[\s\S]*30 soniya/);
+  assert.match(s.page(), /10 soniyada javob kelmadi[\s\S]*Vaqt tugadi[\s\S]*30 soniya/);
   s.state.result = { ...OK, truncated: true };
   saved = await s.runDue(job);
   await s.press(`cr:ld:${job._id}:${saved.logs.at(-1).at.getTime()}`);
-  assert.match(s.last("editMessageText").text, /faqat boshi o'qildi/);
+  assert.match(s.page(), /faqat boshi o'qildi/);
 });
 
-test("logs are exported as a small-font HTML file", async () => {
+test("logs use the smallest rich heading and fall back to plain text", async () => {
   const s = setup();
-  const files = [];
-  s.bot.sendDocument = async (chat, file, name) => { files.push({ chat, name, text: file.toString() }); };
   const job = await s.create();
-  s.db.CronJobs.docs.get(job._id).title = "<script>x</script>";
-  await s.runDue(job);
-  s.state.result = { ...FAIL, status: 405, error: "HTTP 405" };
   await s.runDue(job);
   await s.press("cr:logs");
-  assert.match(s.last("editMessageText").text, /<blockquote>/);
-  await s.press("cr:html");
-  await s.press(`cr:html:${job._id}`);
-  await s.press(`cr:html:${job._id}`, 999);
-  await s.press("cra:html");
-  await s.press("cra:html", OWNER);
-  assert.deepEqual(files.map((file) => file.chat), [USER, USER, OWNER]);
-  assert.match(files[0].name, /^cron-log-[\d-]+\.html$/);
-  assert.match(files[0].text, /font:9px/);
-  assert.match(files[0].text, /jami 2 · muvaffaqiyatli 1 · xato 1/);
-  assert.match(files[0].text, /Usul mos emas/);
-  for (const file of files) assert.doesNotMatch(file.text, /<script|secret/);
+  const { rich_message: rich, text } = s.last("editMessageText");
+  assert.equal(text, undefined);
+  assert.match(rich.html, /<h6>✅ <code>[^<]+<\/code> · HTTP 200 · 12 ms · example\.com<\/h6>/);
+  assert.equal(rich.html.replace(/<h6>.*?<\/h6>/g, ""), "");
+
+  await s.press(`cr:run:${job._id}`);
+  const sent = s.last("sendRichMessage").rich_message.html;
+  assert.match(sent, /<\/h6><pre>&lt;b&gt;done&lt;\/b&gt;<\/pre>$/);
+  assert.equal(s.calls.some((call) => call.method === "sendDocument"), false);
+
+  const api = s.bot.api;
+  s.bot.api = async (method, payload) => {
+    if (payload.rich_message) throw new Error("Bad Request: rich messages are not allowed");
+    return api(method, payload);
+  };
+  await s.press("cr:logs");
+  assert.match(s.last("editMessageText").text, /HTTP 200/);
 });
 
 test("bot logo replaces the clock in messages and the admin button", async () => {
