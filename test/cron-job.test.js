@@ -424,19 +424,19 @@ test("logs explain why a run failed", async () => {
   assert.match(s.page(), /faqat boshi o'qildi/);
 });
 
-test("logs use the smallest rich heading and fall back to plain text", async () => {
+test("logs use small footer text and fall back to plain text", async () => {
   const s = setup();
   const job = await s.create();
   await s.runDue(job);
   await s.press("cr:logs");
   const { rich_message: rich, text } = s.last("editMessageText");
   assert.equal(text, undefined);
-  assert.match(rich.html, /<h6>✅ <code>[^<]+<\/code> · HTTP 200 · 12 ms · example\.com<\/h6>/);
-  assert.equal(rich.html.replace(/<h6>.*?<\/h6>/g, ""), "");
+  assert.match(rich.html, /<footer>✅ \d\d-\d\d [\d:]{8} · HTTP 200 · 12 ms · example\.com<\/footer>/);
+  assert.equal(rich.html.replace(/<footer>.*?<\/footer>/g, ""), "");
 
   await s.press(`cr:run:${job._id}`);
   const sent = s.last("sendRichMessage").rich_message.html;
-  assert.match(sent, /<\/h6><pre>&lt;b&gt;done&lt;\/b&gt;<\/pre>$/);
+  assert.match(sent, /<\/footer><pre>&lt;b&gt;done&lt;\/b&gt;<\/pre>$/);
   assert.equal(s.calls.some((call) => call.method === "sendDocument"), false);
 
   const api = s.bot.api;
@@ -446,6 +446,27 @@ test("logs use the smallest rich heading and fall back to plain text", async () 
   };
   await s.press("cr:logs");
   assert.match(s.last("editMessageText").text, /HTTP 200/);
+});
+
+test("logs can also be exported as an HTML file", async () => {
+  const s = setup();
+  const files = [];
+  s.bot.sendDocument = async (chat, file, name) => { files.push({ chat, name, text: file.toString() }); };
+  const job = await s.create();
+  s.db.CronJobs.docs.get(job._id).title = "<script>x</script>";
+  await s.runDue(job);
+  s.state.result = { ...FAIL, status: 405, error: "HTTP 405" };
+  await s.runDue(job);
+  await s.press("cr:html");
+  await s.press(`cr:html:${job._id}`);
+  await s.press(`cr:html:${job._id}`, 999);
+  await s.press("cra:html");
+  await s.press("cra:html", OWNER);
+  assert.deepEqual(files.map((file) => file.chat), [USER, USER, OWNER]);
+  assert.match(files[0].name, /^cron-log-[\d-]+\.html$/);
+  assert.match(files[0].text, /<b>50%<\/b><span>muvaffaqiyatli/);
+  assert.match(files[0].text, /Usul mos emas/);
+  for (const file of files) assert.doesNotMatch(file.text, /<script|secret/);
 });
 
 test("bot logo replaces the clock in messages and the admin button", async () => {
