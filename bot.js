@@ -177,8 +177,14 @@ async function buildChild(doc) {
   child.config = doc;
   const AiUsers = ConstructorDb.collection(`ai_users_${doc._id}`);
   const AiKeys = ConstructorDb.collection(`ai_keys_${doc._id}`);
+  const AiPayments = ConstructorDb.collection(`ai_payments_${doc._id}`);
   if (doc.type === "user-scheduler") {
     await AiKeys.createIndex({ hash: 1 }, { unique: true, sparse: true });
+  }
+  if (doc.type === "ai-chat") {
+    // Bitta kirim xabari bilan ikkita buyurtma tasdiqlanmasligi uchun.
+    await AiPayments.createIndex({ messageId: 1 }, { unique: true, sparse: true });
+    await AiPayments.createIndex({ status: 1 });
   }
   const templateControls = generated.register(child, {
     doc,
@@ -191,6 +197,7 @@ async function buildChild(doc) {
     JoinSettings: ConstructorDb.collection(`join_settings_${doc._id}`),
     AiKeys,
     AiUsers,
+    AiPayments,
     AiSettings: ConstructorDb.collection(`ai_settings_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
@@ -198,7 +205,8 @@ async function buildChild(doc) {
     publicApiBaseUrl: PUBLIC_API_URL,
   });
   child.templateControls = templateControls;
-  if (typeof templateControls?.handleApiRequest === "function" && doc.type === "user-scheduler") {
+  // Akkaunt ulash Mini App'i User Bot va AI Chat (Astra Plus to'lovlari) uchun bitta.
+  if (typeof templateControls?.handleApiRequest === "function" && ["user-scheduler", "ai-chat"].includes(doc.type)) {
     child.handleUserSchedulerApiRequest = templateControls.handleApiRequest;
   }
   try {
@@ -574,7 +582,7 @@ async function startHealthServer(mother) {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
         });
-        response.end(JSON.stringify({ error: "User Bot topilmadi yoki ishlamayapti." }));
+        response.end(JSON.stringify({ error: "Bot topilmadi yoki ishlamayapti." }));
         return;
       }
       try {
@@ -1701,7 +1709,7 @@ async function main() {
     if (!b) return;
     let userSessionWarning = "";
     const activeChild = children.get(b._id);
-    if (b.type === "user-scheduler") {
+    if (b.type === "user-scheduler" || b.type === "ai-chat") {
       let cleanupChild = activeChild;
       try {
         if (!cleanupChild) cleanupChild = await buildChild(b);

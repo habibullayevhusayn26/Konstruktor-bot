@@ -17,6 +17,7 @@ function matches(doc, filter) {
         if (operator === "$exists") return expected ? value !== undefined : value === undefined;
         if (operator === "$ne") return value !== expected;
         if (operator === "$lt") return value < expected;
+        if (operator === "$gt") return value > expected;
         return true;
       });
     }
@@ -84,7 +85,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null } = {}) {
+function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -121,7 +122,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
       usageMetadata: { totalTokenCount: 12 },
     })))(key, url);
   };
-  const db = { AiKeys: fakeCollection(), AiUsers: fakeCollection(), AiSettings: fakeCollection() };
+  const db = { AiKeys: fakeCollection(), AiUsers: fakeCollection(), AiSettings: fakeCollection(), AiPayments: fakeCollection() };
   const controls = registerAiChat(bot, {
     doc: { _id: 1, ownerId: OWNER, username: "ai_bot" },
     ...db,
@@ -130,6 +131,8 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
     fetchImpl,
     background,
     streaming,
+    publicApiBaseUrl: "https://bots.example",
+    createTelegramClient: telegram || undefined,
   });
   const say = (from, text) => bot.processUpdate({
     message: { message_id: Date.now() % 100000, chat: { id: from, type: "private" }, from: { id: from, first_name: `U${from}` }, text },
@@ -612,7 +615,7 @@ test("the user API section is gone, also from welcome texts saved earlier", asyn
   await h.press(OWNER, "aik:home");
   const panel = h.calls.filter((c) => c.payload.reply_markup?.inline_keyboard).at(-1).payload;
   assert.doesNotMatch(JSON.stringify(panel), /apiquota|kvotasi/);
-  assert.equal(h.controls.handleApiRequest, undefined);
+  await assert.rejects(h.controls.handleApiRequest("status", { apiKey: "kbai_x" }), (error) => error.statusCode === 401);
   const before = h.calls.length;
   await h.say(USER, "/api");
   assert.equal(h.requests.length, 0);
@@ -1206,4 +1209,224 @@ test("images are realistic photos unless the user asks for an art style", async 
   for (const text of ["multik uslubida mushuk rasmini chizib ber", "anime qiz rasmini yasab ber", "kafe uchun logo yasab ber"]) {
     assert.doesNotMatch(await promptFor(text), /photo/i, text);
   }
+});
+
+/* ---------- Astra Plus ---------- */
+const crypto = require("node:crypto");
+const { parseCardMessage } = require("../bots/plus-payments");
+
+const CARD_BOT_ID = 915326936;
+const credit = (amount, last4 = "9012") =>
+  `🟢 Perevod na kartu\n➕ ${amount} UZS\n💳 ***${last4}\n📍 P2P UZCARD\n🕓 12:30 24.12.2026\n💰 1 250 000.00 UZS`;
+
+/** CardXabar chatiga ega soxta Telegram akkaunt. */
+function fakeTelegram({ authorized = true } = {}) {
+  const state = { inbox: [], handlers: [], sessions: [], loggedOut: 0, asked: [], authorized };
+  state.push = async (text, extra = {}) => {
+    const message = {
+      id: state.inbox.length + 1, message: text, date: Math.floor(Date.now() / 1000) + 1,
+      out: false, peerId: { userId: CARD_BOT_ID }, ...extra,
+    };
+    state.inbox.unshift(message);
+    return message;
+  };
+  state.factory = (session) => {
+    state.sessions.push(session);
+    return {
+      session: { save: () => "secret-session" },
+      connect: async () => {},
+      disconnect: async () => {},
+      logOut: async () => { state.loggedOut++; },
+      checkAuthorization: async () => state.authorized,
+      getMe: async () => ({ id: 777, username: "egasi" }),
+      getEntity: async (name) => { state.asked.push(name); return { id: CARD_BOT_ID, bot: true }; },
+      getMessages: async (entity, { limit }) => {
+        assert.equal(entity.id, CARD_BOT_ID, "only the CardXabar chat may be read");
+        return state.inbox.slice(0, limit);
+      },
+      addEventHandler: (handler) => state.handlers.push(handler),
+      signInUser: async (_credentials, { phoneNumber, phoneCode, password }) => {
+        state.phone = phoneNumber;
+        state.code = await phoneCode(true, { length: 5 });
+        state.password = await password("ishora");
+        return { id: 777, username: "egasi" };
+      },
+    };
+  };
+  return state;
+}
+
+function initDataFor(userId) {
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: userId }) });
+  const check = [...params].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update("1:test").digest();
+  params.set("hash", crypto.createHmac("sha256", secret).update(check).digest("hex"));
+  return params.toString();
+}
+
+async function plusSetup(t, { limits = { dailyLimit: 1, imageDailyLimit: 1 }, telegram = fakeTelegram(), ...options } = {}) {
+  Object.assign(process.env, { TELEGRAM_API_ID: "1", TELEGRAM_API_HASH: "hash" });
+  const h = setup({ telegram: telegram.factory, ...options });
+  h.telegram = telegram;
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: limits }, { upsert: true });
+  await h.db.AiSettings.updateOne({ _id: "plus" }, {
+    $set: {
+      enabled: true, price: 15000, cardNumber: "8600123456789012", cardOwner: "ALI VALIYEV",
+      sessionEncrypted: encryptTestSecret("saved-session"), account: { id: "777", username: "egasi" },
+    },
+  }, { upsert: true });
+  await h.controls.start();
+  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+  t.after(() => h.controls.stop());
+  h.texts = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).map((c) => c.payload.text);
+  h.live = async (message) => { for (const handler of telegram.handlers) handler({ message }); for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  h.order = async (id) => { await h.press(id, "plus:buy"); return [...h.db.AiPayments.docs.values()].filter((o) => o.userId === id).at(-1); };
+  h.user = (id) => h.db.AiUsers.findOne({ _id: id });
+  return h;
+}
+
+test("only real incoming CardXabar transfers are read as payments", () => {
+  assert.deepEqual(parseCardMessage(credit("15 437.00")), { amount: 15437, last4: "9012" });
+  assert.equal(parseCardMessage(credit("15\u00a0437,00")).amount, 15437);
+  assert.equal(parseCardMessage(credit("1.015.437,00")).amount, 1015437);
+  assert.equal(parseCardMessage(credit("15437")).amount, 15437);
+  for (const text of [
+    credit("15 437.50"), // tiyinli summa mos emas
+    "🔴 Oplata\n➖ 15 437.00 UZS\n💳 ***9012\n💰 100 000.00 UZS",
+    credit("15 437.00").replace("Perevod na kartu", "Отмена платежа"),
+    credit("15 437.00").replace("P2P UZCARD", "GNK CASHBACK"),
+    credit("15 437.00").replace("UZS\n💳", "USD\n💳"),
+    `${credit("15 437.00")}\n➕ 20 000.00 UZS`,
+    "💰 15 437.00 UZS", "", null,
+  ]) assert.equal(parseCardMessage(text), null, String(text));
+});
+
+test("a matching CardXabar transfer activates Astra Plus once and doubles both limits", async (t) => {
+  const h = await plusSetup(t);
+  assert.equal(h.telegram.sessions[0], "saved-session");
+  assert.deepEqual(h.telegram.asked, ["CardXabarBot"]);
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "birinchi");
+  await h.say(USER, "ikkinchi");
+  assert.match(h.texts(USER).at(-1), /limit tugadi \(1 ta so'rov\)[\s\S]*Astra Plus/);
+
+  const order = await h.order(USER);
+  assert.ok(order.amount > 15000 && order.amount <= 15999);
+  const invoice = h.texts(USER).at(-1);
+  assert.match(invoice, /8600 1234 5678 9012/);
+  assert.match(invoice, new RegExp(String(order.amount).replace(/(\d{3})$/, " $1")));
+
+  await h.live(await h.telegram.push(credit(order.amount - 1)));
+  await h.live(await h.telegram.push(credit(order.amount, "1111")));
+  await h.live(await h.telegram.push(credit(order.amount), { peerId: { userId: 666 } }));
+  await h.live(await h.telegram.push(credit(order.amount), { date: Math.floor(Date.now() / 1000) - 600 }));
+  assert.equal((await h.user(USER)).plusUntil, undefined, "wrong amount, card, sender or an old transfer must not count");
+
+  h.telegram.inbox.length = 0;
+  const paid = await h.telegram.push(credit(order.amount), { id: 50 });
+  await h.live(paid);
+  await h.live(paid);
+  await h.controls.checkPayments(); // o'sha xabar qayta o'qilganda ham takrorlanmaydi
+  const user = await h.user(USER);
+  const days = (user.plusUntil - Date.now()) / 86_400_000;
+  assert.ok(days > 29.9 && days <= 30, `${days} days`);
+  assert.equal(h.texts(USER).filter((text) => /To'lov qabul qilindi/.test(text)).length, 1);
+  assert.equal(h.texts(OWNER).filter((text) => /sotildi/.test(text)).length, 1);
+  assert.equal(h.db.AiPayments.docs.get(order._id).status, "paid");
+
+  await h.say(USER, "ikkinchi yana");
+  assert.match(h.texts(USER).at(-1), /Salom!/);
+  await h.say(USER, "uchinchi");
+  assert.match(h.texts(USER).at(-1), /limit tugadi \(2 ta so'rov\)/);
+  assert.doesNotMatch(h.texts(USER).at(-1), /Astra Plus/);
+
+  // Rasm limiti ham 1 emas, 2 ta.
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { imageDay: user.day, imageCount: 1 } });
+  await h.db.AiSettings.updateOne({ _id: "main" }, { $set: { cloudflareAccountId: "a".repeat(32), cloudflareApiTokenEncrypted: encryptTestSecret("t".repeat(40)) } });
+  await h.press(OWNER, "aik:imagelimit");
+  await h.say(OWNER, "1");
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.equal(h.calls.filter((c) => c.method === "sendPhoto").length, 1);
+  await h.say(USER, "ot rasmini chizib ber");
+  assert.match(h.texts(USER).at(-1), /rasm limiti tugadi \(2 ta rasm\)/);
+});
+
+test("a missed transfer is found automatically without any button, amounts are unique and renewal adds days", async (t) => {
+  const h = await plusSetup(t);
+  const [first, second] = [await h.order(USER), await h.order(30)];
+  assert.notEqual(first.amount, second.amount);
+  assert.equal((await h.order(USER))._id, first._id, "an open order keeps its amount");
+  await h.telegram.push(credit(second.amount));
+  assert.doesNotMatch(JSON.stringify(h.calls), /plus:check/);
+  await h.controls.checkPayments();
+  assert.ok((await h.user(30)).plusUntil);
+  assert.equal((await h.user(USER)).plusUntil, undefined);
+  assert.match(h.texts(30).at(-1), /To'lov qabul qilindi/);
+
+  const renewal = await h.order(30);
+  assert.notEqual(renewal._id, second._id);
+  await h.live(await h.telegram.push(credit(renewal.amount)));
+  assert.ok(((await h.user(30)).plusUntil - Date.now()) / 86_400_000 > 59);
+});
+
+test("the plan is not sold when the account is offline, unset up, or limits are unlimited", async (t) => {
+  const offline = await plusSetup(t, { telegram: fakeTelegram({ authorized: false }) });
+  await offline.press(USER, "plus:buy");
+  assert.equal(offline.db.AiPayments.docs.size, 0);
+  assert.match(offline.texts(OWNER).join("\n"), /ulanib bo'lmadi/);
+  const unlimited = await plusSetup(t, { limits: { dailyLimit: 0, imageDailyLimit: 0 } });
+  await unlimited.press(USER, "plus:buy");
+  assert.equal(unlimited.db.AiPayments.docs.size, 0);
+
+  await unlimited.press(OWNER, "aik:plustoggle"); // o'chirish
+  await unlimited.press(OWNER, "aik:plustoggle"); // limit yo'q: yoqilmaydi
+  assert.equal((await unlimited.db.AiSettings.findOne({ _id: "plus" })).enabled, false);
+});
+
+test("the owner sets up Astra Plus and links the account through the Mini App", async (t) => {
+  const h = await plusSetup(t);
+  await h.press(OWNER, "aik:plusoutok");
+  assert.equal(h.telegram.loggedOut, 1);
+  assert.equal((await h.db.AiSettings.findOne({ _id: "plus" })).sessionEncrypted, "");
+  const panel = () => h.calls.filter((c) => c.payload.reply_markup?.inline_keyboard && /Astra Plus/.test(c.payload.text)).at(-1).payload;
+  assert.ok(panel().reply_markup.inline_keyboard.flat()
+    .some((button) => button.web_app?.url === "https://bots.example/user-scheduler/app/1"));
+
+  for (const [button, text] of [["plusprice", "20 000"], ["pluscard", "8600 1111 2222 3333 Vali Aliyev"]]) {
+    await h.press(OWNER, `aik:${button}`);
+    await h.say(OWNER, text);
+  }
+  const call = (action, body = {}, userId = OWNER) => h.controls.handleApiRequest(action, { initData: initDataFor(userId), ...body });
+  await assert.rejects(call("status", {}, USER), (error) => error.statusCode === 403);
+  await assert.rejects(call("start", { phoneNumber: "+998901234567" }), (error) => error.statusCode === 400);
+  assert.equal((await call("status")).phase, "idle");
+  await call("start", { phoneNumber: "+998901234567", consent: true });
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
+  await settle();
+  assert.equal((await call("status")).phase, "code");
+  await assert.rejects(call("code", { value: "abc" }), (error) => error.statusCode === 400);
+  await call("code", { value: "12345" });
+  await settle();
+  assert.equal((await call("status")).phase, "password");
+  await call("password", { value: "p@ss " });
+  await settle();
+  assert.equal((await call("status")).phase, "success");
+  assert.deepEqual([h.telegram.phone, h.telegram.code, h.telegram.password], ["+998901234567", "12345", "p@ss "]);
+
+  const saved = await h.db.AiSettings.findOne({ _id: "plus" });
+  assert.equal(saved.sessionEncrypted, encryptTestSecret("secret-session"));
+  assert.deepEqual([saved.price, saved.cardNumber, saved.cardOwner], [20000, "8600111122223333", "Vali Aliyev"]);
+  assert.doesNotMatch(JSON.stringify([...h.db.AiSettings.docs.values()]), /12345"|p@ss/);
+  await h.press(OWNER, "aik:plustoggle");
+  await h.telegram.push(credit("5 000.00", "3333"));
+  await h.press(OWNER, "aik:plustest");
+  assert.match(panel().text, /Oxirgi kirim o'qildi: <b>5 000 so'm<\/b>, karta •••• 3333/);
+  assert.match(panel().text, /Sotuv: <b>🟢 yoqiq/);
+
+  await h.say(USER, "/start");
+  await h.press(USER, "aik:plusgive");
+  assert.equal((await h.user(USER)).plusUntil, undefined, "users cannot open owner actions");
+  await h.press(OWNER, "aik:plusgive");
+  await h.say(OWNER, String(USER));
+  assert.ok((await h.user(USER)).plusUntil > new Date());
 });

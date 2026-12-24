@@ -34,7 +34,10 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   `1728`, `1:42` va `50`; tayyor rasmda tahrirlash tugmalari ham mavjud.
 - AI Chat bot: Telegramda Gemini bilan suhbatlashadi. Rasm yasaydi,
   internetdan rasm va yangi ma'lumot topadi. Gemini tokenlari va limitlar bot
-  ichidagi AI admin panelida boshqariladi.
+  ichidagi AI admin panelida boshqariladi. **Astra Plus** tarifi
+  so'rov va rasm limitini 2 baravar oshiradi. To'lov kartaga o'tkaziladi, bot egasi
+  Mini App orqali ulagan akkauntdagi @CardXabarBot xabarlaridan summani o'zi topib
+  tasdiqlaydi (`TELEGRAM_API_ID`, `TELEGRAM_API_HASH` va HTTPS manzil kerak).
 - Zayavka bot: maxfiy va ommaviy kanal/guruhlarga kelgan qo'shilish so'rovlarini
   avtomatik (darhol yoki kechikish bilan) yoki admin panel orqali qo'lda qabul/rad
   qiladi. Bir nechta kanal ulash, har biriga alohida rejim, salom xabari,

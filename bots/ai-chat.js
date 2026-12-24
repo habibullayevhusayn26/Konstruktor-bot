@@ -13,6 +13,7 @@ const crypto = require("node:crypto");
 const sharp = require("sharp");
 const { findImage } = require("./image-search");
 const { searchWeb } = require("./web-search");
+const { createPlusPayments } = require("./plus-payments");
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
@@ -132,6 +133,14 @@ const OLD_API_WELCOME_LINE = /^🔑 Shaxsiy API kaliti: \/api[^\S\n]*\n?/mu;
 // Model ko'rsatmaga qaramay javobni "2026-12-24 holatiga ko'ra," deb boshlasa, olib tashlanadi.
 const DATE_PREFIX = /^[*_\s]*(?:bugungi (?:kun|sana)|(?:bugun,?\s*)?(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4}|\d{4}[- ]?yil(?:ning)?\s+\d{1,2}[- ]?\p{L}+))(?:\s*\([^)]*\))?\s+holatiga\s+ko['’ʻ`]?ra[*_]*\s*[,:]?[*_]*\s*(\p{L}?)/iu;
 const stripDatePrefix = (text) => text.replace(DATE_PREFIX, (_, letter) => letter.toUpperCase());
+const PLUS_NAME = "Astra Plus";
+const PLUS_MULTIPLIER = 2;
+const money = (value) => String(value).replace(/\B(?=(\d{3})+$)/g, " ");
+const isPlus = (user) => new Date(user?.plusUntil || 0).getTime() > Date.now();
+/** 0 — cheksiz; Plus egalariga limit ikki baravar. */
+const userLimit = (limit, user) => (isPlus(user) ? limit * PLUS_MULTIPLIER : limit);
+const shortDate = (date) =>
+  new Intl.DateTimeFormat("ru-RU", { timeZone: "Asia/Tashkent", day: "2-digit", month: "2-digit", year: "numeric" }).format(date);
 const keyHash = (key) => crypto.createHash("sha256").update(key).digest("hex");
 const maskKey = (key) => `${key.slice(0, 6)}…${key.slice(-4)}`;
 const tashkentDay = (date = new Date()) =>
@@ -326,6 +335,9 @@ function registerAiChat(bot, {
   AiKeys,
   AiUsers,
   AiSettings,
+  AiPayments = null,
+  publicApiBaseUrl = "",
+  createTelegramClient,
   encryptSecret = (value) => value,
   decryptSecret = (value) => value,
   fetchImpl = (...args) => fetch(...args),
@@ -407,6 +419,142 @@ function registerAiChat(bot, {
     };
     return settingsCache.value;
   }
+
+  /* ---------- Astra Plus ---------- */
+  const plus = AiPayments && createPlusPayments({
+    bot, doc, AiPayments, AiUsers, AiSettings, encryptSecret, decryptSecret, publicApiBaseUrl,
+    ...(createTelegramClient ? { makeClient: createTelegramClient } : {}),
+    onGranted: async (order, until) => {
+      await bot.sendMessage(
+        order.userId,
+        `🎉 <b>To'lov qabul qilindi!</b>\n\n⭐ ${PLUS_NAME} faollashdi: <b>${shortDate(until)}</b> gacha.\nEndi so'rov va rasm limitingiz 2 baravar ko'p.`,
+        html(),
+      ).catch(() => {});
+      await bot.sendMessage(
+        ownerId,
+        `💰 <b>${PLUS_NAME} sotildi</b>\nTelegram ID: <code>${order.userId}</code>\nSumma: <b>${money(order.amount)} so'm</b>`,
+        html(),
+      ).catch(() => {});
+    },
+    onAccountLost: () => bot.sendMessage(
+      ownerId,
+      `⚠️ <b>${PLUS_NAME}: Telegram akkauntga ulanib bo'lmadi</b>\n\nHozircha to'lovlar tekshirilmayapti va yangi xarid to'xtatildi. ` +
+        "Bot o'zi qayta urinib turadi. Tiklanmasa, akkauntni uzib, qayta ulang.",
+      html({ inline_keyboard: [[{ text: `⭐ ${PLUS_NAME}`, callback_data: "aik:plus" }]] }),
+    ).catch(() => {}),
+  });
+
+  /** Sotuv uchun yetishmayotgan sozlamalar. */
+  function plusMissing(config, settings) {
+    return [
+      !config.price && "narx",
+      !config.cardNumber && "karta",
+      !plus.isConnected() && "Telegram akkaunt",
+      !settings.dailyLimit && !settings.imageDailyLimit && "kunlik so'rov yoki rasm limiti (hozir hammaga cheksiz)",
+    ].filter(Boolean);
+  }
+  async function plusOnSale() {
+    if (!plus) return false;
+    const config = await plus.getConfig();
+    return config.enabled && !plusMissing(config, await getSettings()).length;
+  }
+  const plusButton = { text: `⭐ ${PLUS_NAME} — 2x ko'p limit`, callback_data: "plus:home" };
+
+  async function replyLimitReached(ctx, text, user) {
+    const offer = !isPlus(user) && await plusOnSale();
+    await ctx.reply(
+      text + (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
+      offer ? { reply_markup: { inline_keyboard: [[plusButton]] } } : {},
+    );
+  }
+
+  async function plusUserPanel(userId) {
+    const [settings, config, user, onSale] = await Promise.all([
+      getSettings(), plus.getConfig(), AiUsers.findOne({ _id: userId }), plusOnSale(),
+    ]);
+    const row = (icon, label, limit) =>
+      `${icon} ${label}: ${limit ? `kuniga ${limit} o'rniga <b>${limit * PLUS_MULTIPLIER} ta</b>` : "<b>cheksiz</b>"}\n`;
+    return {
+      text:
+        `⭐ <b>${PLUS_NAME}</b>\n\n` +
+        (isPlus(user) ? `✅ Sizda faol: <b>${shortDate(new Date(user.plusUntil))}</b> gacha\n\n` : "") +
+        row("💬", "So'rovlar", settings.dailyLimit) +
+        row("🎨", "Rasmlar", settings.imageDailyLimit) +
+        (onSale
+          ? `⏳ Muddat: <b>${plus.PLUS_DAYS} kun</b>\n💰 Narxi: <b>${money(config.price)} so'm</b>`
+          : "\nHozircha sotuvda emas."),
+      markup: {
+        inline_keyboard: onSale
+          ? [[{ text: isPlus(user) ? "🔄 Muddatni uzaytirish" : "💳 Sotib olish", callback_data: "plus:buy" }]]
+          : [],
+      },
+    };
+  }
+
+  async function sendPlusOrder(ctx) {
+    if (!await plusOnSale()) {
+      await ctx.reply("Hozir to'lov qabul qilinmayapti. Birozdan keyin urinib ko'ring.");
+      return;
+    }
+    const order = await plus.createOrder(ctx.from.id);
+    if (!order) {
+      await ctx.reply("Hozir to'lov navbati to'la. Birozdan keyin urinib ko'ring.");
+      return;
+    }
+    const { cardNumber, cardOwner } = await plus.getConfig();
+    await ctx.reply(
+      `💳 <b>${PLUS_NAME} uchun to'lov</b>\n\n` +
+        `Karta: <code>${cardNumber.replace(/(\d{4})(?=\d)/g, "$1 ")}</code>\n` +
+        (cardOwner ? `Egasi: <b>${esc(cardOwner)}</b>\n` : "") +
+        `Summa: <b>${money(order.amount)} so'm</b>\n\n` +
+        `❗️ Aynan <b>${money(order.amount)} so'm</b> o'tkazing, yaxlitlamang. Bot to'lovingizni shu summadan taniydi.\n\n` +
+        "⏳ Hech narsa bosish shart emas: pul tushishi bilan bot o'zi aniqlaydi va Plus'ni yoqadi. Summa 24 soat amal qiladi.",
+      html({
+        inline_keyboard: [
+          [
+            { text: "📋 Karta", copy_text: { text: cardNumber } },
+            { text: "📋 Summa", copy_text: { text: String(order.amount) } },
+          ],
+        ],
+      }),
+    );
+  }
+
+  async function plusAdminPanel(note = "") {
+    const [settings, config, active] = await Promise.all([
+      getSettings(), plus.getConfig(), AiUsers.countDocuments({ plusUntil: { $gt: new Date() } }),
+    ]);
+    const missing = plusMissing(config, settings);
+    const account = config.account
+      ? `${plus.isConnected() ? "🟢" : "🔴 aloqa yo'q:"} ${esc(config.account.username ? `@${config.account.username}` : `ID ${config.account.id}`)}`
+      : "ulanmagan";
+    return {
+      text:
+        (note ? `${note}\n\n` : "") +
+        `⭐ <b>${PLUS_NAME}</b>\n\n` +
+        `Sotuv: <b>${!config.enabled ? "🔴 o'chiq" : missing.length ? "🟠 to'xtab turibdi" : "🟢 yoqiq"}</b>\n` +
+        `💰 Narx: <b>${config.price ? `${money(config.price)} so'm / ${plus.PLUS_DAYS} kun` : "kiritilmagan"}</b>\n` +
+        `💳 Karta: <b>${config.cardNumber ? `•••• ${config.cardNumber.slice(-4)}${config.cardOwner ? ` (${esc(config.cardOwner)})` : ""}` : "kiritilmagan"}</b>\n` +
+        `👤 Akkaunt: <b>${account}</b>\n` +
+        `👥 Faol Plus egalari: <b>${active}</b>\n` +
+        (missing.length ? `\n⚠️ Yetishmayapti: ${missing.join(", ")}.\n` : "") +
+        "\nPlus egalarining kunlik so'rov va rasm limiti 2 baravar bo'ladi. Bot akkauntingizdagi faqat @CardXabarBot xabarlarini o'qiydi.",
+      markup: {
+        inline_keyboard: [
+          [{ text: "💰 Narx", callback_data: "aik:plusprice" }, { text: "💳 Karta", callback_data: "aik:pluscard" }],
+          config.account
+            ? [{ text: "🔎 CardXabar'ni tekshirish", callback_data: "aik:plustest" }, { text: "🔌 Akkauntni uzish", callback_data: "aik:plusout" }]
+            : [plus.miniAppUrl
+              ? { text: "🔗 Telegram akkauntni ulash", web_app: { url: plus.miniAppUrl } }
+              : { text: "🔗 Telegram akkauntni ulash", callback_data: "aik:plusnourl" }],
+          [{ text: "🎁 Qo'lda Plus berish", callback_data: "aik:plusgive" }],
+          [{ text: config.enabled ? "⏸ Sotuvni to'xtatish" : "▶️ Sotuvni yoqish", callback_data: "aik:plustoggle" }],
+          [{ text: "🔄 Yangilash", callback_data: "aik:plus" }, { text: "⬅️ AI sozlamalari", callback_data: "aik:home" }],
+        ],
+      },
+    };
+  }
+
   async function saveSettings(changes) {
     await AiSettings.updateOne({ _id: "main" }, { $set: changes }, { upsert: true });
     settingsCache.at = 0;
@@ -752,8 +900,9 @@ function registerAiChat(bot, {
     const today = tashkentDay();
     const user = storedUser || {};
     const usedToday = user.day === today ? Number(user.todayCount) || 0 : 0;
-    if (settings.dailyLimit > 0 && usedToday >= settings.dailyLimit && userId !== ownerId) {
-      await ctx.reply(`🚫 Bugungi limit tugadi (${settings.dailyLimit} ta so'rov). Ertaga yana yozing.`);
+    const dailyLimit = userLimit(settings.dailyLimit, user);
+    if (dailyLimit > 0 && usedToday >= dailyLimit && userId !== ownerId) {
+      await replyLimitReached(ctx, `🚫 Bugungi limit tugadi (${dailyLimit} ta so'rov). Ertaga yana yozing.`, user);
       return;
     }
 
@@ -1259,6 +1408,7 @@ function registerAiChat(bot, {
             { text: "🎨 Cloudflare rasm", callback_data: "aik:cf" },
             { text: `🎭 Stikerlar: ${settings.stickerSet ? "yoqiq" : "o'chiq"}`, callback_data: "aik:stickers" },
           ],
+          ...(plus ? [[{ text: `⭐ ${PLUS_NAME} tarifi`, callback_data: "aik:plus" }]] : []),
           [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }],
         ],
       },
@@ -1456,8 +1606,27 @@ function registerAiChat(bot, {
         "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman.\n\n" +
           "Istalgan savolingizni yozing yoki rasm yuboring — javob beraman.\n" +
           "🆕 Yangi suhbat: /new",
+      await plusOnSale() ? { reply_markup: { inline_keyboard: [[plusButton]] } } : {},
     );
   });
+
+  if (plus) {
+    bot.command("plus", async (ctx) => {
+      if (ctx.chat?.type !== "private" || !ctx.from) return;
+      await trackAiUser(ctx);
+      const panel = await plusUserPanel(ctx.from.id);
+      await ctx.reply(panel.text, html(panel.markup));
+    });
+
+    bot.onCallbackData(/^plus:(home|buy)$/, async (ctx, match) => {
+      if (ctx.chat?.type !== "private" || !ctx.from) return void await ctx.answer();
+      await trackAiUser(ctx);
+      await ctx.answer();
+      if (match[1] === "buy") return sendPlusOrder(ctx);
+      const panel = await plusUserPanel(ctx.from.id);
+      await ctx.reply(panel.text, html(panel.markup));
+    });
+  }
 
   bot.command("new", async (ctx) => {
     await trackAiUser(ctx);
@@ -1613,7 +1782,8 @@ function registerAiChat(bot, {
     states.delete(ctx.from?.id);
     await ctx.reply(
       "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
-        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing.",
+        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing." +
+        (await plusOnSale() ? `\n⭐ 2 baravar ko'p limit: /plus` : ""),
     );
   });
 
@@ -1797,6 +1967,81 @@ function registerAiChat(bot, {
         await ctx.answer();
         await show(await statsPanel());
         return;
+      case "plus":
+        await ctx.answer();
+        states.delete(ctx.from.id);
+        if (plus) await show(await plusAdminPanel());
+        return;
+      case "plusnourl":
+        await ctx.answer({ text: "Mini App uchun serverda ommaviy HTTPS manzil (PUBLIC_API_URL) kerak.", show_alert: true });
+        return;
+      case "plusprice":
+      case "pluscard":
+      case "plusgive":
+        await ctx.answer();
+        states.set(ctx.from.id, { type: action });
+        await ctx.reply({
+          plusprice: `💰 ${PLUS_NAME} narxini so'mda yuboring (${plus.PLUS_DAYS} kun uchun). Masalan: 15000`,
+          pluscard: "💳 Pul tushadigan karta raqami va egasining ismini yuboring. Masalan:\n8600 1234 5678 9012 Ali Valiyev\n\n" +
+            "Bu karta @CardXabarBot'ga ulangan bo'lishi kerak. Uni xaridorlar ko'radi.",
+          plusgive: `🎁 ${plus.PLUS_DAYS} kun Plus beriladigan foydalanuvchining Telegram ID raqamini yuboring. ` +
+            "Summani adashib o'tkazgan xaridor uchun ham shundan foydalaning.",
+        }[action] + "\n\nBekor qilish: /cancel");
+        return;
+      case "plustoggle": {
+        const config = await plus.getConfig();
+        const missing = plusMissing(config, await getSettings());
+        if (!config.enabled && missing.length) {
+          await ctx.answer({ text: `Avval kiriting: ${missing.join(", ")}.`.slice(0, 200), show_alert: true });
+          return;
+        }
+        await plus.saveConfig({ enabled: !config.enabled });
+        await ctx.answer({ text: config.enabled ? "Sotuv to'xtatildi" : "Sotuv yoqildi" });
+        await show(await plusAdminPanel());
+        return;
+      }
+      case "plustest": {
+        await ctx.answer();
+        let note;
+        try {
+          const { total, income } = await plus.lastIncome();
+          const { cardNumber } = await plus.getConfig();
+          note = income
+            ? `✅ Oxirgi kirim o'qildi: <b>${money(income.amount)} so'm</b>${income.last4 ? `, karta •••• ${income.last4}` : ""}, ${shortDate(income.date)}` +
+              (income.last4 && cardNumber && !cardNumber.endsWith(income.last4)
+                ? "\n⚠️ Bu kirim sotuv kartasiga emas, boshqa kartaga tushgan. Karta raqami to'g'riligini tekshiring."
+                : "")
+            : total
+              ? "⚠️ CardXabar xabarlari ko'rindi, lekin ular orasida kirim (➕) topilmadi. Kartaga kichik summa o'tkazib, qayta tekshiring."
+              : "⚠️ Bu akkauntda @CardXabarBot xabarlari yo'q. Shu akkauntda CardXabar'ni ishga tushirib, kartangizni ulang.";
+        } catch (error) {
+          console.error(`@${doc.username} CardXabar sinovi:`, error.message);
+          note = "❌ CardXabar xabarlarini o'qib bo'lmadi. Birozdan keyin qayta urinib ko'ring.";
+        }
+        await show(await plusAdminPanel(note));
+        return;
+      }
+      case "plusout":
+        await ctx.answer();
+        await show({
+          text: "🔌 Akkaunt uzilsinmi?\n\nSotuv to'xtaydi va to'lovlar tekshirilmaydi. Faol Plus egalarining muddati saqlanadi.",
+          markup: { inline_keyboard: [[
+            { text: "✅ Ha, uzish", callback_data: "aik:plusoutok" }, { text: "❌ Yo'q", callback_data: "aik:plus" },
+          ]] },
+        });
+        return;
+      case "plusoutok": {
+        await ctx.answer();
+        let note = "✅ Akkaunt uzildi.";
+        try {
+          await plus.disconnect();
+        } catch (error) {
+          console.error(`@${doc.username} akkaunt uzilmadi:`, error.message);
+          note = "❌ Akkauntni uzib bo'lmadi. Qayta urinib ko'ring yoki Telegram → Sozlamalar → Qurilmalar bo'limidan sessiyani o'chiring.";
+        }
+        await show(await plusAdminPanel(note));
+        return;
+      }
       default:
         await ctx.answer();
     }
@@ -1900,6 +2145,45 @@ function registerAiChat(bot, {
       if (typeof ctx.answer === "function") await ctx.answer();
       const panel = await aiPanel();
       await ctx.reply(`✅ ${state.type === "request-limit" ? "Kunlik so'rov" : "Kunlik rasm"} limiti saqlandi: <b>${limit || "cheksiz"}</b>\n\n${panel.text}`, html(panel.markup));
+      return;
+    }
+    if (state.type === "plusprice") {
+      const price = Number(text.replace(/[\s.,']/g, ""));
+      if (!Number.isSafeInteger(price) || price < 1000 || price > 10_000_000) {
+        await ctx.reply("Narx 1 000 dan 10 000 000 so'mgacha butun son bo'lsin. Masalan: 15000");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await plus.saveConfig({ price });
+      const panel = await plusAdminPanel("✅ Narx saqlandi.");
+      await ctx.reply(panel.text, html(panel.markup));
+      return;
+    }
+    if (state.type === "pluscard") {
+      const match = /^((?:\d[\s-]*){16})(?!\d)([\s\S]*)$/.exec(text);
+      if (!match) {
+        await ctx.reply("16 xonali karta raqamini yuboring. Masalan: 8600 1234 5678 9012 Ali Valiyev");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await plus.saveConfig({
+        cardNumber: match[1].replace(/\D/g, ""),
+        cardOwner: match[2].replace(/\s+/g, " ").trim().slice(0, 60),
+      });
+      const panel = await plusAdminPanel("✅ Karta saqlandi.");
+      await ctx.reply(panel.text, html(panel.markup));
+      return;
+    }
+    if (state.type === "plusgive") {
+      const until = /^\d{1,15}$/.test(text) ? await plus.extendPlus(Number(text)) : null;
+      if (!until) {
+        await ctx.reply("Bunday foydalanuvchi topilmadi. U avval botga /start bosgan bo'lishi kerak. ID raqamni qayta yuboring yoki /cancel.");
+        return;
+      }
+      states.delete(ctx.from.id);
+      await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${shortDate(until)} gacha.`).catch(() => {});
+      const panel = await plusAdminPanel(`✅ ID ${text} uchun Plus ${shortDate(until)} gacha yoqildi.`);
+      await ctx.reply(panel.text, html(panel.markup));
       return;
     }
     if (state.type === "cf-account") {
@@ -2074,8 +2358,9 @@ function registerAiChat(bot, {
   async function checkImageLimit(ctx, settings, today) {
     const user = (await AiUsers.findOne({ _id: ctx.from.id })) || {};
     const used = user.imageDay === today ? Number(user.imageCount) || 0 : 0;
-    if (settings.imageDailyLimit > 0 && used >= settings.imageDailyLimit && ctx.from.id !== ownerId) {
-      await ctx.reply(`🚫 Bugungi rasm limiti tugadi (${settings.imageDailyLimit} ta rasm). Ertaga yana urinib ko'ring.`);
+    const limit = userLimit(settings.imageDailyLimit, user);
+    if (limit > 0 && used >= limit && ctx.from.id !== ownerId) {
+      await replyLimitReached(ctx, `🚫 Bugungi rasm limiti tugadi (${limit} ta rasm). Ertaga yana urinib ko'ring.`, user);
       return null;
     }
     return used;
@@ -2184,6 +2469,19 @@ function registerAiChat(bot, {
   }
 
   return {
+    ...(plus ? {
+      handleApiRequest: plus.handleApiRequest,
+      checkPayments: plus.tick,
+      // Telegram akkauntga ulanish botning ishga tushishini kechiktirmaydi va to'xtatib qo'ymaydi.
+      async start() {
+        plus.start().catch((error) => console.error(`@${doc.username} ${PLUS_NAME} ulanmadi:`, error.message));
+      },
+      stop: () => plus.stop(),
+      async delete() {
+        if ((await plus.getConfig()).sessionEncrypted) await plus.disconnect();
+        await plus.stop();
+      },
+    } : {}),
     async cancelPending(ctx) {
       const userId = ctx?.from?.id;
       const deletedState = states.delete(userId);
