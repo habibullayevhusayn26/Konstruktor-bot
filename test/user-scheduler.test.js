@@ -798,7 +798,7 @@ test("Mini App URL requires HTTPS and preserves the configured path prefix", () 
   );
 });
 
-test("Mini App login UI keeps the original layout", () => {
+test("Mini App login UI has every step and matches its script", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const html = fs.readFileSync(
@@ -813,7 +813,7 @@ test("Mini App login UI keeps the original layout", () => {
   assert.match(html, /Login kodini kiriting/);
   assert.match(html, /Ikki bosqichli parol/);
   assert.match(html, /class="otp"/);
-  assert.match(html, /<div class="steps"/);
+  assert.match(html, /<div class="steps glass"/);
   assert.doesNotMatch(html, /<span class="pre">\+998<\/span>/);
   assert.match(html, /placeholder="\+998 90 123 45 67"/);
   assert.match(html, /Ushbu akkaunt meniki va/);
@@ -821,6 +821,14 @@ test("Mini App login UI keeps the original layout", () => {
   assert.match(html, /\.consent a \{ color: var\(--accent\);/);
   assert.match(script, /otpCells/);
   assert.match(script, /phoneNumber/);
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+  for (const [, id] of script.matchAll(/\$\("([^"]+)"\)/g)) assert.ok(ids.has(id), `#${id} sahifada yo'q`);
+  for (const name of ["phone", "password", "email", "email-code"]) {
+    for (const part of ["", "Form", "Group", "Status", "Btn"]) assert.ok(ids.has(name + part), `#${name}${part} sahifada yo'q`);
+    assert.ok(ids.has(`v-${name}`));
+  }
+  // CSP sahifa ichidagi skriptni taqiqlaydi.
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)|\son\w+=/);
 });
 
 test("personal chat picker Mini App has a searchable list and selection controls", () => {
