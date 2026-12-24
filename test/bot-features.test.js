@@ -2597,3 +2597,57 @@ test("missed users are restored to statistics with their first-use date", async 
   assert.equal(operations[0].updateOne.filter.userId, 71);
   assert.equal(await backfillSubscribers({ doc: { _id: 7, type: "qr" }, Subs }), 0);
 });
+
+test("required subscription is enforced in AI Chat and User Bot without blocking groups or payments", async () => {
+  const { registerSubscriptionGate } = require("../bots/admin-panel");
+  for (const type of ["ai-chat", "user-scheduler"]) {
+    const bot = new BotConstructor("test-token", { disableLoading: true });
+    const doc = {
+      _id: 458, ownerId: 1, username: "gate_bot", type,
+      requiredChannels: [{ chatId: -1001, title: "Kanal", link: "https://t.me/test_channel" }],
+    };
+    bot.config = doc;
+    let status = "left";
+    let handled = 0;
+    let payments = 0;
+    const saved = new Set();
+    const replies = [];
+    bot.api = async (method) => (method === "getChatMember" ? { status } : { message_id: 1 });
+    bot.sendMessage = async (chatId, text, options) => replies.push({ chatId, text, options });
+    registerSubscriptionGate(bot, {
+      doc,
+      Subs: {
+        updateOne: async ({ userId }) => {
+          const upsertedCount = saved.has(userId) ? 0 : 1;
+          saved.add(userId);
+          return { upsertedCount };
+        },
+      },
+    });
+    bot.onText(/^salom$/, async () => handled++);
+    bot.onUpdate("pre_checkout_query", async () => payments++);
+    bot.onUpdate("successful_payment", async () => payments++);
+    const send = (id, chat = { id, type: "private" }, extra = { text: "salom" }) =>
+      bot.processUpdate({ message: { chat, from: { id }, ...extra } });
+
+    await send(7);
+    assert.equal(handled, 0, type);
+    assert.ok(saved.has(7));
+    const gate = replies.filter((reply) => reply.chatId === 7);
+    assert.equal(gate.length, 1);
+    assert.equal(gate[0].options.reply_markup.inline_keyboard[0][0].url, "https://t.me/test_channel");
+
+    await send(7, { id: -5, type: "supergroup" });
+    assert.equal(handled, 1);
+    await send(1);
+    assert.equal(handled, 2);
+
+    await bot.processUpdate({ pre_checkout_query: { id: "q", from: { id: 7 } } });
+    await send(7, undefined, { successful_payment: {} });
+    assert.equal(payments, 2);
+
+    status = "member";
+    await send(7);
+    assert.equal(handled, 3);
+  }
+});

@@ -168,18 +168,17 @@ function registerSubscriptionGate(bot, { doc, Subs }) {
 
   bot.use(async (ctx) => {
     if (!ctx.from || !ctx.chat) return;
+    // To'lov hech qachon to'silmaydi: aks holda pul yechilib, xizmat berilmay qoladi.
+    if (ctx.preCheckoutQuery || ctx.message?.successful_payment) return;
     if (doc.type === "ai-chat" || doc.type === "user-scheduler") {
-      // Bu botlarda obuna tekshirilmaydi, lekin foydalanuvchi statistika va
-      // ommaviy xabar uchun baribir ro'yxatga olinishi kerak.
-      if (ctx.chat.type === "private") {
-        try {
-          await persistSubscriber(ctx);
-        } catch (error) {
-          console.error(`@${doc.username} foydalanuvchisini saqlab bo'lmadi:`, error.message);
-        }
+      // Bu botlar guruhlarda ham ishlaydi, obuna faqat shaxsiy chatda tekshiriladi.
+      if (ctx.chat.type !== "private") return;
+      // Obuna bo'lmaganlar ham statistikada ko'rinishi uchun oldindan yoziladi.
+      try {
+        await persistSubscriber(ctx);
+      } catch (error) {
+        console.error(`@${doc.username} foydalanuvchisini saqlab bo'lmadi:`, error.message);
       }
-      ctx.handled = false;
-      return;
     }
     if (ctx.chat.type !== "private") {
       ctx.handled = true;
