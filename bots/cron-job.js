@@ -107,14 +107,13 @@ const quote = (lines) => `<blockquote>${lines.join("\n")}</blockquote>`;
 /**
  * Sahifa matnini eng kichik shriftli rich message'ga aylantiradi. <h6> hujjatda
  * "eng kichik" deyilgan, lekin Telegram uni qalin va katta chizadi; amalda eng
- * mayda matn — <footer>.
+ * mayda matn — <footer>. Iqtibos ichida ham har bir qator alohida <footer> bo'ladi.
  */
 const smallText = (text) => text
-  .replace(/<\/?blockquote>/g, "")
   .replace(/<code>(\d\d-\d\d [\d:]+)<\/code>/g, "$1") // monospace vaqt keng joy oladi
   .replace(/\n {5}/g, " · ") // ish nomi log bilan bitta qatorda
-  .split(/(<pre>[\s\S]*?<\/pre>)/)
-  .flatMap((part) => (part.startsWith("<pre>")
+  .split(/(<pre>[\s\S]*?<\/pre>|<\/?blockquote>)/)
+  .flatMap((part) => (/^<(?:pre|\/?blockquote)>/.test(part)
     ? [part]
     : part.split("\n").filter((line) => line.trim()).map((line) => `<footer>${line}</footer>`)))
   .join("");
@@ -474,7 +473,7 @@ function registerCronJob(bot, {
   const logPage = (job, log) => ({
     small: true,
     text:
-      `📜 <b>${esc(job.title)}</b>\n\n` +
+      `📜 <b>${esc(job.title)}</b>\n\n<blockquote>` +
       `🗓 ${fmtDate(log.at)}${log.manual ? " (qo'lda)" : ""}\n` +
       `Natija: <b>${log.ok ? "✅ muvaffaqiyatli" : "❌ xato"}</b>\n` +
       `Javob kodi: <b>${log.status ?? "—"}</b>\n` +
@@ -482,6 +481,7 @@ function registerCronJob(bot, {
       (log.error && !log.status ? `\n❗ ${esc(log.error)}` : "") +
       (log.ok ? "" : `\n\n${reasonText(log)}`) +
       (log.truncated ? "\n\nℹ️ Javob katta edi: faqat boshi o'qildi, qolgani yuklanmadi. Bu xato emas." : "") +
+      "</blockquote>" +
       (log.body ? `\n\n<b>Javob boshi:</b>\n<pre>${esc(log.body)}</pre>` : ""),
     rows: [[{ text: "⬅️ Loglar", callback_data: `cr:l:${job._id}:0` }]],
   });

@@ -427,7 +427,7 @@ test("logs explain why a run failed", async () => {
   assert.match(s.page(), /faqat boshi o'qildi/);
 });
 
-test("logs use small footer text and fall back to plain text", async () => {
+test("logs use small footer text inside a quote and fall back to plain text", async () => {
   const s = setup();
   const job = await s.create();
   await s.runDue(job);
@@ -435,11 +435,11 @@ test("logs use small footer text and fall back to plain text", async () => {
   const { rich_message: rich, text } = s.last("editMessageText");
   assert.equal(text, undefined);
   assert.match(rich.html, /<footer>✅ \d\d-\d\d [\d:]{8} · HTTP 200 · 12 ms · example\.com<\/footer>/);
-  assert.equal(rich.html.replace(/<footer>.*?<\/footer>/g, ""), "");
+  assert.equal(rich.html.replace(/<footer>.*?<\/footer>/g, ""), "<blockquote></blockquote>");
 
   await s.press(`cr:run:${job._id}`);
   const sent = s.last("sendRichMessage").rich_message.html;
-  assert.match(sent, /<\/footer><pre>&lt;b&gt;done&lt;\/b&gt;<\/pre>$/);
+  assert.match(sent, /<blockquote><footer>🗓 .*<\/footer><\/blockquote>.*<\/footer><pre>&lt;b&gt;done&lt;\/b&gt;<\/pre>$/);
   assert.equal(s.calls.some((call) => call.method === "sendDocument"), false);
 
   const api = s.bot.api;
