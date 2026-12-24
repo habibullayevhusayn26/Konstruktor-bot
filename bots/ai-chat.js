@@ -165,6 +165,14 @@ const maskKey = (key) => `${key.slice(0, 6)}…${key.slice(-4)}`;
 const tashkentDay = (date = new Date()) =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(date);
 
+// Limit to'lib borishi: 10 katak, 70% dan sariq, tugaganda qizil.
+function usageBar(used, total) {
+  const share = Math.min(1, used / total);
+  const filled = used > 0 ? Math.max(1, Math.floor(share * 10)) : 0;
+  const cell = share >= 1 ? "🟥" : share >= 0.7 ? "🟨" : "🟩";
+  return `${cell.repeat(filled)}${"⬜".repeat(10 - filled)} ${Math.floor(share * 100)}%`;
+}
+
 /** Kunlik limitlar yangilanguncha (Toshkent yarim tuni) qolgan vaqt. */
 function untilLimitReset(date = new Date()) {
   const midnight = new Date(`${tashkentDay(date)}T00:00:00+05:00`).getTime() + 86_400_000;
@@ -1670,26 +1678,51 @@ function registerAiChat(bot, {
     const [settings, stored] = await Promise.all([getSettings(), AiUsers.findOne({ _id: ctx.from.id })]);
     const user = stored || {};
     const today = tashkentDay();
-    const row = (icon, label, limit, used) => {
+    const usage = (icon, label, limit, used) => {
       const total = isOwner(ctx) ? 0 : userLimit(limit, user);
-      return `${icon} ${label}: ` + (total
-        ? `<b>${used}/${total}</b> ishlatildi, <b>${Math.max(0, total - used)} ta</b> qoldi\n`
-        : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`);
+      return { icon, label, used, total, left: Math.max(0, total - used) };
     };
+    const rows = [
+      usage("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0),
+      usage("🎨", "Rasmlar", settings.imageDailyLimit, user.imageDay === today ? Number(user.imageCount) || 0 : 0),
+    ];
     const plan = isOwner(ctx)
       ? "👑 Bot egasi"
       : isPlus(user) ? `⭐ ${PLUS_NAME} (${dayMonthYear(new Date(user.plusUntil))} gacha)` : "🆓 Bepul";
-    const limited = !isOwner(ctx) && (settings.dailyLimit > 0 || settings.imageDailyLimit > 0);
+    const limited = rows.some((row) => row.total > 0);
     const offer = !isOwner(ctx) && !isPlus(user) && await plusOnSale();
-    await ctx.reply(
-      "📊 <b>Bugungi limitingiz</b>\n\n" +
-        `Tarif: <b>${plan}</b>\n\n` +
-        row("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0) +
-        row("🎨", "Rasmlar", settings.imageDailyLimit, user.imageDay === today ? Number(user.imageCount) || 0 : 0) +
-        (limited ? `\n🔄 Yangilanishiga <b>${untilLimitReset()}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
-        (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
-      html(offer ? { inline_keyboard: [[plusButton]] } : undefined),
-    );
+    const reply_markup = offer ? { inline_keyboard: [[plusButton]] } : undefined;
+    const left = untilLimitReset();
+    try {
+      // Rich Message: sarlavha, jadval va to'lib boruvchi chiziq.
+      await bot.api("sendRichMessage", {
+        chat_id: ctx.chat.id,
+        rich_message: {
+          html:
+            `<h2>📊 Bugungi limitingiz</h2><p>Tarif: <mark><b>${plan}</b></mark></p>` +
+            "<table bordered><tr><th>Tur</th><th>Ishlatildi</th><th>Qoldi</th></tr>" +
+            rows.map(({ icon, label, used, total, left: rest }) =>
+              `<tr><td>${icon} ${label}</td><td align="center">${total ? `${used} / ${total}` : used}</td>` +
+              `<td align="center"><b>${total ? `${rest} ta` : "♾ cheksiz"}</b></td></tr>` +
+              (total ? `<tr><td colspan="3" align="center">${usageBar(used, total)}</td></tr>` : "")).join("") +
+            "</table>" +
+            (limited ? `<h4>🔄 ${left}dan keyin yangilanadi</h4><footer>Har kuni soat 00:00 da, Toshkent vaqti</footer>` : "") +
+            (offer ? `<blockquote>⭐ <b>${PLUS_NAME}</b> bilan limitingiz 2 baravar ko'payadi.</blockquote>` : ""),
+        },
+        ...(reply_markup ? { reply_markup } : {}),
+      });
+    } catch (error) {
+      console.error(`@${doc.username} /limit jadvali o'tmadi:`, error.message);
+      await ctx.reply(
+        `📊 <b>Bugungi limitingiz</b>\n\nTarif: <b>${plan}</b>\n\n` +
+          rows.map(({ icon, label, used, total, left: rest }) => `${icon} ${label}: ` + (total
+            ? `<b>${used}/${total}</b> ishlatildi, <b>${rest} ta</b> qoldi\n${usageBar(used, total)}\n`
+            : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`)).join("") +
+          (limited ? `\n🔄 Yangilanishiga <b>${left}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
+          (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
+        html(reply_markup),
+      );
+    }
   });
 
   if (plus) {
@@ -2595,3 +2628,4 @@ module.exports.classifyGeminiError = classifyGeminiError;
 module.exports.DEFAULT_MODEL = DEFAULT_MODEL;
 module.exports.tashkentClock = tashkentClock;
 module.exports.untilLimitReset = untilLimitReset;
+module.exports.usageBar = usageBar;

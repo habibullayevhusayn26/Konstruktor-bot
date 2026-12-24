@@ -1525,16 +1525,31 @@ test("/limit shows usage, plan and the time left until the reset", async (t) => 
   await addKeys(h, GOOD_KEY);
   await h.say(USER, "salom");
   await h.say(USER, "/limit");
-  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
-  assert.match(last().text, /🆓 Bepul[\s\S]*So'rovlar: <b>1\/3<\/b> ishlatildi, <b>2 ta<\/b> qoldi[\s\S]*Rasmlar: <b>0 ta<\/b> ishlatildi, limit cheksiz[\s\S]*Yangilanishiga/);
+  const { usageBar } = registerAiChat;
+  assert.equal(usageBar(0, 3), "⬜".repeat(10) + " 0%");
+  assert.equal(usageBar(1, 200), "🟩" + "⬜".repeat(9) + " 0%");
+  assert.equal(usageBar(8, 10), "🟨".repeat(8) + "⬜⬜ 80%");
+  assert.equal(usageBar(9, 3), "🟥".repeat(10) + " 100%");
+
+  const last = (id = USER) => h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === id).at(-1).payload;
+  assert.match(last().rich_message.html, /🆓 Bepul[\s\S]*So'rovlar<\/td><td align="center">1 \/ 3<\/td><td align="center"><b>2 ta<\/b>[\s\S]*🟩🟩🟩⬜[\s\S]*Rasmlar<\/td><td align="center">0<\/td><td align="center"><b>♾ cheksiz[\s\S]*yangilanadi/);
   assert.equal(last().reply_markup.inline_keyboard[0][0].callback_data, "plus:home");
 
   await h.db.AiUsers.updateOne({ _id: USER }, { $set: { plusUntil: new Date(Date.now() + 86_400_000), day: "2020-01-01" } });
   await h.say(USER, "/limit");
-  assert.match(last().text, /Astra Plus \(\d\d\.\d\d\.\d{4} gacha\)[\s\S]*<b>0\/6<\/b>/);
+  assert.match(last().rich_message.html, /Astra Plus \(\d\d\.\d\d\.\d{4} gacha\)[\s\S]*0 \/ 6/);
   assert.equal(last().reply_markup, undefined);
 
   await h.say(OWNER, "/limit");
-  assert.match(h.texts(OWNER).at(-1), /Bot egasi[\s\S]*limit cheksiz/);
-  assert.doesNotMatch(h.texts(OWNER).at(-1), /Yangilanishiga/);
+  assert.match(last(OWNER).rich_message.html, /Bot egasi[\s\S]*cheksiz/);
+  assert.doesNotMatch(last(OWNER).rich_message.html, /yangilanadi/);
+
+  // Telegram jadvalni qabul qilmasa, oddiy matn boradi.
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => {
+    if (method === "sendRichMessage") throw new Error("Not Found");
+    return api(method, payload);
+  };
+  await h.say(USER, "/limit");
+  assert.match(h.texts(USER).at(-1), /<b>0\/6<\/b> ishlatildi, <b>6 ta<\/b> qoldi[\s\S]*Yangilanishiga/);
 });
