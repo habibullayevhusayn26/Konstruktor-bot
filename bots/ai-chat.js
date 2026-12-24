@@ -302,6 +302,48 @@ function registerAiChat(bot, {
     })).catch(() => {});
   }
 
+  async function trackAiUser(ctx) {
+    if (ctx.chat?.type !== "private" || !ctx.from) return false;
+    const userId = ctx.from.id;
+    const userInfo = {
+      firstName: ctx.from.first_name || "",
+      username: ctx.from.username || null,
+    };
+    const now = new Date();
+    const result = await AiUsers.updateOne(
+      { _id: userId },
+      {
+        $setOnInsert: {
+          ...userInfo,
+          firstAt: now,
+        },
+      },
+      { upsert: true },
+    );
+    let isNew = result.upsertedCount > 0;
+    if (!isNew) {
+      const firstUse = await AiUsers.updateOne(
+        { _id: userId, firstAt: { $exists: false } },
+        { $set: { ...userInfo, firstAt: now } },
+      );
+      isNew = firstUse.matchedCount > 0;
+    }
+
+    if (isNew && Number(userId) !== ownerId) {
+      const name = ctx.from.username
+        ? `@${esc(ctx.from.username)}`
+        : esc(ctx.from.first_name || `ID ${userId}`);
+      await bot.sendMessage(
+        ownerId,
+        `👤 <b>AI Chat'ga yangi foydalanuvchi</b>\n${name}\nTelegram ID: <code>${userId}</code>`,
+        html({ inline_keyboard: [[{ text: "📊 AI statistika", callback_data: "aik:stats" }]] }),
+      ).catch((error) =>
+        console.error(`AI Chat yangi foydalanuvchisi haqida xabar yuborilmadi:`, error.message),
+      );
+    }
+    return isNew;
+  }
+
   /* ---------- Tokenlar ---------- */
   async function addKey(raw) {
     const key = String(raw || "").trim();
@@ -634,6 +676,7 @@ function registerAiChat(bot, {
 
   async function handleChat(ctx, { text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false }) {
     const userId = ctx.from.id;
+    await trackAiUser(ctx);
     if (inFlight.has(userId)) {
       await ctx.reply("⏳ Oldingi savolingizga javob tayyorlanmoqda, biroz kuting.");
       return;
@@ -1044,11 +1087,17 @@ function registerAiChat(bot, {
 
   async function showUserApiSettings(ctx) {
     if (ctx.chat?.type !== "private" || !ctx.from) return;
+    await trackAiUser(ctx);
     const panel = await userApiPanel(ctx.from.id);
     await ctx.reply(panel.text, html(panel.markup));
   }
 
   async function issueUserApiKey(ctx) {
+    await trackAiUser(ctx);
+    await AiUsers.updateOne(
+      { _id: ctx.from.id, apiDailyLimit: { $exists: false } },
+      { $set: { apiDailyLimit: DEFAULT_API_DAILY_LIMIT } },
+    );
     const apiKey = `kbai_${crypto.randomBytes(32).toString("hex")}`;
     await AiUsers.updateOne(
       { _id: ctx.from.id },
@@ -1165,9 +1214,9 @@ function registerAiChat(bot, {
       days.push({ day, requests: record.requests || 0, tokens: record.tokens || 0 });
     }
     const today = tashkentDay();
-    const users = await AiUsers.countDocuments({});
-    const activeToday = await AiUsers.countDocuments({ day: today });
-    const top = await AiUsers.find({}).sort({ total: -1 }).limit(5).toArray();
+    const users = await AiUsers.countDocuments({ firstAt: { $exists: true } });
+    const activeToday = await AiUsers.countDocuments({ firstAt: { $exists: true }, day: today });
+    const top = await AiUsers.find({ firstAt: { $exists: true } }).sort({ total: -1 }).limit(5).toArray();
     const week = days.reduce((sum, item) => sum + item.requests, 0);
     return {
       text:
@@ -1188,6 +1237,7 @@ function registerAiChat(bot, {
   /* ---------- Buyruqlar ---------- */
   bot.command("start", async (ctx) => {
     if (ctx.chat?.type !== "private") return;
+    await trackAiUser(ctx);
     states.delete(ctx.from?.id);
     await ctx.reply(
       bot.config?.welcome ||
@@ -1199,6 +1249,7 @@ function registerAiChat(bot, {
   });
 
   bot.command("new", async (ctx) => {
+    await trackAiUser(ctx);
     memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
     await AiUsers.updateOne({ _id: ctx.from.id }, { $set: { history: [] } });
@@ -1206,6 +1257,7 @@ function registerAiChat(bot, {
   });
 
   async function saveUserMemory(ctx, rawText) {
+    await trackAiUser(ctx);
     const text = String(rawText || "").trim();
     if (!text) return;
     if (text.length > MEMORY_CHARS) {
@@ -1258,6 +1310,7 @@ function registerAiChat(bot, {
   }
 
   async function manageUserMemory(ctx, rawText) {
+    await trackAiUser(ctx);
     let text = String(rawText || "").trim();
     const lower = text.toLowerCase();
     let memories = await getUserMemories(ctx.from.id);
@@ -1319,6 +1372,7 @@ function registerAiChat(bot, {
   });
 
   bot.command("help", async (ctx) => {
+    await trackAiUser(ctx);
     memoryStates.delete(ctx.from?.id);
     states.delete(ctx.from?.id);
     await ctx.reply(
@@ -1712,6 +1766,7 @@ function registerAiChat(bot, {
               : null;
     if (!media) return;
 
+    await trackAiUser(ctx);
     ctx.handled = true;
     let downloaded;
     try {
@@ -1747,6 +1802,7 @@ function registerAiChat(bot, {
       /\b(?:app\s*icon|avatar\s*logo|logo|illustration|render)\b/i.test(text) ||
       /generate\s+(?:an?\s+)?image|image\s*:/i.test(text);
     if (imageIntent) {
+      await trackAiUser(ctx);
       const prompt = text
         .replace(/^(?:menga\s+)?/i, "")
         .replace(/(?:rasm|surat|tasvir|picture|image)\s*(?:ni|n)?\s*(?:yaratib\s+ber|yasa[b]?\s+ber|yasa[b]?|yarat|chizib\s+ber|chiz|hosil qil|generat(?:e)?(?:\s+qil)?|yubor(?:ib\s+ber)?)[,:;-]?\s*/i, "")

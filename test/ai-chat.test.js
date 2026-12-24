@@ -77,8 +77,10 @@ function fakeCollection() {
     },
     async updateOne(filter, update, options = {}) {
       let doc = list(filter)[0];
+      let inserted = false;
       if (!doc) {
         if (!options.upsert) return { matchedCount: 0 };
+        inserted = true;
         doc = { _id: filter._id, ...(update.$setOnInsert || {}) };
         docs.set(doc._id, doc);
       }
@@ -88,11 +90,11 @@ function fakeCollection() {
             doc[key] = evaluateExpression(value, doc);
           }
         }
-        return { matchedCount: 1 };
+        return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
       }
       Object.assign(doc, update.$set || {});
       for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
-      return { matchedCount: 1 };
+      return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
     },
   };
 }
@@ -252,6 +254,27 @@ test("users chat with Gemini and history is kept between messages", async () => 
   assert.equal(user.total, 2);
   await h.say(USER, "/new");
   assert.deepEqual((await h.db.AiUsers.findOne({ _id: USER })).history, []);
+});
+
+test("AI Chat records new users on start, notifies the owner once, and includes them in stats", async () => {
+  const h = setup();
+  await h.say(USER, "/start");
+  await h.say(USER, "/start");
+
+  const user = await h.db.AiUsers.findOne({ _id: USER });
+  assert.ok(user.firstAt instanceof Date);
+  assert.equal(user.firstName, `U${USER}`);
+  const notifications = h.calls.filter((call) =>
+    call.method === "sendMessage" &&
+    call.payload.chat_id === OWNER &&
+    /AI Chat'ga yangi foydalanuvchi/.test(call.payload.text),
+  );
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].payload.text, new RegExp(`Telegram ID: <code>${USER}</code>`));
+
+  await h.press(OWNER, "aik:stats");
+  const stats = h.calls.filter((call) => call.method === "editMessageText").at(-1)?.payload.text;
+  assert.match(stats, /AI'dan foydalanganlar: <b>1<\/b>/);
 });
 
 test("current exchange-rate questions include live CBU context", async () => {
