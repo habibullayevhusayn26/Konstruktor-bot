@@ -1514,3 +1514,27 @@ test("/senzurasiz toggles the candid tone for the owner only", async () => {
   await h.say(OWNER, "/senzurasiz");
   assert.doesNotMatch(await promptFor(OWNER), /Ochiq rejim yoqilgan/);
 });
+
+test("/limit shows usage, plan and the time left until the reset", async (t) => {
+  const { untilLimitReset } = registerAiChat;
+  assert.equal(untilLimitReset(new Date("2026-12-24T18:31:00Z")), "29 daqiqa");
+  assert.equal(untilLimitReset(new Date("2026-12-24T19:00:00Z")), "24 soat");
+  assert.equal(untilLimitReset(new Date("2026-12-24T10:15:00Z")), "8 soat 45 daqiqa");
+
+  const h = await plusSetup(t, { limits: { dailyLimit: 3, imageDailyLimit: 0 } });
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "salom");
+  await h.say(USER, "/limit");
+  const last = () => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload;
+  assert.match(last().text, /🆓 Bepul[\s\S]*So'rovlar: <b>1\/3<\/b> ishlatildi, <b>2 ta<\/b> qoldi[\s\S]*Rasmlar: <b>0 ta<\/b> ishlatildi, limit cheksiz[\s\S]*Yangilanishiga/);
+  assert.equal(last().reply_markup.inline_keyboard[0][0].callback_data, "plus:home");
+
+  await h.db.AiUsers.updateOne({ _id: USER }, { $set: { plusUntil: new Date(Date.now() + 86_400_000), day: "2020-01-01" } });
+  await h.say(USER, "/limit");
+  assert.match(last().text, /Astra Plus \(\d\d\.\d\d\.\d{4} gacha\)[\s\S]*<b>0\/6<\/b>/);
+  assert.equal(last().reply_markup, undefined);
+
+  await h.say(OWNER, "/limit");
+  assert.match(h.texts(OWNER).at(-1), /Bot egasi[\s\S]*limit cheksiz/);
+  assert.doesNotMatch(h.texts(OWNER).at(-1), /Yangilanishiga/);
+});

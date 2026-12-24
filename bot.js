@@ -282,6 +282,7 @@ async function startChild(doc) {
   await child.api("setMyCommands", {
     commands: [
       { command: "start", description: "Boshlash" },
+      ...(doc.type === "ai-chat" ? [{ command: "limit", description: "Limitim va tarifim" }] : []),
       { command: "admin", description: "Admin panel" },
       { command: "cancel", description: "Amalni bekor qilish" },
     ],

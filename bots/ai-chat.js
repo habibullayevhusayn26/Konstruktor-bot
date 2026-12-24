@@ -158,12 +158,20 @@ const money = (value) => String(value).replace(/\B(?=(\d{3})+$)/g, " ");
 const isPlus = (user) => new Date(user?.plusUntil || 0).getTime() > Date.now();
 /** 0 — cheksiz; Plus egalariga limit ikki baravar. */
 const userLimit = (limit, user) => (isPlus(user) ? limit * PLUS_MULTIPLIER : limit);
-const shortDate = (date) =>
+const dayMonthYear = (date) =>
   new Intl.DateTimeFormat("ru-RU", { timeZone: "Asia/Tashkent", day: "2-digit", month: "2-digit", year: "numeric" }).format(date);
 const keyHash = (key) => crypto.createHash("sha256").update(key).digest("hex");
 const maskKey = (key) => `${key.slice(0, 6)}…${key.slice(-4)}`;
 const tashkentDay = (date = new Date()) =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(date);
+
+/** Kunlik limitlar yangilanguncha (Toshkent yarim tuni) qolgan vaqt. */
+function untilLimitReset(date = new Date()) {
+  const midnight = new Date(`${tashkentDay(date)}T00:00:00+05:00`).getTime() + 86_400_000;
+  const minutes = Math.max(1, Math.ceil((midnight - date.getTime()) / 60_000));
+  const hours = Math.floor(minutes / 60);
+  return [hours && `${hours} soat`, minutes % 60 && `${minutes % 60} daqiqa`].filter(Boolean).join(" ");
+}
 
 const WEEKDAYS = ["yakshanba", "dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba"];
 /** Model soatni o'zi bilmaydi: aniq vaqt har so'rovda beriladi. */
@@ -455,7 +463,7 @@ function registerAiChat(bot, {
     onGranted: async (order, until) => {
       await bot.sendMessage(
         order.userId,
-        `🎉 <b>To'lov qabul qilindi!</b>\n\n⭐ ${PLUS_NAME} faollashdi: <b>${shortDate(until)}</b> gacha.\nEndi so'rov va rasm limitingiz 2 baravar ko'p.`,
+        `🎉 <b>To'lov qabul qilindi!</b>\n\n⭐ ${PLUS_NAME} faollashdi: <b>${dayMonthYear(until)}</b> gacha.\nEndi so'rov va rasm limitingiz 2 baravar ko'p.`,
         html(),
       ).catch(() => {});
       await bot.sendMessage(
@@ -505,7 +513,7 @@ function registerAiChat(bot, {
     return {
       text:
         `⭐ <b>${PLUS_NAME}</b>\n\n` +
-        (isPlus(user) ? `✅ Sizda faol: <b>${shortDate(new Date(user.plusUntil))}</b> gacha\n\n` : "") +
+        (isPlus(user) ? `✅ Sizda faol: <b>${dayMonthYear(new Date(user.plusUntil))}</b> gacha\n\n` : "") +
         row("💬", "So'rovlar", settings.dailyLimit) +
         row("🎨", "Rasmlar", settings.imageDailyLimit) +
         (onSale
@@ -1656,6 +1664,34 @@ function registerAiChat(bot, {
     );
   });
 
+  bot.command("limit", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    await trackAiUser(ctx);
+    const [settings, stored] = await Promise.all([getSettings(), AiUsers.findOne({ _id: ctx.from.id })]);
+    const user = stored || {};
+    const today = tashkentDay();
+    const row = (icon, label, limit, used) => {
+      const total = isOwner(ctx) ? 0 : userLimit(limit, user);
+      return `${icon} ${label}: ` + (total
+        ? `<b>${used}/${total}</b> ishlatildi, <b>${Math.max(0, total - used)} ta</b> qoldi\n`
+        : `<b>${used} ta</b> ishlatildi, limit cheksiz\n`);
+    };
+    const plan = isOwner(ctx)
+      ? "👑 Bot egasi"
+      : isPlus(user) ? `⭐ ${PLUS_NAME} (${dayMonthYear(new Date(user.plusUntil))} gacha)` : "🆓 Bepul";
+    const limited = !isOwner(ctx) && (settings.dailyLimit > 0 || settings.imageDailyLimit > 0);
+    const offer = !isOwner(ctx) && !isPlus(user) && await plusOnSale();
+    await ctx.reply(
+      "📊 <b>Bugungi limitingiz</b>\n\n" +
+        `Tarif: <b>${plan}</b>\n\n` +
+        row("💬", "So'rovlar", settings.dailyLimit, user.day === today ? Number(user.todayCount) || 0 : 0) +
+        row("🎨", "Rasmlar", settings.imageDailyLimit, user.imageDay === today ? Number(user.imageCount) || 0 : 0) +
+        (limited ? `\n🔄 Yangilanishiga <b>${untilLimitReset()}</b> qoldi (har kuni soat 00:00 da, Toshkent vaqti)` : "") +
+        (offer ? `\n\n⭐ ${PLUS_NAME} bilan limitingiz 2 baravar ko'payadi.` : ""),
+      html(offer ? { inline_keyboard: [[plusButton]] } : undefined),
+    );
+  });
+
   if (plus) {
     bot.command("plus", async (ctx) => {
       if (ctx.chat?.type !== "private" || !ctx.from) return;
@@ -1828,7 +1864,7 @@ function registerAiChat(bot, {
     states.delete(ctx.from?.id);
     await ctx.reply(
       "ℹ️ Menga matn yoki rasm (izoh bilan) yuboring — sun'iy intellekt javob beradi.\n" +
-        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing." +
+        "Bot oldingi xabarlaringizni eslab qoladi. Mavzuni almashtirish uchun /new, doimiy ma'lumot saqlash uchun /xotira bosing.\n📊 Limit va tarifingiz: /limit" +
         (await plusOnSale() ? `\n⭐ 2 baravar ko'p limit: /plus` : ""),
     );
   });
@@ -2067,7 +2103,7 @@ function registerAiChat(bot, {
           const { total, income } = await plus.lastIncome();
           const { cardNumber } = await plus.getConfig();
           note = income
-            ? `✅ Oxirgi kirim o'qildi: <b>${money(income.amount)} so'm</b>${income.last4 ? `, karta •••• ${income.last4}` : ""}, ${shortDate(income.date)}` +
+            ? `✅ Oxirgi kirim o'qildi: <b>${money(income.amount)} so'm</b>${income.last4 ? `, karta •••• ${income.last4}` : ""}, ${dayMonthYear(income.date)}` +
               (income.last4 && cardNumber && !cardNumber.endsWith(income.last4)
                 ? "\n⚠️ Bu kirim sotuv kartasiga emas, boshqa kartaga tushgan. Karta raqami to'g'riligini tekshiring."
                 : "")
@@ -2241,8 +2277,8 @@ function registerAiChat(bot, {
         return;
       }
       states.delete(ctx.from.id);
-      await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${shortDate(until)} gacha.`).catch(() => {});
-      const panel = await plusAdminPanel(`✅ ID ${text} uchun Plus ${shortDate(until)} gacha yoqildi.`);
+      await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${dayMonthYear(until)} gacha.`).catch(() => {});
+      const panel = await plusAdminPanel(`✅ ID ${text} uchun Plus ${dayMonthYear(until)} gacha yoqildi.`);
       await ctx.reply(panel.text, html(panel.markup));
       return;
     }
@@ -2558,3 +2594,4 @@ module.exports.trimHistory = trimHistory;
 module.exports.classifyGeminiError = classifyGeminiError;
 module.exports.DEFAULT_MODEL = DEFAULT_MODEL;
 module.exports.tashkentClock = tashkentClock;
+module.exports.untilLimitReset = untilLimitReset;
