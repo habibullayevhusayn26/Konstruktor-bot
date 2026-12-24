@@ -337,7 +337,11 @@ function createPremiumTransformer({ pauseMs = 10 * 60 * 1000, onFallback } = {})
   };
 }
 
+/** Cron Job botning logotipi: faqat shu bot xabarlarida ⏰ o'rniga chiqadi. */
+const CRON_LOGO = Object.freeze({ "⏰": "5291757144440356478" });
+
 module.exports = {
+  CRON_LOGO,
   EMOJI_IDS,
   buttonStyle,
   colorize,

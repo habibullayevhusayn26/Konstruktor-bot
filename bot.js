@@ -206,6 +206,8 @@ async function buildChild(doc) {
     AiUsers,
     AiPayments,
     AiSettings: ConstructorDb.collection(`ai_settings_${doc._id}`),
+    CronJobs: ConstructorDb.collection(`cron_jobs_${doc._id}`),
+    CronSettings: ConstructorDb.collection(`cron_settings_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
     decryptSecret: decrypt,
@@ -379,6 +381,8 @@ async function createBot(ownerId, botType, token) {
                   ? "Telegram akkauntingizni ulang va a'zo bo'lgan guruh/kanallarga postlarni jadval bilan yuboring."
                   : botType === "join-request"
                     ? "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi."
+                  : botType === "cron-job"
+                    ? "Havolalaringizga jadval bo'yicha avtomatik so'rov yuboraman."
                   : botType === "ai-chat"
                     ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🆕 Yangi suhbat: /new"
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
@@ -746,6 +750,8 @@ const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
         ? "Logo, rasm o'lchami va watermark joyini tanlash uchun bot ichida /start bosing.\nAdmin panel: /admin."
           : b.type === "ai-chat"
             ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini tokenlari, limitlar va rasm sozlamalarini boshqaring."
+          : b.type === "cron-job"
+            ? "Botdan hamma foydalana oladi: /start bosib havola va jadval kiritiladi.\nBarcha ishlar, loglar va limitlar: /admin → «⏰ Cron ishlar»."
           : b.type === "join-request"
             ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
@@ -1751,7 +1757,16 @@ async function main() {
         await UserSchedulerUsers.deleteMany({ botId: b._id });
       }
     }
-    stopChild(b._id);
+    const stopped = stopChild(b._id);
+    if (b.type === "cron-job") {
+      // Avval ishlar to'xtaydi, aks holda ular o'chirilgan kolleksiyani qayta yaratardi.
+      await stopped.catch(() => {});
+      for (const name of ["cron_jobs", "cron_settings"]) {
+        await ConstructorDb.collection(`${name}_${b._id}`).drop().catch((error) => {
+          console.error(`@${b.username} ${name} ma'lumotlarini o'chirib bo'lmadi:`, error.message);
+        });
+      }
+    }
     await Bots.deleteOne({ _id: b._id });
     await Subs.deleteMany({ botId: b._id });
     await FooterSettings.deleteOne({ botId: b._id });
@@ -2506,6 +2521,8 @@ async function main() {
                           ? "✅ User Bot yaratildi. 3 kunlik bepul sinov boshlandi. Har bir foydalanuvchi /start yuborib, Mini App orqali o'z Telegram akkauntini ulashi mumkin."
                         : doc.type === "ai-chat"
                           ? "✅ AI Chat bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /admin → «🤖 AI sozlamalari» bo'limidan Gemini API tokenini qo'shing — shundan so'ng bot javob bera boshlaydi."
+                        : doc.type === "cron-job"
+                          ? "✅ Cron Job bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /start bosib birinchi cron ishni yarating. Limitlar va loglar: /admin → «⏰ Cron ishlar»."
                         : doc.type === "join-request"
                           ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",

@@ -1,3 +1,5 @@
+const { CRON_LOGO } = require("./premium-emojis");
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function fullAdminRights() {
@@ -43,6 +45,7 @@ const BACK_HOME = [{ text: "⬅️ Bosh menyu", callback_data: "admin:home" }];
 function panelMarkup(doc) {
   const count = getRequiredChannels(doc).length;
   return {
+    ...(doc.type === "cron-job" ? { emojiIds: CRON_LOGO } : {}),
     reply_markup: {
       inline_keyboard: [
         [
@@ -66,6 +69,12 @@ function panelMarkup(doc) {
           ? [[
               { text: "🤖 AI sozlamalari", callback_data: "aik:home" },
               { text: "🔑 API tokenlar", callback_data: "aik:keys:0" },
+            ]]
+          : []),
+        ...(doc.type === "cron-job"
+          ? [[
+              { text: "⏰ Cron ishlar", callback_data: "cra:home" },
+              { text: "📜 Loglar", callback_data: "cra:logs" },
             ]]
           : []),
         [{ text: "🔄 Yangilash", callback_data: "admin:home" }],

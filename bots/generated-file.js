@@ -42,6 +42,11 @@ const BOT_TYPES = Object.freeze({
     description: "Foydalanuvchilar Google Gemini bilan suhbatlashadi. API tokenlar admin panel orqali cheksiz qo'shiladi.",
     module: "ai-chat",
   },
+  "cron-job": {
+    label: "Cron Job bot — jadval bo'yicha so'rov",
+    description: "Havolalarga belgilangan vaqtda avtomatik so'rov yuboradi, loglarni saqlaydi va sayt ishlamay qolsa xabar beradi.",
+    module: "cron-job",
+  },
 });
 
 const generatedDirectory = path.join(__dirname, "generated");

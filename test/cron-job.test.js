@@ -1,0 +1,356 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+
+const { BotConstructor } = require("../bot-constructor");
+const registerCronJob = require("../bots/cron-job");
+const { registerAdminPanel } = require("../bots/admin-panel");
+const { describe, minGapMinutes, nextRun, parseCron } = require("../bots/cron-job/schedule");
+const { isPublicAddress, parseTargetUrl, runRequest, send } = require("../bots/cron-job/request");
+const { BOT_TYPES } = require("../bots/generated-file");
+const { getBillingSettings } = require("../billing");
+
+const same = (a, b) => (a instanceof Date && b instanceof Date ? +a === +b : a === b);
+const matches = (doc, filter) => Object.entries(filter).every(([key, cond]) => {
+  const value = doc[key];
+  if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+    if ("$lte" in cond && !(value != null && value <= cond.$lte)) return false;
+    if ("$ne" in cond && (value ?? null) === cond.$ne) return false;
+    return true;
+  }
+  return same(value, cond);
+});
+
+function fakeCollection() {
+  const docs = new Map();
+  const list = (filter) => [...docs.values()].filter((doc) => matches(doc, filter));
+  return {
+    docs,
+    async createIndex() {},
+    async insertOne(doc) { docs.set(doc._id, structuredClone(doc)); },
+    async findOne(filter) { return list(filter)[0] ? structuredClone(list(filter)[0]) : null; },
+    async countDocuments(filter = {}) { return list(filter).length; },
+    find(filter = {}) {
+      let result = list(filter);
+      const cursor = {
+        sort(spec) {
+          const [[key, dir]] = Object.entries(spec);
+          result.sort((a, b) => (a[key] > b[key] ? dir : a[key] < b[key] ? -dir : 0));
+          return cursor;
+        },
+        skip(n) { result = result.slice(n); return cursor; },
+        limit(n) { result = result.slice(0, n); return cursor; },
+        async toArray() { return result.map((doc) => structuredClone(doc)); },
+      };
+      return cursor;
+    },
+    async updateOne(filter, update, options = {}) {
+      let doc = list(filter)[0];
+      if (!doc) {
+        if (!options.upsert) return { matchedCount: 0, modifiedCount: 0 };
+        doc = { _id: filter._id };
+        docs.set(doc._id, doc);
+      }
+      Object.assign(doc, structuredClone(update.$set || {}));
+      for (const [key, n] of Object.entries(update.$inc || {})) doc[key] = (doc[key] || 0) + n;
+      for (const [key, { $each, $slice }] of Object.entries(update.$push || {})) {
+        doc[key] = [...(doc[key] || []), ...$each].slice($slice);
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    },
+    async deleteOne(filter) { const doc = list(filter)[0]; if (doc) docs.delete(doc._id); },
+  };
+}
+
+const OWNER = 500;
+const USER = 700;
+const OK = { ok: true, status: 200, ms: 12, error: null, body: "<b>done</b>" };
+const FAIL = { ok: false, status: 500, ms: 20, error: "HTTP 500", body: "" };
+
+function setup() {
+  const bot = new BotConstructor("1:test", { disableLoading: true });
+  const calls = [];
+  bot.api = async (method, payload) => {
+    calls.push({ method, payload });
+    return { message_id: calls.length };
+  };
+  const doc = { _id: 1, ownerId: OWNER, username: "cron_bot", type: "cron-job", welcome: "Salom" };
+  bot.config = doc;
+  const db = { CronJobs: fakeCollection(), CronSettings: fakeCollection() };
+  const state = { result: OK, requests: [] };
+  const controls = registerCronJob(bot, {
+    doc, ...db,
+    request: async (target) => { state.requests.push(target); return state.result; },
+  });
+  bot.templateControls = controls;
+  registerAdminPanel(bot, {
+    doc, Bots: fakeCollection(), Subs: fakeCollection(), onCancel: controls.cancelPending,
+  });
+  let id = 0;
+  const say = (text, from = USER) => bot.processUpdate({
+    update_id: ++id,
+    message: { message_id: id, text, from: { id: from }, chat: { id: from, type: "private" } },
+  });
+  const press = (data, from = USER) => bot.processUpdate({
+    update_id: ++id,
+    callback_query: { id: "cb", data, from: { id: from }, message: { message_id: 9, chat: { id: from, type: "private" } } },
+  });
+  const last = (method) => calls.filter((call) => !method || call.method === method).at(-1).payload;
+  const create = async (from = USER) => {
+    await press("cr:new", from);
+    await say("https://example.com/cron.php?key=secret", from);
+    await press("cr:int:new:5", from);
+    return [...db.CronJobs.docs.values()].at(-1);
+  };
+  const runDue = async (job) => {
+    db.CronJobs.docs.get(job._id).nextRunAt = new Date(Date.now() - 1000);
+    await controls.processDue();
+    await controls.idle();
+    return db.CronJobs.docs.get(job._id);
+  };
+  return { bot, calls, db, state, controls, say, press, last, create, runDue };
+}
+
+test("cron-job type is registered with a price", () => {
+  assert.equal(BOT_TYPES["cron-job"].module, "cron-job");
+  assert.equal(getBillingSettings({}).prices["cron-job"].enabled, true);
+});
+
+test("cron expressions use Tashkent time", () => {
+  const at = (expr, from) => nextRun({ kind: "cron", expr }, new Date(from))?.toISOString();
+  assert.equal(at("30 9 * * *", "2026-12-25T04:29:00Z"), "2026-12-25T04:30:00.000Z");
+  assert.equal(at("30 9 * * *", "2026-12-25T04:30:00Z"), "2026-12-26T04:30:00.000Z");
+  assert.equal(at("0 2 * * *", "2026-12-25T20:00:00Z"), "2026-12-25T21:00:00.000Z");
+  assert.equal(at("*/15 * * * *", "2026-12-25T04:31:10Z"), "2026-12-25T04:45:00.000Z");
+  assert.equal(at("0 9 * * 1-5", "2026-12-25T05:00:00Z"), "2026-12-28T04:00:00.000Z"); // juma → dushanba
+  assert.equal(at("0 0 29 2 *", "2026-12-25T00:00:00Z"), "2028-02-28T19:00:00.000Z");
+  assert.equal(at("0 0 31 2 *", "2026-12-25T00:00:00Z"), undefined);
+  assert.equal(at("0 0 * * 7", "2026-12-25T00:00:00Z"), at("0 0 * * 0", "2026-12-25T00:00:00Z"));
+  for (const bad of ["", "* * * *", "60 * * * *", "*/0 * * * *", "5-1 * * * *", "a * * * *", "* * 0 * *"]) {
+    assert.throws(() => parseCron(bad), undefined, bad);
+  }
+});
+
+test("minimum gap covers irregular and midnight-crossing schedules", () => {
+  const gap = (expr) => minGapMinutes({ kind: "cron", expr });
+  assert.equal(gap("0 9 * * *"), 1440);
+  assert.equal(gap("0,1 9 * * *"), 1);
+  assert.equal(gap("59,0 23,0 * * *"), 1);
+  assert.equal(gap("*/7 * * * *"), 4);
+  assert.equal(describe({ kind: "cron", expr: "5 9 * * *" }), "har kuni 09:05 da");
+  assert.equal(describe({ kind: "interval", minutes: 120 }), "har 2 soatda");
+});
+
+test("internal addresses are rejected", () => {
+  for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0",
+    "100.64.0.1", "::1", "::", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::"]) {
+    assert.equal(isPublicAddress(ip), false, ip);
+  }
+  for (const ip of ["8.8.8.8", "172.32.0.1", "2606:4700::1111"]) assert.equal(isPublicAddress(ip), true, ip);
+  for (const url of ["http://localhost", "http://127.0.0.1", "http://2130706433", "http://0x7f.1", "http://[::1]/",
+    "http://[::ffff:127.0.0.1]/", "ftp://example.com", "https://a:b@example.com", "http://example.com:25", "http://db.internal", "a b"]) {
+    assert.throws(() => parseTargetUrl(url), undefined, url);
+  }
+  assert.equal(parseTargetUrl("example.com/a?b=1").href, "https://example.com/a?b=1");
+});
+
+test("domains and redirects that lead to internal addresses are blocked", async () => {
+  let sent = 0;
+  const transport = async () => { sent++; return { status: 302, location: "http://127.0.0.1/admin", body: "" }; };
+  const mixed = await runRequest({ url: "https://evil.example" }, { resolve: async () => ["8.8.8.8", "10.0.0.1"], transport });
+  assert.equal(mixed.ok, false);
+  assert.equal(sent, 0);
+  const redirected = await runRequest({ url: "https://evil.example" }, { resolve: async () => ["8.8.8.8"], transport });
+  assert.equal(redirected.ok, false);
+  assert.match(redirected.error, /Ichki/);
+  assert.equal(sent, 1);
+});
+
+test("requests are really sent, limited in size and time", async (t) => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, host: req.headers.host, type: req.headers["content-type"], body });
+      if (req.url === "/slow") return;
+      if (req.url === "/move") { res.writeHead(302, { location: "/final" }); res.end(); return; }
+      if (req.url === "/big") { res.end("x".repeat(500_000)); return; }
+      res.statusCode = req.url === "/bad" ? 503 : 200;
+      res.end("hello");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { port } = server.address();
+  // Domen ommaviy IP deb ko'rsatiladi, ulanish esa test serveriga boradi.
+  const run = (path, extra = {}, options = {}) => runRequest(
+    { url: `http://site.example:${port}${path}`, ...extra },
+    { resolve: async () => ["8.8.8.8"], transport: (url, _ip, rest) => send(url, "127.0.0.1", rest), ...options },
+  );
+
+  const post = await run("/hook", { method: "POST", body: '{"a":1}' });
+  assert.deepEqual([post.ok, post.status, post.body], [true, 200, "hello"]);
+  assert.deepEqual(seen[0], { method: "POST", url: "/hook", host: `site.example:${port}`, type: "application/json", body: '{"a":1}' });
+  assert.equal((await run("/move")).ok, true);
+  assert.equal(seen.at(-1).url, "/final");
+  assert.equal((await run("/bad")).error, "HTTP 503");
+  assert.ok((await run("/big")).body.length <= 2048);
+  const slow = await run("/slow", {}, { timeoutMs: 150 });
+  assert.equal(slow.ok, false);
+  assert.match(slow.error, /javob kelmadi/);
+});
+
+test("limiter never exceeds its concurrency", async () => {
+  const run = registerCronJob.createLimiter(3);
+  let active = 0;
+  let peak = 0;
+  await Promise.all(Array.from({ length: 20 }, () => run(async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    active--;
+  })));
+  assert.equal(peak, 3);
+  assert.equal(active, 0);
+});
+
+test("a user creates a job and only they can open it", async () => {
+  const s = setup();
+  const job = await s.create();
+  assert.equal(job.userId, USER);
+  assert.equal(job.title, "example.com");
+  assert.deepEqual(job.schedule, { kind: "interval", minutes: 5 });
+  assert.match(s.last("editMessageText").text, /har 5 daqiqada/);
+
+  for (const action of ["j", "off", "delok", "run", "l"]) await s.press(`cr:${action}:${job._id}`, 999);
+  assert.equal(s.db.CronJobs.docs.get(job._id).enabled, true);
+  assert.equal(s.state.requests.length, 0);
+  assert.equal(s.last("answerCallbackQuery").text, "Cron ish topilmadi.");
+});
+
+test("daily time and cron expression inputs respect the minimum interval", async () => {
+  const s = setup();
+  const job = await s.create();
+  await s.press(`cr:daily:${job._id}`);
+  await s.say("25:00");
+  assert.match(s.last("sendMessage").text, /09:30/);
+  await s.say("09:30");
+  assert.equal(s.db.CronJobs.docs.get(job._id).schedule.expr, "30 9 * * *");
+  await s.press(`cr:expr:${job._id}`);
+  await s.say("* * * * *");
+  assert.match(s.last("sendMessage").text, /kamida 5 daqiqa/);
+  await s.press(`cr:int:${job._id}:1`);
+  assert.match(s.last("answerCallbackQuery").text, /kamida 5 daqiqa/);
+  assert.equal(s.db.CronJobs.docs.get(job._id).schedule.expr, "30 9 * * *");
+});
+
+test("due job runs once, is rescheduled and its logs are shown escaped", async () => {
+  const s = setup();
+  const job = await s.create();
+  s.db.CronJobs.docs.get(job._id).nextRunAt = new Date(Date.now() - 1000);
+  await Promise.all([s.controls.processDue(), s.controls.processDue()]);
+  await s.controls.processDue();
+  await s.controls.idle();
+  assert.equal(s.state.requests.length, 1);
+  const saved = s.db.CronJobs.docs.get(job._id);
+  assert.ok(saved.nextRunAt > new Date());
+  assert.equal(saved.successes, 1);
+  await s.press(`cr:l:${job._id}:0`);
+  assert.match(s.last("editMessageText").text, /HTTP 200/);
+  await s.press(`cr:ld:${job._id}:${saved.logs[0].at.getTime()}`);
+  assert.match(s.last("editMessageText").text, /&lt;b&gt;done&lt;\/b&gt;/);
+  await s.press("cr:logs");
+  assert.match(s.last("editMessageText").text, /example\.com/);
+});
+
+test("failure and recovery are reported once, then repeated failures stop the job", async () => {
+  const s = setup();
+  const job = await s.create();
+  const sent = () => s.calls.filter((call) => call.method === "sendMessage" && /xato berdi|yana ishlayapti/.test(call.payload.text)).length;
+  s.state.result = FAIL;
+  await s.runDue(job);
+  await s.runDue(job);
+  assert.equal(sent(), 1);
+  s.state.result = OK;
+  await s.runDue(job);
+  await s.runDue(job);
+  assert.equal(sent(), 2);
+  s.state.result = FAIL;
+  let saved;
+  for (let i = 0; i < 25; i++) saved = await s.runDue(job);
+  assert.equal(saved.enabled, false);
+  assert.equal(saved.nextRunAt, null);
+  assert.match(s.last("sendMessage").text, /to'xtatildi/);
+  for (let i = 0; i < 30; i++) {
+    Object.assign(s.db.CronJobs.docs.get(job._id), { enabled: true, failures: 0 });
+    saved = await s.runDue(job);
+  }
+  assert.equal(saved.logs.length, 50);
+});
+
+test("manual run is logged, rate limited and does not touch the schedule", async () => {
+  const s = setup();
+  const job = await s.create();
+  s.state.result = FAIL;
+  await s.press(`cr:run:${job._id}`);
+  await s.press(`cr:run:${job._id}`);
+  const saved = s.db.CronJobs.docs.get(job._id);
+  assert.equal(s.state.requests.length, 1);
+  assert.equal(saved.logs[0].manual, true);
+  assert.equal(saved.failures, 0);
+  assert.equal(+saved.nextRunAt, +job.nextRunAt);
+});
+
+test("admin manages limits, sees logs without secrets and blocks jobs", async () => {
+  const s = setup();
+  const job = await s.create();
+  await s.runDue(job);
+  await s.press("cra:max:3");
+  assert.equal(s.db.CronSettings.docs.has("main"), false, "oddiy foydalanuvchi limitni o'zgartira olmaydi");
+
+  await s.say("/admin", OWNER);
+  assert.ok(s.last("sendMessage").reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "cra:home"));
+  await s.press("cra:home", OWNER);
+  assert.match(s.last("editMessageText").text, /Bugun: ✅ <b>1<\/b>/);
+  await s.press("cra:logs", OWNER);
+  assert.match(s.last("editMessageText").text, /700/);
+  await s.press("cra:list:0", OWNER);
+  await s.press(`cra:j:${job._id}`, OWNER);
+  assert.doesNotMatch(s.last("editMessageText").text, /secret/);
+
+  await s.press(`cra:block:${job._id}`, OWNER);
+  await s.press(`cr:on:${job._id}`);
+  assert.equal(s.db.CronJobs.docs.get(job._id).enabled, false);
+
+  await s.press("cra:max:3", OWNER);
+  await s.create();
+  await s.create();
+  await s.press("cr:new");
+  assert.match(s.last("answerCallbackQuery").text, /3 ta/);
+  assert.equal(s.db.CronJobs.docs.size, 3);
+});
+
+test("bot logo replaces the clock in messages and the admin button", async () => {
+  const s = setup();
+  const id = "5291757144440356478";
+  const bot = new BotConstructor("1:test");
+  const sent = [];
+  bot._apiRequest = async (method, body) => { sent.push(body); return {}; };
+  await s.say("/start");
+  await bot.api("sendMessage", s.last("sendMessage"));
+  assert.ok(sent[0].text.includes(`emoji-id="${id}"`));
+  assert.equal(sent[0].emojiIds, undefined);
+  await s.say("/admin", OWNER);
+  await bot.api("sendMessage", s.last("sendMessage"));
+  const button = sent[1].reply_markup.inline_keyboard.flat().find((b) => b.callback_data === "cra:home");
+  assert.equal(button.icon_custom_emoji_id, id);
+});
+
+test("stopped bot no longer sends requests", async () => {
+  const s = setup();
+  await s.controls.start();
+  const job = await s.create();
+  await s.controls.stop();
+  await s.runDue(job);
+  assert.equal(s.state.requests.length, 0);
+});
