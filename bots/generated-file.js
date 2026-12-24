@@ -22,16 +22,6 @@ const BOT_TYPES = Object.freeze({
     description: "Logotip shakli va joyini tanlab, rasmlarga watermark qo'ying.",
     module: "watermark",
   },
-  "file-editor": {
-    label: "Fayl nomi va muqova tahrirlovchi",
-    description: "Fayl nomi, muqovasi va MP3 musiqa ma'lumotlarini tahrirlang.",
-    module: "file-editor",
-  },
-  "image-text": {
-    label: "Rasm sarlavhasi tahrirlovchi",
-    description: "Uzum shablonidagi O'tkazildi yozuvi ostiga aniq ma'lumotlarni qo'shing.",
-    module: "image-text-editor",
-  },
   guard: {
     label: "Telegram Qorovul Bot",
     description: "Guruhlarni captcha, spam filtri, flood nazorati, warn tizimi va shaxsiy admin panel orqali boshqaring.",

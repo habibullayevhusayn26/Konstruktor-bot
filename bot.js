@@ -61,7 +61,7 @@ const MAX_BOTS = Number(process.env.MAX_BOTS_PER_USER || 3);
 const BILLING_CHECK_INTERVAL_MS = 60_000;
 const GATE_CACHE_MS = 2 * 60_000;
 // Rasm va audio bilan ishlaydigan botlar xotirani ko'p oladi: parallel ish cheklanadi.
-const HEAVY_BOT_TYPES = new Set(["watermark", "file-editor", "image-text"]);
+const HEAVY_BOT_TYPES = new Set(["watermark"]);
 
 for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN,
@@ -744,10 +744,6 @@ const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
       ? "Tag matni va kanalni sozlash uchun bot ichida /start bosing.\nAdmin panel: /admin."
       : b.type === "watermark"
         ? "Logo, rasm o'lchami va watermark joyini tanlash uchun bot ichida /start bosing.\nAdmin panel: /admin."
-        : b.type === "file-editor"
-          ? "Fayl yuborib nomi yoki rasmini o'zgartiring. MP3 uchun ijrochi va musiqa nomi ham tahrirlanadi."
-          : b.type === "image-text"
-            ? "Uzum shabloniga O'tkazildi ostidagi 10 000 quti va mahsulot ma'lumotini qo'shish uchun /start yuboring."
           : b.type === "ai-chat"
             ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini tokenlari, limitlar va rasm sozlamalarini boshqaring."
           : b.type === "join-request"
@@ -2504,10 +2500,6 @@ async function main() {
                 ? "✅ Kanal footer boti yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start yuborib tag matni va kanalingizni sozlang."
                 : doc.type === "watermark"
                   ? "✅ Watermark bot yaratildi. 3 kunlik bepul sinov boshlandi. Bot ichida /start yuborib logo va rasm sozlamalarini tanlang."
-                  : doc.type === "file-editor"
-                    ? "✅ Fayl tahrirlovchi bot yaratildi. 3 kunlik bepul sinov boshlandi. /start yuborib faylni tahrirlashni boshlang."
-                    : doc.type === "image-text"
-                      ? "✅ Rasm sarlavhasi tahrirlovchi bot yaratildi. 3 kunlik bepul sinov boshlandi. /start yuborib sarlavhani o'zgartiring."
                       : doc.type === "guard"
                         ? "✅ Telegram Qorovul Bot yaratildi. 3 kunlik bepul sinov boshlandi. Botni guruhga qo'shib administrator qiling va guruh egasi /claim buyrug'ini yuborsin."
                         : doc.type === "user-scheduler"

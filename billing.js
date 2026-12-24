@@ -5,8 +5,6 @@ const BOT_TYPES = [
   "nickname",
   "footer",
   "watermark",
-  "file-editor",
-  "image-text",
   "guard",
   "user-scheduler",
   "join-request",
