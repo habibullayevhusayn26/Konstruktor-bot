@@ -2322,3 +2322,58 @@ test("admin panel falls back to ordinary text when Telegram refuses the rich for
   await h.press(OWNER, "aik:home");
   assert.deepEqual(h.calls.map((c) => c.method), ["answerCallbackQuery", "editMessageText"], "an unchanged page is not sent again");
 });
+
+/* ---------- Bot haqidagi murojaatlar ---------- */
+const feedbackSetup = async (answer) => {
+  const h = setup({ gemini: () => jsonResponse(200, { candidates: [{ content: { parts: [{ text: answer }] } }] }) });
+  await markMenuShown(h);
+  await addKeys(h, GOOD_KEY);
+  h.calls.length = 0;
+  h.sentTo = (id) => h.calls.filter((c) => /^send(Rich)?Message$/.test(c.method) && c.payload.chat_id === id);
+  h.reports = () => h.sentTo(OWNER).filter((c) => /Yangi (taklif|e'tiroz)/.test(c.payload.text));
+  return h;
+};
+
+test("a suggestion about the bot reaches the owner, is pinned and can be marked as done", async () => {
+  const h = await feedbackSetup("Yaxshi fikr! [[FEEDBACK:taklif|Ovozli javob <qo'shish>]]");
+  await h.say(USER, "botga ovozli javob qo'shinglar\n1. <b>tez</b>");
+  const [report] = h.reports();
+  assertRichHtml(report.payload.rich_message.html);
+  assert.match(report.payload.text, /💡 Yangi taklif[\s\S]*Ovozli javob &lt;qo'shish&gt;[\s\S]*<code>20<\/code>[\s\S]*<blockquote>botga ovozli javob qo'shinglar<br>1\. &lt;b&gt;tez/);
+  const pin = h.calls.find((c) => c.method === "pinChatMessage").payload;
+  assert.deepEqual([pin.chat_id, pin.message_id], [OWNER, h.calls.indexOf(report) + 1]);
+  assert.equal(h.sentTo(USER).at(-1).payload.text, "Yaxshi fikr!\n\n📨 Murojaatingiz adminga yetkazildi.");
+  assert.match(h.requests.at(-1).body.systemInstruction.parts[0].text, /Murojaat qoidasi/);
+
+  await h.press(USER, "aik:fbdone");
+  assert.equal(h.calls.some((c) => c.method === "unpinChatMessage"), false);
+  await h.press(OWNER, "aik:fbdone");
+  assert.ok(h.calls.some((c) => c.method === "unpinChatMessage" && c.payload.message_id === 5));
+});
+
+test("feedback is limited per day, and the owner's own chat never creates it", async () => {
+  const h = await feedbackSetup("[[FEEDBACK:shikoyat|Bot sekin]]");
+  for (let i = 0; i < 6; i++) await h.say(USER, `bot sekin ${i}`);
+  assert.equal(h.reports().length, 5);
+  assert.match(h.reports()[0].payload.text, /Yangi e'tiroz/);
+  assert.match(h.sentTo(USER).at(-1).payload.text, /yuborilmadi/);
+  await h.say(OWNER, "bot sekin");
+  assert.equal(h.reports().length, 5);
+  assert.doesNotMatch(h.sentTo(OWNER).at(-1).payload.text, /FEEDBACK/);
+  assert.doesNotMatch(h.requests.at(-1).body.systemInstruction.parts[0].text, /Murojaat qoidasi/);
+});
+
+test("the user is told the truth when feedback cannot be delivered; a failed pin does not matter", async () => {
+  const h = await feedbackSetup("Tushundim. [[FEEDBACK:shikoyat|Tugma ishlamaydi]]");
+  const api = h.bot.api;
+  let broken = "pinChatMessage";
+  h.bot.api = async (method, payload) => {
+    if (method === broken || (broken === "owner" && payload.chat_id === OWNER)) throw new Error("Forbidden");
+    return api(method, payload);
+  };
+  await h.say(USER, "tugma ishlamayapti");
+  assert.match(h.sentTo(USER).at(-1).payload.text, /adminga yetkazildi/);
+  broken = "owner";
+  await h.say(USER, "tugma ishlamayapti");
+  assert.match(h.sentTo(USER).at(-1).payload.text, /yetkazib bo'lmadi/);
+});
