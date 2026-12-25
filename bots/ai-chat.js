@@ -14,6 +14,7 @@ const sharp = require("sharp");
 const { findImage } = require("./image-search");
 const { searchWeb } = require("./web-search");
 const { createPlusPayments } = require("./plus-payments");
+const { createRichPanel, richTable, toRich } = require("./rich-panel");
 const { API_URL: CLOUDFLARE_API_URL, NEURONS_PER_IMAGE, createImageAccounts, imageProblem } = require("./image-accounts");
 
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -530,6 +531,15 @@ function registerAiChat(bot, {
     ...(reply_markup ? { reply_markup } : {}),
   });
 
+  // Admin panelning barcha xabarlari Rich Message formatida ketadi.
+  const adminUi = createRichPanel(bot, `@${doc.username}`);
+  const notifyOwner = (text, options) => adminUi.send(ownerId, text, options);
+  /** note — panel ustida ko'rinadigan natija xabari. */
+  const replyPanel = (adminCtx, panel, note = "") => adminCtx.reply(`${note ? `${note}\n\n` : ""}${panel.text}`, {
+    ...html(panel.markup),
+    ...(panel.rich ? { rich: `${note ? toRich(note) : ""}${panel.rich}` } : {}),
+  });
+
   const inviteLink = (userId) => `${botUrl}?start=ref_${userId}`;
   const shareUrl = (userId) => `https://t.me/share/url?${new URLSearchParams({
     url: inviteLink(userId),
@@ -656,14 +666,12 @@ function registerAiChat(bot, {
         `🎉 <b>To'lov qabul qilindi!</b>\n\n⭐ ${PLUS_NAME} faollashdi: <b>${dayMonthYear(until)}</b> gacha.\nEndi so'rov va rasm limitingiz 2 baravar ko'p.`,
         { ...html(), ...withLogo("plus") },
       ).catch(() => {});
-      await bot.sendMessage(
-        ownerId,
+      await notifyOwner(
         `💰 <b>${PLUS_NAME} sotildi</b>\nTelegram ID: <code>${order.userId}</code>\nSumma: <b>${money(order.amount)} so'm</b>`,
         html(),
       ).catch(() => {});
     },
-    onAccountLost: () => bot.sendMessage(
-      ownerId,
+    onAccountLost: () => notifyOwner(
       `⚠️ <b>${PLUS_NAME}: Telegram akkauntga ulanib bo'lmadi</b>\n\nHozircha to'lovlar tekshirilmayapti va yangi xarid to'xtatildi. ` +
         "Bot o'zi qayta urinib turadi. Tiklanmasa, akkauntni uzib, qayta ulang.",
       html({ inline_keyboard: [[{ text: `⭐ ${PLUS_NAME}`, callback_data: "aik:plus" }]] }),
@@ -875,7 +883,7 @@ function registerAiChat(bot, {
         `👤 Akkaunt: <b>${account}</b>\n` +
         `👥 Faol Plus egalari: <b>${active}</b>\n` +
         (missing.length ? `\n⚠️ Yetishmayapti: ${missing.join(", ")}.\n` : "") +
-        "\nPlus egalarining kunlik so'rov va rasm limiti 2 baravar bo'ladi. Bot akkauntingizdagi faqat @CardXabarBot xabarlarini o'qiydi.",
+        "\nℹ️ Plus egalarining kunlik so'rov va rasm limiti 2 baravar bo'ladi. Bot akkauntingizdagi faqat @CardXabarBot xabarlarini o'qiydi.",
       markup: {
         inline_keyboard: [
           [{ text: "💰 Narx", callback_data: "aik:plusprice" }, { text: "💳 Karta", callback_data: "aik:pluscard" }],
@@ -900,7 +908,7 @@ function registerAiChat(bot, {
   async function alertOwner(text) {
     if (Date.now() - lastOwnerAlert < 10 * 60_000) return;
     lastOwnerAlert = Date.now();
-    await bot.sendMessage(ownerId, text, html({
+    await notifyOwner(text, html({
       inline_keyboard: [[{ text: "🔑 API tokenlar", callback_data: "aik:keys:0" }]],
     })).catch(() => {});
   }
@@ -941,8 +949,7 @@ function registerAiChat(bot, {
         ? `@${esc(ctx.from.username)}`
         : esc(ctx.from.first_name || `ID ${userId}`);
       // Yangi foydalanuvchining birinchi javobi bu xabarni kutmaydi.
-      bot.sendMessage(
-        ownerId,
+      notifyOwner(
         `👤 <b>AI Chat'ga yangi foydalanuvchi</b>\n${name}\nTelegram ID: <code>${userId}</code>`,
         html({ inline_keyboard: [[{ text: "📊 AI statistika", callback_data: "aik:stats" }]] }),
       ).catch((error) =>
@@ -1598,8 +1605,7 @@ function registerAiChat(bot, {
   }
 
   async function alertBadAccount(account) {
-    await bot.sendMessage(
-      ownerId,
+    await notifyOwner(
       `⚠️ <b>Cloudflare akkaunt o'chirildi</b>\n<code>${esc(account.mask)}</code>: Account ID yoki API token qabul qilinmadi.\n\n` +
         "Token o'chirilmaganini va Workers AI ruxsati borligini tekshiring, so'ng yangi tokenni qo'shing.",
       html({ inline_keyboard: [[{ text: "☁️ Cloudflare akkauntlar", callback_data: "aik:cf" }]] }),
@@ -1920,11 +1926,30 @@ function registerAiChat(bot, {
       { text: "🔄 Yangilash", callback_data: `aik:keys:${page}` },
     ]);
     rows.push([{ text: "⬅️ AI sozlamalari", callback_data: "aik:home" }]);
+    const usedByAll = keys.reduce((sum, key) => sum + usedToday(key), 0);
     return {
+      rich:
+        "<h2>🔑 Gemini API tokenlar</h2>" +
+        richTable(
+          [[keys.length, working, count("⏳"), count("🔴")].map((value) => `<b>${value}</b>`)],
+          ["Jami", "🟢 Ishlayapti", "⏳ Kutmoqda", "🔴 O'chiq"],
+        ) +
+        (working ? "" : "<blockquote>⚠️ <b>Hozir ishlaydigan token yo'q</b>, bot javob bera olmaydi. Yangi token qo'shing yoki o'chiq tokenni yoqing.</blockquote>") +
+        `<h4>Ro'yxat${pages > 1 ? `, ${page + 1}/${pages}-sahifa` : ""}</h4>` +
+        richTable(list.map((key, index) => {
+          const status = keyStatus(key);
+          return [
+            `${start + index + 1}. <code>${esc(key.mask)}</code>`,
+            `${status.icon} ${status.label}${status.icon === "⏳" ? `, ${duration(secondsLeft(key))} qoldi` : ""}`,
+            `<b>${usedToday(key)}</b>`,
+          ];
+        }), ["Token", "Holati", "Bugun, so'rov"]) +
+        `<p>Bugungi so'rovlar: <b>${usedByAll}</b></p>` +
+        "<footer>Bot birinchi ishlaydigan tokendan foydalanadi. Uning limiti tugasa, o'zi keyingisiga o'tadi. Batafsil ko'rish uchun tokenni tanlang 👇</footer>",
       text:
         "🔑 <b>Gemini API tokenlar</b>\n\n" +
         `Jami: <b>${keys.length}</b>  |  🟢 ishlayapti: <b>${working}</b>  |  ⏳ kutmoqda: <b>${count("⏳")}</b>  |  🔴 o'chiq: <b>${count("🔴")}</b>\n` +
-        `Bugungi so'rovlar: <b>${keys.reduce((sum, key) => sum + usedToday(key), 0)}</b>\n\n` +
+        `Bugungi so'rovlar: <b>${usedByAll}</b>\n\n` +
         (working ? "" : "⚠️ <b>Hozir ishlaydigan token yo'q</b> — bot javob bera olmaydi. Yangi token qo'shing yoki o'chiq tokenni yoqing.\n\n") +
         `${lines.join("\n")}\n\n` +
         (pages > 1 ? `Sahifa: ${page + 1}/${pages}\n` : "") +
@@ -2010,19 +2035,33 @@ function registerAiChat(bot, {
     const invited = await AiUsers.countDocuments({ invitedBy: { $exists: true } });
     const top = await AiUsers.find({ firstAt: { $exists: true } }).sort({ total: -1 }).limit(5).toArray();
     const week = days.reduce((sum, item) => sum + item.requests, 0);
+    const topName = (user) => esc(user.firstName || user.username || user._id);
+    const head =
+      "📊 <b>AI statistika</b>\n\n" +
+      `👥 AI'dan foydalanganlar: <b>${users}</b> (bugun ${activeToday})\n` +
+      `🏘 Guruhlar: <b>${groups.total}</b> (bugun faol ${groups.today})\n` +
+      `🎁 Do'st taklifi bilan kelganlar: <b>${invited}</b>\n` +
+      `💬 Bugun: <b>${days[0].requests}</b> so'rov · ${days[0].tokens.toLocaleString("uz-UZ")} token\n`;
     return {
+      rich:
+        toRich(head) +
+        "<h4>📅 Oxirgi 7 kun</h4>" +
+        richTable([
+          ...days.map((item, index) => [index ? item.day.slice(5) : "<b>Bugun</b>", item.requests, item.tokens.toLocaleString("ru-RU")]),
+          ["<b>Jami</b>", `<b>${week}</b>`, `<b>${days.reduce((sum, item) => sum + item.tokens, 0).toLocaleString("ru-RU")}</b>`],
+        ], ["Kun", "💬 So'rov", "Token"]) +
+        (top.length
+          ? "<h4>🏆 Eng faollar</h4>" +
+            richTable(top.map((user, index) => [`${index + 1}. ${topName(user)}`, `<b>${user.total || 0}</b>`]), ["Foydalanuvchi", "So'rov"])
+          : ""),
       text:
-        "📊 <b>AI statistika</b>\n\n" +
-        `👥 AI'dan foydalanganlar: <b>${users}</b> (bugun ${activeToday})\n` +
-        `🏘 Guruhlar: <b>${groups.total}</b> (bugun faol ${groups.today})\n` +
-        `🎁 Do'st taklifi bilan kelganlar: <b>${invited}</b>\n` +
-        `💬 Bugun: <b>${days[0].requests}</b> so'rov · ${days[0].tokens.toLocaleString("uz-UZ")} token\n` +
+        head +
         `📅 7 kun: <b>${week}</b> so'rov\n\n` +
         days.map((item) => `${item.day.slice(5)} — ${item.requests}`).join("\n") +
         (top.length
           ? "\n\n🏆 <b>Eng faollar:</b>\n" +
             top.map((user, index) =>
-              `${index + 1}. ${esc(user.firstName || user.username || user._id)} — ${user.total || 0}`).join("\n")
+              `${index + 1}. ${topName(user)} — ${user.total || 0}`).join("\n")
           : ""),
       markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "aik:home" }]] },
     };
@@ -2309,7 +2348,7 @@ function registerAiChat(bot, {
   bot.command("cancel", async (ctx) => {
     memoryStates.delete(ctx.from?.id);
     if (isOwner(ctx)) states.delete(ctx.from?.id);
-    await ctx.reply("🚫 Kutilayotgan matn bekor qilindi.");
+    await (isOwner(ctx) ? adminUi.wrap(ctx) : ctx).reply("🚫 Kutilayotgan matn bekor qilindi.");
   });
 
   function stickersPanel(setName) {
@@ -2338,13 +2377,14 @@ function registerAiChat(bot, {
       await ctx.answer({ text: "Bu bo'lim faqat bot egasi uchun.", show_alert: true });
       return;
     }
+    ctx = adminUi.wrap(ctx);
     const [, action, arg] = ctx.text.split(":");
     if (action.startsWith("cf")) await getSettings(); // akkauntlar shu yerda yuklanadi
     const show = async (panel) => {
       try {
-        await ctx.edit(panel.text, html(panel.markup));
+        await ctx.edit(panel.text, { ...html(panel.markup), ...(panel.rich ? { rich: panel.rich } : {}) });
       } catch (error) {
-        if (!/not modified/i.test(error.message)) await ctx.reply(panel.text, html(panel.markup));
+        if (!/not modified/i.test(error.message)) await replyPanel(ctx, panel);
       }
     };
     switch (action) {
@@ -2537,10 +2577,10 @@ function registerAiChat(bot, {
         await ctx.answer();
         states.set(ctx.from.id, { type: action });
         await ctx.reply({
-          plusprice: `💰 ${PLUS_NAME} narxini so'mda yuboring (${plus.PLUS_DAYS} kun uchun). Masalan: 15000`,
-          pluscard: "💳 Pul tushadigan karta raqami va egasining ismini yuboring. Masalan:\n8600 1234 5678 9012 Ali Valiyev\n\n" +
-            "Bu karta @CardXabarBot'ga ulangan bo'lishi kerak. Uni xaridorlar ko'radi.",
-          plusgive: `🎁 ${plus.PLUS_DAYS} kun Plus beriladigan foydalanuvchining Telegram ID raqamini yuboring. ` +
+          plusprice: `💰 ${PLUS_NAME} narxi\n\nNarxni so'mda yuboring (${plus.PLUS_DAYS} kun uchun). Masalan: 15000`,
+          pluscard: "💳 Sotuv kartasi\n\nPul tushadigan karta raqami va egasining ismini yuboring. Masalan:\n8600 1234 5678 9012 Ali Valiyev\n\n" +
+            "💡 Bu karta @CardXabarBot'ga ulangan bo'lishi kerak. Uni xaridorlar ko'radi.",
+          plusgive: `🎁 Qo'lda Plus berish\n\n${plus.PLUS_DAYS} kun Plus beriladigan foydalanuvchining Telegram ID raqamini yuboring. ` +
             "Summani adashib o'tkazgan xaridor uchun ham shundan foydalaning.",
         }[action] + "\n\nBekor qilish: /cancel");
         return;
@@ -2634,6 +2674,7 @@ function registerAiChat(bot, {
     }
     const state = isOwner(ctx) ? states.get(ctx.from.id) : null;
     if (!state) return;
+    ctx = adminUi.wrap(ctx);
     if (state.type === "stickers") {
       states.delete(ctx.from.id);
       const sticker = ctx.message.sticker;
@@ -2641,13 +2682,13 @@ function registerAiChat(bot, {
       ctx.handled = true;
       const loaded = sticker.set_name ? await loadStickers(sticker.set_name).catch(() => null) : null;
       if (!loaded?.size) {
-        await ctx.reply("Bu stikerning to'plamini ochib bo'lmadi. Boshqa to'plamdan yuborib ko'ring.");
+        await ctx.reply("⚠️ Bu stikerning to'plamini ochib bo'lmadi. Boshqa to'plamdan yuborib ko'ring.");
         states.set(ctx.from.id, state);
         return;
       }
       await saveSettings({ stickerSet: sticker.set_name });
       const panel = stickersPanel(sticker.set_name);
-      await ctx.reply(`✅ Yangi stikerlar to'plami saqlandi.\n\n${panel.text}`, html(panel.markup));
+      await replyPanel(ctx, panel, "✅ Yangi stikerlar to'plami saqlandi.");
       return;
     }
     const text = (ctx.message.text || "").trim();
@@ -2675,23 +2716,23 @@ function registerAiChat(bot, {
         ...(count("format") ? [`⚠️ Tokenga o'xshamaydi: ${count("format")} ta`] : []),
       ];
       const panel = await keysPanel(0);
-      await ctx.reply(`${lines.join("\n")}\n\n${panel.text}`, html(panel.markup));
+      await replyPanel(ctx, panel, lines.join("\n"));
       return;
     }
     if (state.type === "prompt") {
       if (text.length > 4000) {
-        await ctx.reply("Matn 4000 belgidan oshmasin.");
+        await ctx.reply("⚠️ Matn 4000 belgidan oshmasin.");
         return;
       }
       states.delete(ctx.from.id);
       await saveSettings({ systemPrompt: text });
       const panel = await aiPanel();
-      await ctx.reply(`✅ Tizim ko'rsatmasi saqlandi.\n\n${panel.text}`, html(panel.markup));
+      await replyPanel(ctx, panel, "✅ Tizim ko'rsatmasi saqlandi.");
       return;
     }
     if (state.type === "request-limit" || state.type === "image-limit") {
       if (!/^\d{1,6}$/.test(text)) {
-        await ctx.reply("Faqat 0 yoki musbat butun son yuboring.");
+        await ctx.reply("⚠️ Faqat 0 yoki musbat butun son yuboring.");
         return;
       }
       const limit = Number(text);
@@ -2700,25 +2741,25 @@ function registerAiChat(bot, {
       else await saveSettings({ imageDailyLimit: limit });
       if (typeof ctx.answer === "function") await ctx.answer();
       const panel = await aiPanel();
-      await ctx.reply(`✅ ${state.type === "request-limit" ? "Kunlik so'rov" : "Kunlik rasm"} limiti saqlandi: <b>${limit || "cheksiz"}</b>\n\n${panel.text}`, html(panel.markup));
+      await replyPanel(ctx, panel, `✅ ${state.type === "request-limit" ? "Kunlik so'rov" : "Kunlik rasm"} limiti saqlandi: <b>${limit || "cheksiz"}</b>`);
       return;
     }
     if (state.type === "plusprice") {
       const price = Number(text.replace(/[\s.,']/g, ""));
       if (!Number.isSafeInteger(price) || price < 1000 || price > 10_000_000) {
-        await ctx.reply("Narx 1 000 dan 10 000 000 so'mgacha butun son bo'lsin. Masalan: 15000");
+        await ctx.reply("⚠️ Narx 1 000 dan 10 000 000 so'mgacha butun son bo'lsin. Masalan: 15000");
         return;
       }
       states.delete(ctx.from.id);
       await plus.saveConfig({ price });
       const panel = await plusAdminPanel("✅ Narx saqlandi.");
-      await ctx.reply(panel.text, html(panel.markup));
+      await replyPanel(ctx, panel);
       return;
     }
     if (state.type === "pluscard") {
       const match = /^((?:\d[\s-]*){16})(?!\d)([\s\S]*)$/.exec(text);
       if (!match) {
-        await ctx.reply("16 xonali karta raqamini yuboring. Masalan: 8600 1234 5678 9012 Ali Valiyev");
+        await ctx.reply("⚠️ 16 xonali karta raqamini yuboring. Masalan: 8600 1234 5678 9012 Ali Valiyev");
         return;
       }
       states.delete(ctx.from.id);
@@ -2727,19 +2768,19 @@ function registerAiChat(bot, {
         cardOwner: match[2].replace(/\s+/g, " ").trim().slice(0, 60),
       });
       const panel = await plusAdminPanel("✅ Karta saqlandi.");
-      await ctx.reply(panel.text, html(panel.markup));
+      await replyPanel(ctx, panel);
       return;
     }
     if (state.type === "plusgive") {
       const until = /^\d{1,15}$/.test(text) ? await plus.extendPlus(Number(text)) : null;
       if (!until) {
-        await ctx.reply("Bunday foydalanuvchi topilmadi. U avval botga /start bosgan bo'lishi kerak. ID raqamni qayta yuboring yoki /cancel.");
+        await ctx.reply("⚠️ Bunday foydalanuvchi topilmadi. U avval botga /start bosgan bo'lishi kerak. ID raqamni qayta yuboring yoki /cancel.");
         return;
       }
       states.delete(ctx.from.id);
       await bot.sendMessage(Number(text), `🎁 Sizga ${PLUS_NAME} berildi: ${dayMonthYear(until)} gacha.`, withLogo("gift")).catch(() => {});
       const panel = await plusAdminPanel(`✅ ID ${text} uchun Plus ${dayMonthYear(until)} gacha yoqildi.`);
-      await ctx.reply(panel.text, html(panel.markup));
+      await replyPanel(ctx, panel);
       return;
     }
     if (state.type === "cf") {
@@ -2756,7 +2797,7 @@ function registerAiChat(bot, {
       }
       if (!pairs.length) {
         states.set(ctx.from.id, state);
-        await ctx.reply("Tushunmadim. Har qatorda Account ID va token bo'lsin, orasida bo'sh joy:\n<code>ACCOUNT_ID TOKEN</code>\nBekor qilish: /cancel", html());
+        await ctx.reply("⚠️ Tushunmadim. Har qatorda Account ID va token bo'lsin, orasida bo'sh joy:\n<code>ACCOUNT_ID TOKEN</code>\nBekor qilish: /cancel", html());
         return;
       }
       const results = [];
@@ -2771,7 +2812,7 @@ function registerAiChat(bot, {
         ...(wrongFormat ? [`⚠️ ID yoki tokenga o'xshamaydi: ${wrongFormat} ta`] : []),
       ];
       const panel = imageAccounts.listPanel(0);
-      await ctx.reply(`${lines.join("\n")}\n\n${panel.text}`, html(panel.markup));
+      await replyPanel(ctx, panel, lines.join("\n"));
     }
   });
 
@@ -3102,7 +3143,7 @@ function registerAiChat(bot, {
       ? "Barcha Cloudflare akkauntlarning kunlik bepul limiti (har birida 10 000 neyron) tugadi. Rasm yasash o'chirildi va soat 05:00 da (Toshkent) o'zi yoqiladi. " +
         "Uzluksiz ishlashi uchun Cloudflare'da Workers Paid tarifini yoqing, so'ng akkaunt sahifasida «Hozir yoqish»ni bosing."
       : `Xato matni:\n<code>${esc(String(error.message).slice(0, 400))}</code>`;
-    await bot.sendMessage(ownerId, `⚠️ <b>Rasm yasash ishlamadi</b>\n\n${reason}`, html()).catch(() => {});
+    await notifyOwner(`⚠️ <b>Rasm yasash ishlamadi</b>\n\n${reason}`, html()).catch(() => {});
   }
 
   /** englishPrompt — AI suhbati tayyorlagan prompt; bo'lsa qayta tarjima qilinmaydi. */

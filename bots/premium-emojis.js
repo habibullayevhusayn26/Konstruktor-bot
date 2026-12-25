@@ -256,9 +256,11 @@ function decorateMarkup(markup, onReplyLabel, own) {
  * Payloadni premium emoji bilan bezaydi. O'zgarmagan bo'lsa aynan o'sha
  * obyektni qaytaradi. onReplyLabel berilmasa, pastki menyu tugmalari tegilmaydi.
  */
-function decoratePayload(method, payload, { onReplyLabel, emojiIds } = {}) {
+function decoratePayload(method, payload, { onReplyLabel, emojiIds, rich = false } = {}) {
   if (!payload || typeof payload !== "object") return payload;
   let result = payload;
+  const richHtml = rich && payload.rich_message?.html && decorateHtml(payload.rich_message.html, emojiIds);
+  if (richHtml) result = { ...result, rich_message: { ...result.rich_message, html: richHtml } };
   if (TEXT_METHODS.has(method)) result = decorateText(result, "text", "entities", emojiIds);
   else if (CAPTION_METHODS.has(method)) result = decorateText(result, "caption", "caption_entities", emojiIds);
   if (result.reply_markup) {

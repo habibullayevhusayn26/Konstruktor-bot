@@ -8,6 +8,8 @@
 
 const crypto = require("node:crypto");
 
+const { richTable, toRich } = require("./rich-panel");
+
 const API_URL = "https://api.cloudflare.com/client/v4/accounts";
 const CHECK_TIMEOUT_MS = 15_000;
 // Bepul kunlik kvota (UTC kuni bo'yicha) va rasm narxi, neyronlarda.
@@ -220,6 +222,22 @@ function createImageAccounts({ AiSettings, encryptSecret, decryptSecret, fetchIm
       [back],
     );
     return {
+      rich:
+        "<h2>☁️ Cloudflare akkauntlar</h2>" +
+        richTable(
+          [[accounts.length, count("🟢"), count("⏳"), count("🔴")].map((value) => `<b>${value}</b>`)],
+          ["Jami", "🟢 Ishlayapti", "⏳ Limiti tugagan", "🔴 O'chiq"],
+        ) +
+        `<h4>Ro'yxat${pages > 1 ? `, ${page + 1}/${pages}-sahifa` : ""}</h4>` +
+        richTable(list.map((account, index) => {
+          const { icon, label } = status(account);
+          return [
+            `${start + index + 1}. <code>${esc(account.mask)}</code>`,
+            `${icon} ${label}${leftText(account)}`,
+            `<b>${usage(account).images}</b>`,
+          ];
+        }), ["Akkaunt", "Holati", "Bugun, rasm"]) +
+        "<footer>Bir akkauntning kunlik limiti tugasa, bot o'zi keyingisiga o'tadi. Batafsil ko'rish uchun akkauntni tanlang 👇</footer>",
       text:
         "☁️ <b>Cloudflare akkauntlar</b>\n\n" +
         `Jami: <b>${accounts.length}</b>  |  🟢 ishlayapti: <b>${count("🟢")}</b>  |  ⏳ limiti tugagan: <b>${count("⏳")}</b>  |  🔴 o'chiq: <b>${count("🔴")}</b>\n\n` +
@@ -296,11 +314,29 @@ function createImageAccounts({ AiSettings, encryptSecret, decryptSecret, fetchIm
     }));
     const neurons = accounts.reduce((sum, account) => sum + usage(account).neurons, 0);
     const shown = accounts.slice(0, STATS_ACCOUNTS);
+    const head =
+      "📊 <b>Cloudflare statistika</b>\n\n" +
+      `${summary()}` +
+      `⚡ Limitdan ishlatildi: <b>${Math.round(neurons).toLocaleString("ru-RU")}</b> / ${(active().length * DAILY_NEURONS).toLocaleString("ru-RU")} neyron\n`;
+    const total = (field) => days.reduce((sum, item) => sum + item[field], 0);
     return {
+      rich:
+        toRich(head) +
+        "<h4>📅 Oxirgi 7 kun</h4>" +
+        richTable([
+          ...days.map((item, index) => [index ? item.day.slice(5) : "<b>Bugun</b>", item.images, item.errors]),
+          ["<b>Jami</b>", `<b>${total("images")}</b>`, `<b>${total("errors")}</b>`],
+        ], ["Kun", "🎨 Rasm", "❌ Xato"]) +
+        (shown.length
+          ? "<h4>☁️ Akkauntlar</h4>" +
+            richTable(shown.map((account, index) => [
+              `${index + 1}. ${status(account).icon} <code>${esc(account.mask)}</code>`, usage(account).images, account.total || 0,
+            ]), ["Akkaunt", "Bugun", "Jami"]) +
+            (accounts.length > shown.length ? `<p>… yana ${accounts.length - shown.length} ta</p>` : "")
+          : "") +
+        "<footer>Limit va zaxira 05:00 da, kunlik rasm soni 00:00 da yangilanadi.</footer>",
       text:
-        "📊 <b>Cloudflare statistika</b>\n\n" +
-        `${summary()}` +
-        `⚡ Limitdan ishlatildi: <b>${Math.round(neurons).toLocaleString("ru-RU")}</b> / ${(active().length * DAILY_NEURONS).toLocaleString("ru-RU")} neyron\n\n` +
+        `${head}\n` +
         `🎨 Bugun: <b>${days[0].images}</b> rasm, <b>${days[0].errors}</b> xato\n` +
         `📅 7 kun: <b>${days.reduce((sum, item) => sum + item.images, 0)}</b> rasm, <b>${days.reduce((sum, item) => sum + item.errors, 0)}</b> xato\n\n` +
         days.map((item) => `${item.day.slice(5)} — ${item.images}${item.errors ? ` (${item.errors} xato)` : ""}`).join("\n") +

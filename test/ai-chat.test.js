@@ -85,11 +85,16 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
+/** Admin panelining Rich xabari: jadval kataklari "nom: qiymat" ko'rinishida o'qiladi. */
+const withPanelText = (payload) => (payload?.premiumRich
+  ? { ...payload, text: payload.rich_message.html.replace(/<\/td><td[^>]*>/g, ": ") }
+  : payload);
+
 function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null, username = "ai_bot" } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
-    calls.push({ method, payload });
+    calls.push({ method, payload: withPanelText(payload) });
     if (method === "getStickerSet" && stickers) return { stickers };
     if (method === "getFile") return { file_path: "media/test.bin", file_size: 32 };
     return { message_id: calls.length };
@@ -167,7 +172,7 @@ test("owner adds unlimited Gemini keys from the admin panel; invalid ones are re
   assert.ok(keys.every((key) => key.keyEncrypted.startsWith("enc:")), "keys are stored encrypted");
   assert.ok(keys.every((key) => !JSON.stringify(key).includes(`"${GOOD_KEY}"`)));
   assert.ok(h.calls.some((c) => c.method === "deleteMessage"), "message with the key is deleted");
-  const report = h.calls.filter((c) => c.method === "sendMessage").pop().payload.text;
+  const report = h.calls.filter((c) => /^send(Rich)?Message$/.test(c.method)).pop().payload.text;
   assert.match(report, /Qo'shildi: <b>2<\/b>/);
   assert.match(report, /Yaroqsiz/);
 });
@@ -206,7 +211,7 @@ test("AI Chat records new users on start, notifies the owner once, and includes 
   assert.ok(user.firstAt instanceof Date);
   assert.equal(user.firstName, `U${USER}`);
   const notifications = h.calls.filter((call) =>
-    call.method === "sendMessage" &&
+    call.method === "sendRichMessage" &&
     call.payload.chat_id === OWNER &&
     /AI Chat'ga yangi foydalanuvchi/.test(call.payload.text),
   );
@@ -249,7 +254,7 @@ test("rate-limited keys rotate to the next key and invalid keys are disabled", a
   await addKeys(h2, GOOD_KEY);
   await h2.say(USER, "Savol");
   assert.equal([...h2.db.AiKeys.docs.values()][0].active, false);
-  assert.ok(h2.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER && /token o'chirildi/.test(c.payload.text)));
+  assert.ok(h2.calls.some((c) => c.method === "sendRichMessage" && c.payload.chat_id === OWNER && /token o'chirildi/.test(c.payload.text)));
 });
 
 test("API keys stay in priority order and move to the next key only after fallback", async () => {
@@ -280,7 +285,7 @@ test("without keys users get a friendly message and the owner is alerted", async
   const h = setup();
   await h.say(USER, "Salom");
   assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === USER && /sozlanmagan/.test(c.payload.text)));
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER && /token qo'shilmagan/.test(c.payload.text)));
+  assert.ok(h.calls.some((c) => c.method === "sendRichMessage" && c.payload.chat_id === OWNER && /token qo'shilmagan/.test(c.payload.text)));
 });
 
 test("daily limit stops extra requests", async () => {
@@ -392,7 +397,7 @@ test("cancel clears pending admin prompt input", async () => {
 
   const prompt = await h.db.AiSettings.findOne({ _id: "main" });
   assert.equal(prompt, null);
-  assert.ok(h.calls.some((c) => c.method === "sendMessage" && /Kutilayotgan matn bekor qilindi/.test(c.payload.text)));
+  assert.ok(h.calls.some((c) => c.method === "sendRichMessage" && /Kutilayotgan matn bekor qilindi/.test(c.payload.text)));
 });
 
 test("text sent after xotira command is not stored automatically", async () => {
@@ -1073,7 +1078,7 @@ test("token list shows usage order, clear statuses and a warning when nothing wo
     $set: { priority: 1, active: false, disabledReason: "API key not valid. Please pass a valid API key." },
   });
   await h.press(OWNER, "aik:keys:0");
-  assert.match(panel().text, /1\.<\/b> 🔴[\s\S]*2\.<\/b> 🟢/);
+  assert.match(panel().text, />1\. <code>[^<]*<\/code>: 🔴[\s\S]*>2\. <code>[^<]*<\/code>: 🟢/);
   assert.doesNotMatch(panel().text, /ishlaydigan token yo'q/);
 
   await h.press(OWNER, `aik:k:${second._id}`);
@@ -1283,7 +1288,7 @@ async function plusSetup(t, { limits = { dailyLimit: 1, imageDailyLimit: 1 }, te
   await h.controls.start();
   for (let i = 0; i < 20; i++) await new Promise(setImmediate);
   t.after(() => h.controls.stop());
-  h.texts = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).map((c) => c.payload.text);
+  h.texts = (id) => h.calls.filter((c) => /^send(Rich)?Message$/.test(c.method) && c.payload.text && c.payload.chat_id === id).map((c) => c.payload.text);
   h.live = async (message) => { for (const handler of telegram.handlers) handler({ message }); for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
   h.order = async (id) => { await h.press(id, "plus:buy"); return [...h.db.AiPayments.docs.values()].filter((o) => o.userId === id).at(-1); };
   h.user = (id) => h.db.AiUsers.findOne({ _id: id });
@@ -1740,7 +1745,7 @@ test("a used-up image quota is explained to the user and the owner", async () =>
     h.calls.length = 0;
     await h.say(USER, "menga mushuk rasmini chiz");
     await h.say(USER, "menga mushuk rasmini chiz");
-    const texts = (id) => h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === id).map((c) => c.payload.text);
+    const texts = (id) => h.calls.filter((c) => /^send(Rich)?Message$/.test(c.method) && c.payload.text && c.payload.chat_id === id).map((c) => c.payload.text);
     return { user: texts(USER).at(-1), owner: texts(OWNER).filter((text) => /Rasm yasash ishlamadi|akkaunt o'chirildi/.test(text)), h };
   };
   const quota = await run();
@@ -1821,7 +1826,7 @@ test("the owner adds many Cloudflare accounts at once; the next one takes over w
   await h.press(OWNER, "aik:cfadd");
   // Token avval yozilgan bo'lsa ham ID ajratib olinadi.
   await h.say(OWNER, `${CF("a")} ${CF_TOKEN("one")}\n${CF_TOKEN("two")} ${CF("b")}\n${CF("c")} ${CF_TOKEN("bad")}`);
-  const report = h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === OWNER).at(-1).payload.text;
+  const report = h.calls.filter((c) => c.method === "sendRichMessage" && c.payload.chat_id === OWNER).at(-1).payload.text;
   assert.match(report, /Qo'shildi: <code>aaaa…aaaa<\/code>, <code>bbbb…bbbb/);
   assert.match(report, /qabul qilmadi: <code>cccc…cccc/);
   assert.ok(h.calls.some((c) => c.method === "deleteMessage"));
@@ -1846,8 +1851,8 @@ test("the owner adds many Cloudflare accounts at once; the next one takes over w
   const stats = h.calls.filter((c) => c.method === "editMessageText" && c.payload.chat_id === OWNER).at(-1).payload.text;
   assert.match(stats, /Cloudflare akkauntlar: <b>2<\/b> \(🟢 1 ⏳ 1 🔴 0\)/);
   assert.match(stats, /taxminan 93 ta qoldi/);
-  assert.match(stats, /Bugun: <b>2<\/b> rasm, <b>1<\/b> xato/);
-  assert.match(stats, /⏳ <code>aaaa…aaaa<\/code> — bugun 0, jami 0[\s\S]*🟢 <code>bbbb…bbbb<\/code> — bugun 2, jami 2/);
+  assert.match(stats, /<b>Bugun<\/b>: 2: 1</);
+  assert.match(stats, /⏳ <code>aaaa…aaaa<\/code>: 0: 0<[\s\S]*🟢 <code>bbbb…bbbb<\/code>: 2: 2</);
 
   quotaOver.add(CF("b"));
   await h.say(USER, "qush rasmini chizib ber");
@@ -2239,4 +2244,81 @@ test("golden, gift, drawing and tired logos appear on their own messages", async
   assert.deepEqual([ids(/taklif qilish/)["🎁"], ids(/taklif qilish/)["📤"]], [GIFT, GIFT]);
   await h.say(USER, "ot rasmini chizib ber");
   assert.equal(ids(/Rasm yaratilmoqda/)["🎨"], DRAWING);
+});
+
+/* ---------- Admin panel: Rich Message ---------- */
+const RICH_TAGS = new Set("h1 h2 h3 h4 h5 h6 p br b i code a mark footer blockquote table tr th td ol ul li".split(" "));
+/** Teglar ruxsat etilgan va to'g'ri yopilgan bo'lishi shart, aks holda Telegram xabarni rad etadi. */
+function assertRichHtml(html) {
+  const open = [];
+  for (const [, close, tag] of html.matchAll(/<(\/?)([a-z0-9-]+)[^>]*>/g)) {
+    assert.ok(RICH_TAGS.has(tag), `<${tag}> in ${html}`);
+    if (tag === "br") continue;
+    if (close) assert.equal(open.pop(), tag, html);
+    else open.push(tag);
+  }
+  assert.deepEqual(open, [], html);
+  assert.doesNotMatch(html, /undefined|NaN|━/);
+}
+
+test("every admin panel page and prompt is a valid Rich Message", async (t) => {
+  const h = await plusSetup(t);
+  await addKeys(h, `${GOOD_KEY}\n${SECOND_KEY}`);
+  await enableCloudflare(h);
+  await h.press(OWNER, "aik:cf");
+  await h.say(USER, "Salom");
+  const key = [...h.db.AiKeys.docs.keys()][0];
+  const [{ id }] = cloudflareDocs(h);
+  h.calls.length = 0;
+  const pages = [
+    "home", "keys:0", `k:${key}`, `off:${key}`, `on:${key}`, `del:${key}`, "add", "model", "limit", "imagelimit", "prompt", "stats",
+    "cf", `cfk:${id}`, `cfdel:${id}`, "cfadd", "cfstats", "stickers", "stickeroff", "stickeron",
+    "plus", "plusprice", "pluscard", "plusgive", "plustest", "plusout",
+  ];
+  for (const page of pages) {
+    const before = h.calls.length;
+    await h.press(OWNER, `aik:${page}`);
+    const shown = h.calls.slice(before).filter((c) => c.method !== "answerCallbackQuery");
+    assert.equal(shown.length, 1, page);
+    assert.match(shown[0].method, /^(sendRichMessage|editMessageText)$/, page);
+    const { html } = shown[0].payload.rich_message;
+    assertRichHtml(html);
+    assert.match(html, /<h2>/, page);
+  }
+  for (const [page, wrong, right] of [["limit", "ko'p", "5"], ["imagelimit", "-1", "0"], ["plusprice", "1", "15000"], ["pluscard", "12", "8600111122223333 <Ali> & B"], ["prompt", "x".repeat(4001), "Sen: <ustoz>"]]) {
+    await h.press(OWNER, `aik:${page}`);
+    await h.say(OWNER, wrong);
+    assert.match(h.calls.at(-1).payload.rich_message.html, /^<blockquote>⚠️/, page);
+    await h.say(OWNER, right);
+    assert.match(h.calls.at(-1).payload.rich_message.html, /✅.*<h2>/, page);
+  }
+  for (const call of h.calls.filter((c) => c.payload.premiumRich)) assertRichHtml(call.payload.rich_message.html);
+  await h.press(OWNER, "aik:prompt");
+  assert.match(h.calls.at(-1).payload.rich_message.html, /<blockquote>Sen: &lt;ustoz&gt;<\/blockquote>/);
+});
+
+test("admin panel falls back to ordinary text when Telegram refuses the rich format", async () => {
+  const h = setup();
+  const api = h.bot.api;
+  h.bot.api = async (method, payload) => {
+    if (payload.rich_message) throw new Error("Bad Request: can't parse rich message");
+    return api(method, payload);
+  };
+  await h.press(OWNER, "aik:home");
+  const { payload, method } = h.calls.at(-1);
+  assert.equal(method, "editMessageText");
+  assert.equal(payload.parse_mode, "HTML");
+  assert.equal("rich" in payload, false);
+  assert.match(payload.text, /^🤖 <b>AI Chat sozlamalari<\/b>/);
+  await h.press(OWNER, "aik:limit");
+  assert.match(h.calls.at(-1).payload.text, /Kunlik so'rov limiti/);
+
+  h.calls.length = 0;
+  h.bot.api = async (method, payload) => {
+    h.calls.push({ method, payload });
+    if (method === "editMessageText") throw new Error("Bad Request: message is not modified");
+    return {};
+  };
+  await h.press(OWNER, "aik:home");
+  assert.deepEqual(h.calls.map((c) => c.method), ["answerCallbackQuery", "editMessageText"], "an unchanged page is not sent again");
 });

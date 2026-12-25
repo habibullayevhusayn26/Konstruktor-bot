@@ -1902,7 +1902,10 @@ function broadcastHarness({ failures = {} } = {}) {
     calls.push({ method, payload });
     if (method === "getChatMember") return { status: "left" };
     if (method === "copyMessage" && failures[payload.chat_id]?.length) throw failures[payload.chat_id].shift();
-    if (method === "sendMessage" && /^Yuborildi:/.test(payload.text)) finish(payload.text);
+    const report = payload.rich_message?.html;
+    if (method === "sendRichMessage" && /Yuborildi/.test(report)) {
+      finish([...report.matchAll(/<td>([^<]*)<\/td><td>([^<]*)<\/td>/g)].map((row) => `${row[1]}: ${row[2]}`).join("\n"));
+    }
     return { message_id: calls.length };
   };
   const deleted = [];
@@ -1918,7 +1921,7 @@ function broadcastHarness({ failures = {} } = {}) {
     finished,
     press: (data) => bot.processUpdate({ callback_query: { id: "c", data, from: base.from, message: { ...base, message_id: 1 } } }),
     say: (text, message_id = 7) => bot.processUpdate({ message: { ...base, message_id, text } }),
-    lastText: () => calls.filter((c) => c.method === "sendMessage").at(-1).payload.text,
+    lastText: () => calls.filter((c) => c.method === "sendRichMessage").at(-1).payload.rich_message.html,
   };
 }
 
@@ -1927,7 +1930,7 @@ test("broadcast can be sent without a link button and reaches users who left the
   await h.press("admin:broadcast");
   await h.press("admin:broadcast:skip_media");
   await h.say("Yangilik!");
-  const controls = h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.reply_markup.inline_keyboard.flat();
+  const controls = h.calls.filter((c) => c.method === "sendRichMessage").at(-1).payload.reply_markup.inline_keyboard.flat();
   assert.ok(controls.some((button) => button.callback_data === "admin:broadcast:send"));
   await h.press("admin:broadcast:send");
   assert.match(await h.finished, /^Yuborildi: 2\nXatolar: 0$/);
@@ -1966,4 +1969,60 @@ test("broadcast retries rate limits and reports blocked users; stale buttons ans
   await h.say("Yangilik!");
   await h.press("admin:broadcast:send");
   assert.equal(await h.finished, "Yuborildi: 1\nXatolar: 0\nBotni bloklaganlar: 1");
+});
+
+test("the shared admin panel is rich only in AI Chat and only for the owner", async () => {
+  for (const type of ["ai-chat", "watermark"]) {
+    const bot = new BotConstructor("test-token", { disableLoading: true });
+    const doc = {
+      _id: 461, ownerId: 55, username: "ai_bot", type, welcome: "Salom: <b>do'st</b>\n1. Bir",
+      requiredChannels: [{ chatId: -1001, title: "A & <B>: yangilik", link: "https://t.me/test_channel" }],
+    };
+    bot.config = doc;
+    const calls = [];
+    bot.api = async (method, payload) => { calls.push({ method, payload }); return { message_id: 1 }; };
+    registerAdminPanel(bot, { doc, Bots: { updateOne: async () => ({}) }, Subs: { countDocuments: async () => 3 } });
+    const say = (id, text) => bot.processUpdate({ message: { message_id: 1, chat: { id, type: "private" }, from: { id }, text } });
+    const press = (data) => bot.processUpdate({ callback_query: { id: "c", data, from: { id: 55 }, message: { message_id: 1, chat: { id: 55, type: "private" } } } });
+    await say(7, "/admin");
+    assert.equal(calls.at(-1).method, "sendMessage");
+    await say(55, "/admin");
+    assert.equal(calls.at(-1).method, type === "ai-chat" ? "sendRichMessage" : "sendMessage");
+    assert.ok(calls.at(-1).payload.reply_markup.inline_keyboard.length);
+    for (const page of ["home", "stats", "channels", "welcome", "broadcast"]) {
+      await press(`admin:${page}`);
+      const { method, payload } = calls.at(-1);
+      assert.equal(method, "editMessageText");
+      assert.equal("rich" in payload, false);
+      if (type !== "ai-chat") {
+        assert.equal(payload.rich_message, undefined);
+        assert.ok(payload.text);
+        continue;
+      }
+      const { html } = payload.rich_message;
+      assert.match(html, /^<h2>/);
+      if (page === "channels") assert.match(html, /<li>A &amp; &lt;B&gt;: yangilik<\/li>/);
+      if (page === "welcome") assert.match(html, /<blockquote>Salom: &lt;b&gt;do'st&lt;\/b&gt;<br>1\. Bir<\/blockquote>/);
+    }
+  }
+});
+
+test("emoji inside a rich admin message become premium and plain again when refused", async () => {
+  const bot = new BotConstructor("test-token");
+  const sent = [];
+  let refuse = false;
+  bot._apiRequest = async (method, payload) => {
+    sent.push(payload);
+    if (refuse && /tg-emoji/.test(payload.rich_message.html)) throw Object.assign(new Error("Bad Request: custom emoji"), { error_code: 400 });
+    return true;
+  };
+  const message = { chat_id: 1, rich_message: { html: "<h2>📊 Statistika</h2>" } };
+  await bot.api("sendRichMessage", message);
+  assert.equal(sent.at(-1).rich_message.html, message.rich_message.html, "other rich messages stay as written");
+  await bot.api("sendRichMessage", { ...message, premiumRich: true });
+  assert.match(sent.at(-1).rich_message.html, /^<h2><tg-emoji emoji-id="\d+">📊<\/tg-emoji> Statistika<\/h2>$/);
+  assert.equal("premiumRich" in sent.at(-1), false);
+  refuse = true;
+  await bot.api("sendRichMessage", { ...message, premiumRich: true });
+  assert.equal(sent.at(-1).rich_message.html, message.rich_message.html);
 });

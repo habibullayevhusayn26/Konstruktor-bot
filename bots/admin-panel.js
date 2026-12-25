@@ -1,4 +1,5 @@
 const { CRON_LOGO } = require("./premium-emojis");
+const { createRichPanel, escapeHtml, toRich } = require("./rich-panel");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -332,6 +333,10 @@ function registerAdminPanel(bot, {
   let broadcastInProgress = false;
   let selectedUserId = null;
   const isOwner = (ctx) => ctx.from?.id === doc.ownerId;
+  // AI Chat panelida barcha xabarlar Rich Message formatida ketadi.
+  const richPanel = doc.type === "ai-chat" ? createRichPanel(bot, `@${doc.username}`) : null;
+  const panelCtx = (ctx) => (richPanel && isOwner(ctx) ? richPanel.wrap(ctx) : ctx);
+  const notifyOwner = (text) => richPanel ? richPanel.send(doc.ownerId, text) : bot.sendMessage(doc.ownerId, text);
   const isDraftReady = () =>
     Boolean(broadcastDraft) && ["broadcast-buttons", "broadcast-preview"].includes(pendingAction);
   async function startBroadcast(ctx, draftOrText) {
@@ -359,8 +364,8 @@ function registerAdminPanel(bot, {
     void (async () => {
       try {
         const result = await broadcast(bot, Subs, doc._id, draft, doc.ownerId);
-        await bot.sendMessage(
-          doc.ownerId,
+        await notifyOwner(
+          (richPanel ? `📢 Xabar yuborish tugadi\n${DIVIDER}\n` : "") +
           `Yuborildi: ${result.sent}\nXatolar: ${result.failed}` +
             (result.blocked ? `\nBotni bloklaganlar: ${result.blocked}` : "") +
             (result.lastError ? `\nOxirgi xato: ${result.lastError}` : ""),
@@ -368,9 +373,8 @@ function registerAdminPanel(bot, {
       } catch (error) {
         console.error(`@${doc.username} ommaviy xabar yuborilmadi:`, error.message);
         try {
-          await bot.sendMessage(
-            doc.ownerId,
-            "Ommaviy xabar yuborishda xatolik yuz berdi. Keyinroq qayta urinib ko'ring.",
+          await notifyOwner(
+            "❌ Ommaviy xabar yuborishda xatolik yuz berdi. Keyinroq qayta urinib ko'ring.",
           );
         } catch (notifyError) {
           console.error(`@${doc.username} ommaviy yuborish xatosini bildira olmadi:`, notifyError.message);
@@ -452,7 +456,7 @@ function registerAdminPanel(bot, {
       return;
     }
     pendingAction = null;
-    await ctx.reply(panelText(await loadPanelStats()), panelMarkup(doc));
+    await panelCtx(ctx).reply(panelText(await loadPanelStats()), panelMarkup(doc));
   });
 
   bot.command("cancel", async (ctx) => {
@@ -461,12 +465,13 @@ function registerAdminPanel(bot, {
     const templateCancelled = Boolean(ctx.pendingCancelled) || Boolean(await onCancel?.(ctx));
     const adminCancelled = isOwner(ctx) && Boolean(pendingAction);
     if (adminCancelled) pendingAction = null;
-    await ctx.reply(
+    await panelCtx(ctx).reply(
       templateCancelled || adminCancelled ? "Amal bekor qilindi." : "Bekor qilinadigan amal yo'q.",
     );
   });
 
   bot.use(async (ctx) => {
+    ctx = panelCtx(ctx);
     if (ctx.message?.chat_shared && ["channel_select", "channel"].includes(pendingAction)) {
       ctx.handled = true;
       await attachSelectedChat(ctx, ctx.message.chat_shared.chat_id);
@@ -894,6 +899,7 @@ function registerAdminPanel(bot, {
   bot.onCallbackData(/^admin:(home|channels|welcome:reset|stats|welcome|broadcast|channel|premium|premium:stars|premium:tolov|premium:tolov:shop-id|premium:tolov:shop-key|premium:tolov-search|user:search|user:balance:\d+|user:premium:(1|3|12|off):\d+|channel:off|channel:remove:\d+)$/, async (ctx) => {
     await ctx.answer();
     if (!isOwner(ctx)) return;
+    ctx = panelCtx(ctx);
 
     const removeMatch = ctx.text.match(/^admin:channel:remove:(\d+)$/);
     if (removeMatch) {
@@ -1165,6 +1171,14 @@ function registerAdminPanel(bot, {
                 BACK_HOME,
               ],
             },
+            // Egasining matni qatorlarga ajratilmay, iqtibosda o'zgarishsiz ko'rinadi.
+            ...(richPanel ? {
+              rich: toRich(
+                "✏️ <b>Salomlashuv matni</b>\n\nHozirgi:\n" +
+                  `<blockquote>${bot.config?.welcome ? escapeHtml(String(bot.config.welcome).slice(0, 1500)) : "standart matn"}</blockquote>\n\n` +
+                  "Foydalanuvchi /start bosganda ko'rinadigan yangi matnni yuboring.\nBekor qilish: /cancel",
+              ),
+            } : {}),
           },
         );
         break;
@@ -1242,6 +1256,7 @@ function registerAdminPanel(bot, {
   bot.onCallbackData(/^admin:broadcast:(skip_media|style:(?:default|primary|success|danger)|preview|send|cancel)$/, async (ctx) => {
     await ctx.answer();
     if (!isOwner(ctx)) return;
+    ctx = panelCtx(ctx);
     // Bot qayta ishga tushgan yoki jarayon tugagan: tugma jim qolmasin.
     const expired = () => ctx.reply("Bu tugma eskirgan. /admin → «📢 Xabar yuborish» orqali qaytadan boshlang.");
 
