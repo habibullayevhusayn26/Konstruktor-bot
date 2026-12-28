@@ -79,7 +79,7 @@ const CANDID_SAFETY_SETTINGS = [
 const CANDID_TEMPERATURE = 0.9;
 const CANDID_CODE_TEMPERATURE = 0.55;
 const CANDID_RETRY_DELAYS_MS = [1000, 3000];
-const CANDID_MAX_WAIT_MS = 10_000;
+const CANDID_MAX_WAIT_MS = 45_000;
 const CODE_REQUEST_PATTERN =
   /```|(?<!\p{L})(?:kod(?:i|ni|ini|ing|lar)?|code|skript\p{L}*|script|funksiya\p{L}*|function|javascript|typescript|node\.?js|python|sql|html|css|regex|diff)(?!\p{L})/iu;
 const CANDID_OPENING =
@@ -419,10 +419,10 @@ function cleanCandidAnswer(text) {
   let result = text;
   const cut = (pattern) => {
     const rest = result.replace(pattern, "").trim();
-    if (rest && rest !== result) result = rest.replace(/^\p{Ll}/u, (letter) => letter.toUpperCase());
+    if (rest && rest !== result) result = rest.replace(/^[^\p{L}\d`]*\p{Ll}/u, (start) => start.toUpperCase());
   };
   cut(CANDID_OPENING);
-  if (!REFUSAL_PATTERN.test(result)) cut(CANDID_APOLOGY);
+  if (result.search(REFUSAL_PATTERN) === -1) cut(CANDID_APOLOGY);
   cut(CANDID_OPENING);
   cut(CANDID_CLOSING);
   return result;
@@ -1129,7 +1129,7 @@ function registerAiChat(bot, {
             `models/${encodeURIComponent(model)}:${onText ? "streamGenerateContent?alt=sse" : "generateContent"}`,
             key,
             { body, onText },
-          ), retryDelays);
+          ), [...retryDelays]);
         } catch (error) {
           if (!(error instanceof GeminiError)) throw error;
           lastError = error;
