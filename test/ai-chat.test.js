@@ -1553,6 +1553,47 @@ test("/senzurasiz toggles the candid tone for the owner only", async () => {
   assert.doesNotMatch(await promptFor(OWNER), /Ochiq rejim yoqilgan/);
 });
 
+test("candid mode relaxes filters, sets the temperature and retries for the owner only", async () => {
+  const replies = [];
+  const h = setup({
+    gemini: () => replies.shift() || jsonResponse(200, { candidates: [{ content: { parts: [{ text: "Albatta! Javob shu." }] } }] }),
+  });
+  await addKeys(h, GOOD_KEY);
+  const sent = () => h.requests.filter((r) => r.url.includes("generateContent"));
+  await h.say(OWNER, "salom");
+  assert.equal(sent().at(-1).body.safetySettings, undefined);
+  await h.say(OWNER, "/senzurasiz");
+  await h.say(OWNER, "fikringni ayt");
+  assert.equal(sent().at(-1).body.generationConfig.temperature, 0.9);
+  assert.ok(sent().at(-1).body.safetySettings.every((item) => item.threshold === "OFF"));
+  assert.equal(h.calls.filter((c) => c.method === "sendMessage").at(-1).payload.text, "Javob shu.");
+  await h.say(OWNER, "python kodini yoz");
+  assert.equal(sent().at(-1).body.generationConfig.temperature, 0.55);
+  await h.say(USER, "salom");
+  assert.equal(sent().at(-1).body.safetySettings, undefined);
+
+  const before = sent().length;
+  const startedAt = Date.now();
+  replies.push(jsonResponse(503, { error: { message: "overloaded" } }), {
+    ...jsonResponse(429, { error: { message: "slow down" } }), headers: new Headers({ "retry-after": "4" }),
+  });
+  await h.say(OWNER, "yana ayt");
+  assert.equal(sent().length - before, 3);
+  assert.ok(Date.now() - startedAt >= 4900, "1s backoff, then Retry-After wins over 3s");
+});
+
+test("candid answers lose filler but keep real refusals", () => {
+  const clean = registerAiChat.cleanCandidAnswer;
+  assert.equal(clean("Albatta! Mana kod:\n```js\n1\n```"), "```js\n1\n```");
+  assert.equal(clean("Sure, here it is"), "Here it is");
+  assert.equal(clean("Afsuski, u yutqazdi."), "U yutqazdi.");
+  assert.equal(clean("Kechirasiz, bunga yordam bera olmayman."), "Kechirasiz, bunga yordam bera olmayman.");
+  assert.equal(clean("Javob: 5. Yana savollaringiz bo'lsa, yozing! 😊"), "Javob: 5.");
+  assert.equal(clean("Javob: 5.\n\nUmid qilamanki, bu yordam beradi."), "Javob: 5.");
+  assert.equal(clean("Manavi yo'l yaxshi."), "Manavi yo'l yaxshi.");
+  assert.equal(clean("Albatta."), "Albatta.");
+});
+
 test("/limit shows usage, plan and the time left until the reset", async (t) => {
   const { untilLimitReset } = registerAiChat;
   assert.equal(untilLimitReset(new Date("2026-12-24T18:31:00Z")), "29 daqiqa");
