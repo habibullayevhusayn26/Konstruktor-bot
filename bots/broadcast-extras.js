@@ -156,9 +156,20 @@ function readMessage(message) {
   };
 }
 
+/** Media va matn bitta xabar bo'ladi: matn medianing ostiga yoziladi. Yangi media eskisining o'rnini oladi. */
+function joinMessage(media, message) {
+  return media && message.isText
+    ? { ...media, text: message.text, entities: message.entities, newCaption: true }
+    : message;
+}
+
 function lengthProblem(message) {
-  if (!hasVariables(message.text)) return "";
   const limit = message.isText ? TEXT_LIMIT : CAPTION_LIMIT;
+  if (message.newCaption && longestLength(message.text) > limit) {
+    return `Media ostiga ${limit} belgigacha matn sig'adi (ismlar bilan birga), sizniki ${longestLength(message.text)} ta. ` +
+      "Qisqartirib qayta yuboring yoki xabarni mediasiz yuboring.";
+  }
+  if (!hasVariables(message.text)) return "";
   return longestLength(message.text) > limit
     ? `Matn juda uzun: ismlar qo'yilgach ${limit} belgidan oshib ketishi mumkin. Qisqartirib qayta yuboring.`
     : "";
@@ -249,7 +260,7 @@ function createBroadcastExtras(bot, { doc, AiUsers, Buttons, Answers, tools }) {
 
   /** Shunday xabar har bir foydalanuvchiga alohida tayyorlanadi, qolgani avvalgidek nusxalanadi. */
   const isPersonal = (draft) => Boolean(
-    draft.rows?.length || hasVariables(draft.media?.text) || hasVariables(draft.text?.text),
+    draft.rows?.length || draft.text?.newCaption || hasVariables(draft.text?.text),
   );
 
   async function valuesFor(subscriber) {
@@ -266,37 +277,44 @@ function createBroadcastExtras(bot, { doc, AiUsers, Buttons, Answers, tools }) {
     });
   }
 
+  /** Matn (yoki ostida matni bor media) keldi. Muammo bo'lsa matnini qaytaradi va hech narsani o'zgartirmaydi. */
+  function setText(draft, message) {
+    const joined = joinMessage(draft.media, message);
+    const problem = lengthProblem(joined);
+    if (problem) return problem;
+    if (!message.isText) draft.media = message;
+    draft.text = joined;
+    draft.textMessageId = joined.id;
+    return "";
+  }
+
   /** send(method, payload) — qayta urinish yuborish siklining o'zida. */
   async function deliver(send, chatId, draft, values) {
-    const messages = [draft.media, draft.text].filter(Boolean);
-    for (const [index, message] of messages.entries()) {
-      const markup = index === messages.length - 1 && draft.rows.length
-        ? { reply_markup: { inline_keyboard: keyboard(draft, values) } }
-        : {};
-      const personal = hasVariables(message.text);
-      if (message.isText && (personal || draft.rows.length)) {
-        await send("sendMessage", {
-          chat_id: chatId,
-          ...render(message.text, message.entities, values),
-          ...(message.linkPreview ? { link_preview_options: message.linkPreview } : {}),
-          keepText: true,
-          ...markup,
-        });
-        continue;
-      }
-      const caption = personal ? render(message.text, message.entities, values) : null;
-      await send("copyMessage", {
+    const message = draft.text;
+    const markup = draft.rows.length ? { reply_markup: { inline_keyboard: keyboard(draft, values) } } : {};
+    const personal = hasVariables(message.text);
+    if (message.isText && (personal || draft.rows.length)) {
+      await send("sendMessage", {
         chat_id: chatId,
-        from_chat_id: doc.ownerId,
-        message_id: message.id,
-        ...(caption ? {
-          caption: caption.text,
-          caption_entities: caption.entities,
-          ...(message.captionAbove ? { show_caption_above_media: true } : {}),
-        } : {}),
+        ...render(message.text, message.entities, values),
+        ...(message.linkPreview ? { link_preview_options: message.linkPreview } : {}),
+        keepText: true,
         ...markup,
       });
+      return;
     }
+    const caption = personal || message.newCaption ? render(message.text, message.entities, values) : null;
+    await send("copyMessage", {
+      chat_id: chatId,
+      from_chat_id: doc.ownerId,
+      message_id: message.id,
+      ...(caption ? {
+        caption: caption.text,
+        caption_entities: caption.entities,
+        ...(message.captionAbove ? { show_caption_above_media: true } : {}),
+      } : {}),
+      ...markup,
+    });
   }
 
   async function saveButtons(draft, sent) {
@@ -311,7 +329,7 @@ function createBroadcastExtras(bot, { doc, AiUsers, Buttons, Answers, tools }) {
 
   /* ---------- Muharrir ---------- */
   function warnings(draft) {
-    const texts = [draft.media?.text, draft.text?.text];
+    const texts = [draft.text?.text];
     for (const button of draft.rows.flat()) texts.push(button.text, button.content?.text);
     const unknown = [...new Set(texts.flatMap(unknownVariables))];
     return unknown.length
@@ -526,7 +544,7 @@ function createBroadcastExtras(bot, { doc, AiUsers, Buttons, Answers, tools }) {
         await ctx.edit(...panel(draft, "🗑 Tugma o'chirildi."));
         return editing;
       case "text":
-        await ctx.edit(`✏️ Yangi matnni yuboring, tugmalar saqlanadi.\n\n${variablesHelp}`, html([backRow]));
+        await ctx.edit(`✏️ Yangi matnni yuboring, media va tugmalar saqlanadi.\n\n${variablesHelp}`, html([backRow]));
         return "broadcast-text";
       case "view":
         if (await preview(ctx, draft)) await ctx.reply(...panel(draft));
@@ -616,7 +634,7 @@ function createBroadcastExtras(bot, { doc, AiUsers, Buttons, Answers, tools }) {
   });
 
   return {
-    deliver, handleAction, handleInput, isPersonal, newDraft, panel, resultsMarkup, resultsPanel, saveButtons, valuesFor,
+    deliver, handleAction, handleInput, isPersonal, newDraft, panel, resultsMarkup, resultsPanel, saveButtons, setText, valuesFor,
     variablesHelp, hasTask: tools.hasTask,
   };
 }

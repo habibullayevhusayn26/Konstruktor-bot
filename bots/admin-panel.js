@@ -1,4 +1,4 @@
-const { createBroadcastExtras, lengthProblem, readMessage } = require("./broadcast-extras");
+const { createBroadcastExtras, readMessage } = require("./broadcast-extras");
 const { CRON_LOGO } = require("./premium-emojis");
 const { createRichPanel, escapeHtml, toRich } = require("./rich-panel");
 
@@ -789,20 +789,17 @@ function registerAdminPanel(bot, {
         ctx.message.document;
       if (extras && (hasMedia || ctx.text?.trim())) {
         const message = readMessage(ctx.message);
-        const problem = lengthProblem(message);
-        if (problem) {
-          await ctx.reply(problem);
-          return;
-        }
         broadcastDraft = extras.newDraft();
         if (hasMedia) {
           broadcastDraft.media = message;
-          broadcastDraft.mediaMessageId = message.id;
           pendingAction = "broadcast-text";
           await askBroadcastText(ctx, "reply", Boolean(message.text));
         } else {
-          broadcastDraft.text = message;
-          broadcastDraft.textMessageId = message.id;
+          const problem = extras.setText(broadcastDraft, message);
+          if (problem) {
+            await ctx.reply(problem);
+            return;
+          }
           pendingAction = "broadcast-buttons";
           await ctx.reply(...extras.panel(broadcastDraft));
         }
@@ -841,14 +838,11 @@ function registerAdminPanel(bot, {
         return;
       }
       if (extras) {
-        const message = readMessage(ctx.message);
-        const problem = lengthProblem(message);
+        const problem = extras.setText(broadcastDraft, readMessage(ctx.message));
         if (problem) {
           await ctx.reply(problem);
           return;
         }
-        broadcastDraft.text = message;
-        broadcastDraft.textMessageId = message.id;
         pendingAction = "broadcast-buttons";
         await ctx.reply(...extras.panel(broadcastDraft));
         return;
@@ -1461,10 +1455,11 @@ function registerAdminPanel(bot, {
       // Matn almashtirilayotganda ham «Orqaga» ishlaydi, chunki eski matn hali joyida.
       const waitsForText = pendingAction === "broadcast-text" && Boolean(broadcastDraft);
       if (action === "caption" && waitsForText && broadcastDraft.media) {
-        broadcastDraft.text = broadcastDraft.media;
-        broadcastDraft.textMessageId = broadcastDraft.media.id;
-        broadcastDraft.media = null;
-        broadcastDraft.mediaMessageId = null;
+        const problem = extras.setText(broadcastDraft, broadcastDraft.media);
+        if (problem) {
+          await ctx.reply(problem);
+          return;
+        }
         pendingAction = "broadcast-buttons";
         await ctx.edit(...extras.panel(broadcastDraft));
         return;
@@ -1561,39 +1556,56 @@ async function setRequiredChannel(bot, Bots, doc, channelInput) {
   Object.assign(bot.config, update);
 }
 
-/** Telegram "juda tez" (429) desa, aytilgan vaqtni kutib qayta yuboradi. */
-async function withRetry(send) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await send();
-    } catch (error) {
-      const seconds = Number(error.parameters?.retry_after);
-      if (attempt >= 2 || error.error_code !== 429 || !(seconds >= 0) || seconds > 300) throw error;
-      await sleep(seconds * 1000 + 100);
+// Telegram chegarasi sekundiga ~30 xabar. Qolgani oddiy suhbat javoblariga joy bo'lib turadi.
+const SEND_INTERVAL_MS = 45;
+// Telegram sekin javob bersa ham tezlik tushmasligi uchun bir vaqtda nechta odamga yuborilishi.
+const SEND_PARALLEL = 10;
+
+/** So'rovlarni bir tekis oraliqda boshlaydi; 429 kelsa hammasi birga kutadi. */
+function createSender() {
+  let nextAt = 0;
+  const turn = async () => {
+    for (;;) {
+      const now = Date.now();
+      if (now >= nextAt) break;
+      await sleep(nextAt - now);
     }
-  }
+    // Kechikkan taymer ortidan bir zumda ko'p so'rov ketib qolmasin.
+    nextAt = Date.now() + SEND_INTERVAL_MS;
+  };
+  return async (send) => {
+    for (let attempt = 0; ; attempt++) {
+      await turn();
+      try {
+        return await send();
+      } catch (error) {
+        const seconds = Number(error.parameters?.retry_after);
+        if (attempt >= 2 || error.error_code !== 429 || !(seconds >= 0) || seconds > 300) throw error;
+        nextAt = Math.max(nextAt, Date.now() + seconds * 1000 + 100);
+      }
+    }
+  };
 }
 
 async function broadcast(bot, Subs, botId, draftOrText, ownerId, extras = null) {
   const result = { sent: 0, failed: 0, blocked: 0, lastError: "" };
   const buttons = typeof draftOrText === "string" ? [] : draftOrText.buttons || [];
-  const copy = (userId, messageId, extra = {}) => withRetry(() => bot.api("copyMessage", {
+  const paced = createSender();
+  const send = (method, payload) => paced(() => bot.api(method, payload));
+  const copy = (userId, messageId, extra = {}) => send("copyMessage", {
     chat_id: userId,
     from_chat_id: ownerId,
     message_id: messageId,
     ...extra,
-  }));
+  });
   const personal = Boolean(extras) && typeof draftOrText !== "string" && extras.isPersonal(draftOrText);
-  const send = (method, payload) => withRetry(() => bot.api(method, payload));
-  // Kanaldan chiqib ketganlar ham xabarni oladi: ular ro'yxatdan
-  // o'chirilmaydi, aks holda statistika kamayib, xabar hech kimga bormasdi.
-  for await (const subscriber of Subs.find({ botId })) {
+  const sendTo = async (subscriber) => {
     const { userId } = subscriber;
     try {
       if (personal) {
         await extras.deliver(send, userId, draftOrText, await extras.valuesFor(subscriber));
       } else if (typeof draftOrText === "string") {
-        await withRetry(() => bot.sendMessage(userId, draftOrText));
+        await paced(() => bot.sendMessage(userId, draftOrText));
       } else {
         if (draftOrText.mediaMessageId) await copy(userId, draftOrText.mediaMessageId);
         if (draftOrText.textMessageId) {
@@ -1618,7 +1630,18 @@ async function broadcast(bot, Subs, botId, draftOrText, ownerId, extras = null) 
         console.error(`Ommaviy xabar ${userId} ga yuborilmadi:`, error.message);
       }
     }
-    await sleep(50);
+  };
+  // Kanaldan chiqib ketganlar ham xabarni oladi: ular ro'yxatdan
+  // o'chirilmaydi, aks holda statistika kamayib, xabar hech kimga bormasdi.
+  const active = new Set();
+  try {
+    for await (const subscriber of Subs.find({ botId })) {
+      const task = sendTo(subscriber).finally(() => active.delete(task));
+      active.add(task);
+      if (active.size >= SEND_PARALLEL) await Promise.race(active);
+    }
+  } finally {
+    await Promise.all(active);
   }
   return result;
 }

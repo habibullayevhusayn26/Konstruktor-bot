@@ -185,6 +185,63 @@ test("variables work under a photo and the photo caption alone is enough", async
   }]);
 });
 
+test("separate media and text arrive as one message, with or without variables", async () => {
+  for (const [text, expected] of [["Yangi yil bilan!", "Yangi yil bilan!"], ["Salom {ism}", "Salom Ali <b>*_"]]) {
+    const h = start(database());
+    await h.press("admin:broadcast");
+    await h.media({});
+    await h.say("x".repeat(1025));
+    assert.match(h.panel().rich_message.html, /1024 belgigacha/);
+    await h.say("Eski matn");
+    await h.press("admin:bx:text");
+    await h.say(text, OWNER, { entities: [{ type: "bold", offset: 0, length: 5 }] });
+    await h.press("admin:bx:next");
+    assert.equal(h.to(OWNER, "copyMessage").length, 1);
+    await h.send();
+    assert.deepEqual(h.to(ALI), [{
+      chat_id: ALI, from_chat_id: OWNER, message_id: 101, caption: expected,
+      caption_entities: [{ type: "bold", offset: 0, length: 5 }],
+    }]);
+  }
+});
+
+test("sending stays near 20 per second when Telegram is slow, and a 429 pauses everyone", async () => {
+  const h = start(database());
+  for (let userId = 1000; userId < 1030; userId++) h.db.Subs.docs.push({ botId: 1, userId, lastActiveAt: new Date(), firstName: "U" });
+  await h.compose("Salom {ism}");
+  await h.press("admin:bx:next");
+  const original = h.bot.api;
+  const starts = [];
+  let active = 0;
+  let peak = 0;
+  let limitedAt = 0;
+  h.bot.api = async (method, payload) => {
+    if (method !== "sendMessage") return original(method, payload);
+    starts.push(Date.now());
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    active--;
+    if (payload.chat_id === 1010 && !limitedAt) {
+      limitedAt = Date.now();
+      throw Object.assign(new Error("Too Many Requests"), { error_code: 429, parameters: { retry_after: 1 } });
+    }
+    return original(method, payload);
+  };
+  await h.press("admin:broadcast:send");
+  while (!h.calls.some((call) => /Xabar yuborish tugadi/.test(call.payload?.rich_message?.html || ""))) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const ids = h.calls.filter((call) => call.method === "sendMessage" && call.payload.chat_id !== OWNER).map((call) => call.payload.chat_id);
+  assert.equal(ids.length, 32);
+  assert.equal(new Set(ids).size, 32); // hech kimga ikki marta bormaydi
+  assert.ok(peak > 2 && peak <= 10, `parallel: ${peak}`);
+  for (let index = 1; index < starts.length; index++) assert.ok(starts[index] - starts[index - 1] >= 40);
+  assert.ok(!starts.some((at) => at > limitedAt + 5 && at < limitedAt + 1000));
+  const total = starts.at(-1) - starts[0];
+  console.log(`tezlik: ${(32 / ((total - 1100) / 1000)).toFixed(1)} ta/soniya`);
+  assert.ok(total < 5000, `${total} ms`); // ketma-ket yuborilganda 9 soniyadan ko'p ketardi
+});
+
 test("the admin sees the variable list and is warned about an unknown one", async () => {
   const h = start(database());
   await h.press("admin:broadcast");
