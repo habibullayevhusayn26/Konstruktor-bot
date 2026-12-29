@@ -1,3 +1,4 @@
+const { createBroadcastExtras, lengthProblem, readMessage } = require("./broadcast-extras");
 const { CRON_LOGO } = require("./premium-emojis");
 const { createRichPanel, escapeHtml, toRich } = require("./rich-panel");
 
@@ -180,6 +181,20 @@ function registerSubscriptionGate(bot, { doc, Subs, freeAccess = null }) {
     }
   };
 
+  /** Ommaviy xabardagi {ism}, {username} va {kun} uchun. Javobni kuttirmaydi. */
+  const touchSubscriber = (ctx) => {
+    Subs.updateOne(
+      { botId: doc._id, userId: ctx.from.id },
+      {
+        $set: {
+          lastActiveAt: new Date(),
+          firstName: ctx.from.first_name || "",
+          username: ctx.from.username || null,
+        },
+      },
+    ).catch((error) => console.error(`@${doc.username} oxirgi faollik saqlanmadi:`, error.message));
+  };
+
   bot.use(async (ctx) => {
     if (!ctx.from || !ctx.chat) return;
     // To'lov hech qachon to'silmaydi: aks holda pul yechilib, xizmat berilmay qoladi.
@@ -190,6 +205,7 @@ function registerSubscriptionGate(bot, { doc, Subs, freeAccess = null }) {
       // Obuna bo'lmaganlar ham statistikada ko'rinishi uchun oldindan yoziladi.
       try {
         await persistSubscriber(ctx);
+        if (doc.type === "ai-chat") touchSubscriber(ctx);
       } catch (error) {
         console.error(`@${doc.username} foydalanuvchisini saqlab bo'lmadi:`, error.message);
       }
@@ -327,6 +343,10 @@ function registerAdminPanel(bot, {
   onUserUpdated,
   onGetConnectedAccounts,
   onGetGroupStats,
+  AiUsers,
+  BroadcastButtons,
+  BroadcastAnswers,
+  broadcastTools,
 }) {
   let pendingAction = null;
   let broadcastDraft = null;
@@ -336,7 +356,28 @@ function registerAdminPanel(bot, {
   // AI Chat panelida barcha xabarlar Rich Message formatida ketadi.
   const richPanel = doc.type === "ai-chat" ? createRichPanel(bot, `@${doc.username}`) : null;
   const panelCtx = (ctx) => (richPanel && isOwner(ctx) ? richPanel.wrap(ctx) : ctx);
-  const notifyOwner = (text) => richPanel ? richPanel.send(doc.ownerId, text) : bot.sendMessage(doc.ownerId, text);
+  const notifyOwner = (text, options) => richPanel
+    ? richPanel.send(doc.ownerId, text, options)
+    : bot.sendMessage(doc.ownerId, text, options);
+  // O'zgaruvchilar va vazifali tugmalar; bot buni qo'llamasa, xabar yuborish avvalgidek.
+  const extras = broadcastTools
+    ? createBroadcastExtras(bot, {
+        doc, AiUsers, Buttons: BroadcastButtons, Answers: BroadcastAnswers, tools: broadcastTools,
+      })
+    : null;
+  const askBroadcastText = (ctx, method, withCaption = false) => {
+    const text = "2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi).";
+    return extras
+      ? ctx[method](`${text}\n\n${extras.variablesHelp}`, {
+          parse_mode: "HTML",
+          ...(withCaption ? {
+            reply_markup: {
+              inline_keyboard: [[{ text: "➡️ Media ostidagi matn yetarli", callback_data: "admin:bx:caption" }]],
+            },
+          } : {}),
+        })
+      : ctx[method](text);
+  };
   const isDraftReady = () =>
     Boolean(broadcastDraft) && ["broadcast-buttons", "broadcast-preview"].includes(pendingAction);
   async function startBroadcast(ctx, draftOrText) {
@@ -355,7 +396,7 @@ function registerAdminPanel(bot, {
 
     const draft = typeof draftOrText === "string"
       ? draftOrText
-      : {
+      : extras ? draftOrText : {
           mediaMessageId: draftOrText.mediaMessageId,
           textMessageId: draftOrText.textMessageId,
           buttons: (draftOrText.buttons || []).map((button) => ({ ...button })),
@@ -363,12 +404,13 @@ function registerAdminPanel(bot, {
         };
     void (async () => {
       try {
-        const result = await broadcast(bot, Subs, doc._id, draft, doc.ownerId);
+        const result = await broadcast(bot, Subs, doc._id, draft, doc.ownerId, extras);
         await notifyOwner(
           (richPanel ? `📢 Xabar yuborish tugadi\n${DIVIDER}\n` : "") +
           `Yuborildi: ${result.sent}\nXatolar: ${result.failed}` +
             (result.blocked ? `\nBotni bloklaganlar: ${result.blocked}` : "") +
             (result.lastError ? `\nOxirgi xato: ${result.lastError}` : ""),
+          extras?.resultsMarkup(draft),
         );
       } catch (error) {
         console.error(`@${doc.username} ommaviy xabar yuborilmadi:`, error.message);
@@ -519,6 +561,8 @@ function registerAdminPanel(bot, {
       await ctx.reply("Amal bekor qilindi.");
       return;
     }
+    // Egasi xabar ko'rinishidagi AI tugmasini sinayapti: keyingi matni AI'ga boradi.
+    if (extras && isDraftReady() && !broadcastDraft.input && await extras.hasTask(ctx.from.id)) return;
 
     ctx.handled = true;
     if (pendingAction === "premium-tolov-shop-id") {
@@ -743,6 +787,27 @@ function registerAdminPanel(bot, {
         ctx.message.video ||
         ctx.message.animation ||
         ctx.message.document;
+      if (extras && (hasMedia || ctx.text?.trim())) {
+        const message = readMessage(ctx.message);
+        const problem = lengthProblem(message);
+        if (problem) {
+          await ctx.reply(problem);
+          return;
+        }
+        broadcastDraft = extras.newDraft();
+        if (hasMedia) {
+          broadcastDraft.media = message;
+          broadcastDraft.mediaMessageId = message.id;
+          pendingAction = "broadcast-text";
+          await askBroadcastText(ctx, "reply", Boolean(message.text));
+        } else {
+          broadcastDraft.text = message;
+          broadcastDraft.textMessageId = message.id;
+          pendingAction = "broadcast-buttons";
+          await ctx.reply(...extras.panel(broadcastDraft));
+        }
+        return;
+      }
       if (hasMedia) {
         broadcastDraft = {
           mediaMessageId: ctx.message.message_id,
@@ -751,7 +816,7 @@ function registerAdminPanel(bot, {
           style: "default",
         };
         pendingAction = "broadcast-text";
-        await ctx.reply("2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi).");
+        await askBroadcastText(ctx, "reply");
         return;
       }
       if (ctx.text?.trim()) {
@@ -775,6 +840,19 @@ function registerAdminPanel(bot, {
         await ctx.reply("Iltimos, xabar matnini yuboring.");
         return;
       }
+      if (extras) {
+        const message = readMessage(ctx.message);
+        const problem = lengthProblem(message);
+        if (problem) {
+          await ctx.reply(problem);
+          return;
+        }
+        broadcastDraft.text = message;
+        broadcastDraft.textMessageId = message.id;
+        pendingAction = "broadcast-buttons";
+        await ctx.reply(...extras.panel(broadcastDraft));
+        return;
+      }
       broadcastDraft.textMessageId = ctx.message.message_id;
       pendingAction = "broadcast-buttons";
       await ctx.reply(
@@ -789,6 +867,10 @@ function registerAdminPanel(bot, {
 
     if (isDraftReady()) {
       pendingAction = "broadcast-buttons";
+      if (extras) {
+        await extras.handleInput(ctx, broadcastDraft);
+        return;
+      }
       const match = ctx.text.trim().match(/^(.+?)\s*\|\s*(https?:\/\/\S+)$/i);
       if (!match) {
         await ctx.reply("Format: Tugma matni | https://havola.uz\nTugma kerak bo'lmasa, «✅ Barchaga yuborish» ni bosing.", broadcastControls());
@@ -1262,14 +1344,14 @@ function registerAdminPanel(bot, {
 
     if (ctx.text.endsWith("skip_media")) {
       if (pendingAction !== "broadcast-media") return expired();
-      broadcastDraft = {
+      broadcastDraft = extras ? extras.newDraft() : {
         mediaMessageId: null,
         textMessageId: null,
         buttons: [],
         style: "default",
       };
       pendingAction = "broadcast-text";
-      await ctx.edit("2/3 — Xabar matnini yuboring (formatlash va havolalar saqlanadi).");
+      await askBroadcastText(ctx, "edit");
       return;
     }
 
@@ -1346,12 +1428,54 @@ function registerAdminPanel(bot, {
 
     if (ctx.text === "admin:broadcast:send") {
       if (!isDraftReady()) return expired();
+      if (extras) {
+        // Ko'rinishdan keyin tahrirlangan bo'lsa, admin yangi holatini ko'rmasdan yuborilmaydi.
+        if (pendingAction !== "broadcast-preview") {
+          pendingAction = await extras.handleAction(ctx, broadcastDraft, "next");
+          return;
+        }
+        try {
+          await extras.saveButtons(broadcastDraft, true);
+        } catch (error) {
+          console.error(`@${doc.username} xabar tugmalari saqlanmadi:`, error.message);
+          await ctx.reply("❌ Tugmalarni saqlab bo'lmadi, xabar yuborilmadi. Birozdan keyin qayta bosing.");
+          return;
+        }
+      }
       // Avvalgi yuborish tugamagan bo'lsa, tayyor xabar yo'qolmaydi.
       if (!(await startBroadcast(ctx, broadcastDraft))) return;
       pendingAction = null;
       broadcastDraft = null;
     }
   });
+
+  if (extras) {
+    bot.onCallbackData(/^admin:bx:(\w+)(?::([\w-]+))?(?::(\w+))?$/, async (ctx, [, action, arg, value]) => {
+      await ctx.answer();
+      if (!isOwner(ctx)) return;
+      ctx = panelCtx(ctx);
+      if (action === "res") {
+        await ctx.edit(...await extras.resultsPanel(arg));
+        return;
+      }
+      // Matn almashtirilayotganda ham «Orqaga» ishlaydi, chunki eski matn hali joyida.
+      const waitsForText = pendingAction === "broadcast-text" && Boolean(broadcastDraft);
+      if (action === "caption" && waitsForText && broadcastDraft.media) {
+        broadcastDraft.text = broadcastDraft.media;
+        broadcastDraft.textMessageId = broadcastDraft.media.id;
+        broadcastDraft.media = null;
+        broadcastDraft.mediaMessageId = null;
+        pendingAction = "broadcast-buttons";
+        await ctx.edit(...extras.panel(broadcastDraft));
+        return;
+      }
+      if (!isDraftReady() && !(waitsForText && broadcastDraft.text)) {
+        await ctx.reply("Bu tugma eskirgan. /admin → «📢 Xabar yuborish» orqali qaytadan boshlang.");
+        return;
+      }
+      pendingAction = await extras.handleAction(ctx, broadcastDraft, action, arg, value);
+    });
+  }
 
   bot.onCallbackData(/^join:check$/, async (ctx) => {
     await ctx.answer();
@@ -1450,7 +1574,7 @@ async function withRetry(send) {
   }
 }
 
-async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
+async function broadcast(bot, Subs, botId, draftOrText, ownerId, extras = null) {
   const result = { sent: 0, failed: 0, blocked: 0, lastError: "" };
   const buttons = typeof draftOrText === "string" ? [] : draftOrText.buttons || [];
   const copy = (userId, messageId, extra = {}) => withRetry(() => bot.api("copyMessage", {
@@ -1459,11 +1583,16 @@ async function broadcast(bot, Subs, botId, draftOrText, ownerId) {
     message_id: messageId,
     ...extra,
   }));
+  const personal = Boolean(extras) && typeof draftOrText !== "string" && extras.isPersonal(draftOrText);
+  const send = (method, payload) => withRetry(() => bot.api(method, payload));
   // Kanaldan chiqib ketganlar ham xabarni oladi: ular ro'yxatdan
   // o'chirilmaydi, aks holda statistika kamayib, xabar hech kimga bormasdi.
-  for await (const { userId } of Subs.find({ botId })) {
+  for await (const subscriber of Subs.find({ botId })) {
+    const { userId } = subscriber;
     try {
-      if (typeof draftOrText === "string") {
+      if (personal) {
+        await extras.deliver(send, userId, draftOrText, await extras.valuesFor(subscriber));
+      } else if (typeof draftOrText === "string") {
         await withRetry(() => bot.sendMessage(userId, draftOrText));
       } else {
         if (draftOrText.mediaMessageId) await copy(userId, draftOrText.mediaMessageId);

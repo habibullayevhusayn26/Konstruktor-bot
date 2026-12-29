@@ -188,7 +188,10 @@ async function buildChild(doc) {
   if (doc.type === "user-scheduler") {
     await AiKeys.createIndex({ hash: 1 }, { unique: true, sparse: true });
   }
+  const BroadcastButtons = ConstructorDb.collection(`broadcast_buttons_${doc._id}`);
+  const BroadcastAnswers = ConstructorDb.collection(`broadcast_answers_${doc._id}`);
   if (doc.type === "ai-chat") {
+    await BroadcastAnswers.createIndex({ buttonId: 1 });
     // Bitta kirim xabari bilan ikkita buyurtma tasdiqlanmasligi uchun.
     await AiPayments.createIndex({ messageId: 1 }, { unique: true, sparse: true });
     await AiPayments.createIndex({ status: 1 });
@@ -237,6 +240,10 @@ async function buildChild(doc) {
     onUserUpdated: templateControls?.updateUser,
     onGetConnectedAccounts: templateControls?.getConnectedAccounts,
     onGetGroupStats: templateControls?.getGroupStats,
+    AiUsers,
+    BroadcastButtons,
+    BroadcastAnswers,
+    broadcastTools: templateControls?.broadcastTools,
   });
   return child;
 }

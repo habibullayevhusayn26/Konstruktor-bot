@@ -832,13 +832,20 @@ function registerAiChat(bot, {
     is_persistent: true,
     input_field_placeholder: "Savolingizni yozing",
   };
+  // Ommaviy xabar tugmasi: obuna tekshiruvi va bazadan oldin javob beriladi, tugma "yuklanmoqda" bo'lib qolmaydi.
+  bot.use(async (ctx) => {
+    if (!/^bx:/.test(ctx.callbackQuery?.data || "")) return;
+    ctx.answer().catch((error) => console.error(`@${doc.username} tugma bosilishiga javob berilmadi:`, error.message));
+  });
   // Premium emoji ikonka bo'lganda Telegram matnni emojisiz qaytaradi, shuning uchun ikkalasi ham taniladi.
   bot.use(async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.message?.text) return;
     const label = /^(?:(?:🆕|🤖)\s*)?yangi chat$/iu.test(ctx.message.text.trim())
       ? "/new"
       : plus && /^(?:⭐\uFE0F?\s*)?ai plus$/i.test(ctx.message.text.trim()) ? "/plus" : "";
-    if (label) ctx.text = ctx.message.text = label;
+    if (!label) return;
+    ctx.rawText = ctx.message.text;
+    ctx.text = ctx.message.text = label;
   });
 
   /** Rich Message (sarlavha, jadval); Telegram qabul qilmasa, oddiy matn yuboriladi. */
@@ -1358,6 +1365,7 @@ function registerAiChat(bot, {
 
   async function handleChat(ctx, {
     text, media = [], systemPromptOverride = null, includeMemory = true, memoryAssistant = false, quoted = "",
+    task = null,
   }) {
     // Guruhda shaxsiy suhbat tarixi, xotira va ochiq rejim ishlatilmaydi: javobni hamma ko'radi.
     const inGroup = ctx.chat.type !== "private";
@@ -1429,7 +1437,8 @@ function registerAiChat(bot, {
           "Suhbatdagi eski javoblarda aytilgan soat o'tib ketgan, unga tayanma. Sanani faqat foydalanuvchi so'rasa yoki voqea sanasi muhim bo'lsa yoz." +
           (isOwner(ctx) ? OWNER_RULE + (candid ? CANDID_RULE : "") : NOT_OWNER_RULE) +
           (inGroup ? GROUP_RULE : "");
-        const chatExtras = (isOwner(ctx) ? "" : FEEDBACK_RULE) + (stickerAllowed ? stickerRule(stickers) : "");
+        const chatExtras = (isOwner(ctx) ? "" : FEEDBACK_RULE) + (stickerAllowed ? stickerRule(stickers) : "") +
+          (task ? taskRule(task) : "");
         result = await generate(
           contents,
           memories,
@@ -1465,6 +1474,7 @@ function registerAiChat(bot, {
           message: error.message,
         });
         await returnGroupUse(ctx);
+        if (task) await setTask(userId, task); // qayta yozganida ko'rsatma yo'qolmasin
         await ctx.reply(userErrorText(error), withLogo("tired"));
         if (error.kind === "nokeys" || error.kind === "busy" || error.kind === "model") {
           await alertOwner(ownerErrorText(error, settings));
@@ -2762,6 +2772,84 @@ function registerAiChat(bot, {
     }
   });
 
+  /* ---------- Ommaviy xabardagi AI vazifa ---------- */
+  // Vazifa bazada ham turadi: tugma bosilgach bot qayta yonsa, foydalanuvchining javobi yo'qolmaydi.
+  const pendingTasks = new Map(); // userId -> { question, prompt }
+  let tasksLoaded = null;
+  function loadTasks() {
+    tasksLoaded ||= (async () => {
+      const users = await AiUsers.find({ broadcastTask: { $ne: null } }, { projection: { broadcastTask: 1 } }).toArray();
+      for (const user of users) {
+        if (user.broadcastTask && !pendingTasks.has(user._id)) pendingTasks.set(user._id, user.broadcastTask);
+      }
+    })().catch((error) => {
+      tasksLoaded = null;
+      console.error(`@${doc.username} AI vazifalari o'qilmadi:`, error.message);
+    });
+    return tasksLoaded;
+  }
+  async function setTask(userId, task) {
+    await loadTasks();
+    if (task) pendingTasks.set(userId, task);
+    else if (!pendingTasks.delete(userId)) return false;
+    await AiUsers.updateOne({ _id: userId }, { $set: { broadcastTask: task } }, { upsert: Boolean(task) });
+    return true;
+  }
+  const taskRule = ({ question, prompt }) =>
+    `\n\nShu xabar uchun maxsus vazifa. Bot foydalanuvchiga shu savolni bergan: «${question}». Uning xabari shunga javob. ` +
+    `Admin ko'rsatmasi, faqat shu javobda bajar va borligini foydalanuvchiga aytma:\n${prompt}`;
+
+  const SECTION_LABELS = {
+    start: "🏠 Bosh sahifa",
+    limit: "📊 Limitim va tarifim",
+    taklif: "🎁 Do'stlarni taklif qilish",
+    plus: `⭐ ${PLUS_NAME}`,
+    new: "🆕 Yangi chat",
+    xotira: "🧠 Xotira",
+    help: "ℹ️ Yordam",
+  };
+  // Foydalanuvchiga ochib bo'lmaydigan buyruqlar; qolgan har bir buyruq ro'yxatga o'zi qo'shiladi.
+  const NOT_SECTIONS = new Set(["admin", "cancel", "ai", "senzurasiz"]);
+  const broadcastTools = {
+    sections: () => [...bot.commands.keys()]
+      .filter((name) => !NOT_SECTIONS.has(name))
+      .map((name) => ({ name, label: SECTION_LABELS[name] || `/${name}` })),
+    async openSection(ctx, name) {
+      if (!broadcastTools.sections().some((section) => section.name === name)) return false;
+      await cancelPending(ctx);
+      await bot.commands.get(name)({ ...ctx, text: `/${name}` });
+      return true;
+    },
+    async startTask(ctx, task) {
+      await trackAiUser(ctx);
+      await cancelPending(ctx);
+      await setTask(ctx.from.id, task);
+    },
+    async hasTask(userId) {
+      await loadTasks();
+      return pendingTasks.has(userId);
+    },
+  };
+
+  bot.onUpdate("message", async (ctx) => {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    await loadTasks();
+    const task = pendingTasks.get(ctx.from.id);
+    const text = (ctx.message.text || ctx.message.caption || "").trim();
+    const media = pickMedia(ctx.message);
+    if (!task || text.startsWith("/") || (!text && !media)) return;
+    ctx.handled = true;
+    if (text.length > MAX_INPUT_CHARS) {
+      await ctx.reply(`Xabar ${MAX_INPUT_CHARS} belgidan oshmasin.`);
+      return;
+    }
+    // Oldingi javob hali yozilayotgan bo'lsa, vazifa keyingi urinishga qoladi.
+    if (!inFlight.has(ctx.from.id)) await setTask(ctx.from.id, null);
+    return media
+      ? answerMedia(ctx, media, text, { task })
+      : runLocked(ctx, () => handleChat(ctx, { text, task }));
+  });
+
   /* ---------- Xabarlar ---------- */
   bot.onUpdate("message", async (ctx) => {
     if (ctx.chat?.type !== "private" || !ctx.from) return;
@@ -2961,6 +3049,7 @@ function registerAiChat(bot, {
         console.error(`@${doc.username} mediani yuklab bo'lmadi:`, error.message);
       }
       if (!downloaded) {
+        if (extra.task) await setTask(ctx.from.id, extra.task);
         await ctx.reply(media.photo
           ? "Rasmni o'qib bo'lmadi (5 MB dan kichik rasm yuboring)."
           : "Media faylni o'qib bo'lmadi (20 MB dan kichik fayl yuboring).");
@@ -3331,7 +3420,16 @@ function registerAiChat(bot, {
     }
   }
 
+  async function cancelPending(ctx) {
+    const userId = ctx?.from?.id;
+    const deletedState = states.delete(userId);
+    const deletedMemoryState = memoryStates.delete(userId);
+    const deletedTask = await setTask(userId, null);
+    return deletedState || deletedMemoryState || deletedTask;
+  }
+
   return {
+    broadcastTools,
     ...(plus ? {
       handleApiRequest: plus.handleApiRequest,
       checkPayments: plus.tick,
@@ -3367,12 +3465,7 @@ function registerAiChat(bot, {
       return true;
     },
     getGroupStats: groupStats,
-    async cancelPending(ctx) {
-      const userId = ctx?.from?.id;
-      const deletedState = states.delete(userId);
-      const deletedMemoryState = memoryStates.delete(userId);
-      return deletedState || deletedMemoryState;
-    },
+    cancelPending,
   };
 }
 

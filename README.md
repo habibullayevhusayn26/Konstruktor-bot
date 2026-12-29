@@ -118,6 +118,13 @@ Har bir tayyor bot egasi o'z botida `/admin` yuborib:
 - obunachilarga xabar yuboradi;
 - majburiy obuna kanalini sozlaydi yoki o'chiradi.
 
+AI Chat botda ommaviy xabarga qo'shimcha imkoniyatlar bor (`bots/broadcast-extras.js`):
+
+- matnda va media ostidagi matnda `{ism}`, `{username}`, `{kun}`; zaxira matn: `{ism|do'stim}`;
+- tugmalar: havola, javob xabari, AI vazifa, bot bo'limi, so'rovnoma;
+- tugmalar `broadcast_buttons_<bot-id>`, so'rovnoma javoblari `broadcast_answers_<bot-id>`
+  kolleksiyasida saqlanadi. O'zgaruvchisiz va tugmasiz xabar avvalgidek `copyMessage` bilan ketadi.
+
 Majburiy obuna uchun admin panelda kanalning `@username` yoki ID'sini yuboring.
 Bot o'sha kanalga administrator qilib qo'shilgan bo'lishi kerak. Shunda bot
 foydalanuvchi kanal a'zoligini tekshiradi.
