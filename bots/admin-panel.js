@@ -79,6 +79,9 @@ function panelMarkup(doc) {
               { text: "📜 Loglar", callback_data: "cra:logs" },
             ]]
           : []),
+        ...(doc.type === "school-test"
+          ? [[{ text: "🎓 Test boshqaruvi", callback_data: "sta:home" }]]
+          : []),
         [{ text: "🔄 Yangilash", callback_data: "admin:home" }],
       ],
     },

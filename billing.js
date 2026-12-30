@@ -10,6 +10,7 @@ const BOT_TYPES = [
   "join-request",
   "ai-chat",
   "cron-job",
+  "school-test",
 ];
 
 const DEFAULT_BILLING_SETTINGS = Object.freeze({

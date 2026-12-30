@@ -47,6 +47,11 @@ const BOT_TYPES = Object.freeze({
     description: "Havolalarga belgilangan vaqtda avtomatik so'rov yuboradi, loglarni saqlaydi va sayt ishlamay qolsa xabar beradi.",
     module: "cron-job",
   },
+  "school-test": {
+    label: "Test bot — 1–4-sinf, sertifikat bilan",
+    description: "Boshlang'ich sinf o'quvchilari matematika, ingliz tili va ona tilidan test ishlaydi va sertifikat oladi.",
+    module: "school-test",
+  },
 });
 
 const generatedDirectory = path.join(__dirname, "generated");

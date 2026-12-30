@@ -47,6 +47,14 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   tarifida server uxlab qolsa ishlar kechikadi: `/health` manziliga tashqi
   ping sozlang yoki pullik tarifdan foydalaning.
 
+- Test bot (1–4-sinf): matematika, ingliz tili va ona tilidan 300 ta tayyor savol
+  (har sinf va fanga 25 tadan). Hammasi oddiy tugmalar bilan, Mini App'siz ishlaydi.
+  Belgilangan foizga (standart 60%) yetgan o'quvchi ismi yozilgan sertifikat oladi.
+  `/admin` → **Test boshqaruvi**: natijalar va CSV, savol qo'shish (matn yoki .txt) va
+  o'chirish, sertifikat raqamini tekshirish, savollar soni, o'tish foizi, maktab nomi
+  va imzo. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
+  fayl bo'lmasa oddiy fon chiziladi. Fonni almashtirgach serverni qayta ishga tushiring.
+
 Kanal-footer botni ishga tushirgach `/start` yuboring, tag matnini o'rnating,
 kanal tanlash tugmasini bosing va admin bo'lgan kanalingizni tanlang. Telegram
 botni kanalga `can_edit_messages` huquqi bilan admin sifatida qo'shishni

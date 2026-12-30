@@ -213,6 +213,10 @@ async function buildChild(doc) {
     CronSettings: ConstructorDb.collection(`cron_settings_${doc._id}`),
     CronUsers: ConstructorDb.collection(`cron_users_${doc._id}`),
     CronPayments: ConstructorDb.collection(`cron_payments_${doc._id}`),
+    SchoolUsers: ConstructorDb.collection(`school_users_${doc._id}`),
+    SchoolResults: ConstructorDb.collection(`school_results_${doc._id}`),
+    SchoolQuestions: ConstructorDb.collection(`school_questions_${doc._id}`),
+    SchoolSettings: ConstructorDb.collection(`school_settings_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
     decryptSecret: decrypt,
@@ -392,6 +396,8 @@ async function createBot(ownerId, botType, token) {
                     ? "Assalomu alaykum! Bu bot kanal va guruhlarga qo'shilish so'rovlarini boshqaradi."
                   : botType === "cron-job"
                     ? "Havolalaringizga jadval bo'yicha avtomatik so'rov yuboraman."
+                  : botType === "school-test"
+                    ? "Assalomu alaykum! 👋\nBu yerda 1–4-sinf o'quvchilari matematika, ingliz tili va ona tili fanlaridan test ishlaydi."
                   : botType === "ai-chat"
                     ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🆕 Yangi suhbat: /new"
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
@@ -761,6 +767,8 @@ const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
             ? "Admin panel (/admin) → «🤖 AI sozlamalari» orqali Gemini tokenlari, limitlar va rasm sozlamalarini boshqaring."
           : b.type === "cron-job"
             ? "Botdan hamma foydalana oladi: /start bosib havola va jadval kiritiladi.\nBarcha ishlar, loglar va limitlar: /admin → «⏰ Cron ishlar»."
+          : b.type === "school-test"
+            ? "O'quvchi /start bosib sinf va fanni tanlaydi, testdan o'tsa sertifikat oladi.\nSavollar, natijalar va sertifikat: /admin → «🎓 Test boshqaruvi»."
           : b.type === "join-request"
             ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
@@ -1776,6 +1784,15 @@ async function main() {
         });
       }
     }
+    if (b.type === "school-test") {
+      // Bolalarning ismi va natijalari bot bilan birga o'chadi.
+      await stopped.catch(() => {});
+      for (const name of ["school_users", "school_results", "school_questions", "school_settings"]) {
+        await ConstructorDb.collection(`${name}_${b._id}`).drop().catch((error) => {
+          console.error(`@${b.username} ${name} ma'lumotlarini o'chirib bo'lmadi:`, error.message);
+        });
+      }
+    }
     await Bots.deleteOne({ _id: b._id });
     await Subs.deleteMany({ botId: b._id });
     await FooterSettings.deleteOne({ botId: b._id });
@@ -2532,6 +2549,8 @@ async function main() {
                           ? "✅ AI Chat bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /admin → «🤖 AI sozlamalari» bo'limidan Gemini API tokenini qo'shing — shundan so'ng bot javob bera boshlaydi."
                         : doc.type === "cron-job"
                           ? "✅ Cron Job bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /start bosib birinchi cron ishni yarating. Limitlar va loglar: /admin → «⏰ Cron ishlar»."
+                        : doc.type === "school-test"
+                          ? "✅ Test bot yaratildi. 3 kunlik bepul sinov boshlandi. 300 ta savol tayyor. Botda /admin → «🎓 Test boshqaruvi» → «⚙️ Sozlamalar» orqali maktab nomi va imzoni yozing."
                         : doc.type === "join-request"
                           ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",
