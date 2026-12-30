@@ -9,7 +9,7 @@
  */
 
 const crypto = require("node:crypto");
-const { createCertificate, formatDate } = require("./school-test/certificate");
+const { createCertificate, designKey, formatDate, warmCertificate } = require("./school-test/certificate");
 const { MODEL, createGemini } = require("./school-test/gemini");
 const { BUILT_IN, GRADES, SUBJECTS, parseQuestions, questionKey } = require("./school-test/questions");
 
@@ -300,6 +300,7 @@ function registerSchoolTest(bot, {
       return claimQuestions(userId, grade, subject, settings);
     });
     void prepareStock([[grade, subject]]);
+    if (settings.certificates) warmInBackground();
     if (!questions) {
       if (Date.now() - noStockNoticeAt > NO_STOCK_NOTICE_MS) {
         noStockNoticeAt = Date.now();
@@ -348,43 +349,71 @@ function registerSchoolTest(bot, {
     return botName || doc.username;
   }
 
-  const certificateImage = async (result, settings) => createCertificate({
-    name: result.name,
-    grade: result.grade,
-    subject: SUBJECTS[result.subject].label.toLowerCase(),
+  const certificateDesign = async (settings) => ({
     schoolYear: SCHOOL_YEAR,
-    correct: result.correct,
-    total: result.total,
-    percent: result.percent,
-    number: result.certificate,
-    date: result.createdAt,
     organization: settings.organization,
     botName: await getBotName(),
     botUsername: doc.username,
   });
 
-  async function sendCertificate(ctx, result, asFile = false) {
+  const warmUp = async () => warmCertificate(await certificateDesign(await getSettings()));
+  const warmInBackground = () => {
+    warmUp().catch((error) => console.error(`@${doc.username} sertifikat asosi tayyorlanmadi:`, error.message));
+  };
+
+  const certificateImage = (result, design, options) => createCertificate({
+    ...design,
+    name: result.name,
+    grade: result.grade,
+    subject: SUBJECTS[result.subject].label.toLowerCase(),
+    correct: result.correct,
+    total: result.total,
+    percent: result.percent,
+    number: result.certificate,
+    date: result.createdAt,
+  }, options);
+
+  async function sendCertificate(ctx, result, { print = false, settings = null } = {}) {
     ctx.loadingText = "Sertifikat tayyorlanmoqda";
-    const image = await certificateImage(result, await getSettings());
+    const design = await certificateDesign(settings || await getSettings());
     const filename = `sertifikat-${result.certificate}.jpg`;
-    if (asFile) {
-      await bot.sendDocument(ctx.chat.id, image, filename);
+    if (print) {
+      await bot.sendDocument(ctx.chat.id, await certificateImage(result, design, { print }), filename);
       return;
     }
-    await bot.sendPhoto(ctx.chat.id, image, filename, {
+    const options = {
       caption: `🏆 Tabriklaymiz, ${result.name}!\nSertifikat № ${result.certificate}`,
       reply_markup: {
         inline_keyboard: [[button("🖨 Chop etish uchun fayl", `st:file:${result.certificate}`)]],
       },
-    });
+    };
+    const key = designKey(design);
+    if (result.photo?.key === key) {
+      // Avval yuborilgan rasm Telegram'da turibdi: qayta chizilmaydi va yuklanmaydi.
+      try {
+        await bot.api("sendPhoto", { chat_id: ctx.chat.id, photo: result.photo.id, ...options });
+        return;
+      } catch (error) {
+        console.error(`@${doc.username} saqlangan sertifikat rasmi yuborilmadi:`, error.message);
+      }
+    }
+    const message = await bot.sendPhoto(ctx.chat.id, await certificateImage(result, design), filename, options);
+    const id = message?.photo?.at(-1)?.file_id;
+    if (id) {
+      SchoolResults.updateOne({ _id: result._id }, { $set: { photo: { id, key } } }).catch((error) =>
+        console.error(`@${doc.username} sertifikat rasmi saqlanmadi:`, error.message));
+    }
   }
 
   async function finishTest(ctx, session) {
     const userId = ctx.from.id;
-    let result = await SchoolResults.findOne({ _id: session.id });
+    const [settings, user, existing] = await Promise.all([
+      getSettings(),
+      getUser(userId),
+      SchoolResults.findOne({ _id: session.id }),
+    ]);
+    let result = existing;
     if (!result) {
-      const settings = await getSettings();
-      const user = await getUser(userId);
       const total = session.items.length;
       const correct = session.items.filter((item, i) => item.correct === session.answers[i]).length;
       const percent = Math.round((correct / total) * 100);
@@ -413,7 +442,7 @@ function registerSchoolTest(bot, {
       const entry = `\n\n${i + 1}. ${esc(item.text)}\n✅ ${esc(item.options[item.correct])}`;
       if (review.length + entry.length <= MAX_REVIEW_LENGTH) review += entry;
     });
-    await safeEdit(ctx, {
+    const summary = safeEdit(ctx, {
       text:
         `🏁 <b>Test tugadi!</b>\n\n👤 ${esc(result.name)}\n${subjectLabel(result.subject)}, ${result.grade}-sinf\n` +
         `Natija: <b>${result.correct}/${result.total}</b> (${result.percent}%)\n\n` +
@@ -423,9 +452,12 @@ function registerSchoolTest(bot, {
         (review ? `\n\n<b>Xato qilingan savollar:</b>${review}` : ""),
       rows: [[button("🔄 Yana ishlash", `st:start:${result.grade}:${result.subject}`)], HOME],
     });
-    if (!result.certificate) return;
+    // Natija matni yuborilayotganda sertifikat ham chiziladi.
+    const certificate = result.certificate ? sendCertificate(ctx, result, { settings }) : Promise.resolve();
+    certificate.catch(() => {}); // xato pastda, natija xabaridan keyin ko'riladi
+    await summary;
     try {
-      await sendCertificate(ctx, result);
+      await certificate;
     } catch (error) {
       console.error(`@${doc.username} sertifikat yuborilmadi:`, error.message);
       await ctx.reply("Sertifikat rasmini yuborib bo'lmadi. Uni «🏆 Sertifikatlarim» bo'limidan qayta oling.");
@@ -782,7 +814,7 @@ function registerSchoolTest(bot, {
         const result = await SchoolResults.findOne({ userId, certificate: String(first) });
         if (!result) return ctx.answer({ text: "Sertifikat topilmadi.", show_alert: true });
         await ctx.answer({ text: "Tayyorlanmoqda..." }).catch(() => {});
-        return sendCertificate(ctx, result, action === "file");
+        return sendCertificate(ctx, result, { print: action === "file" });
       }
       default:
         return show(homePage(await getUser(userId)));
@@ -899,7 +931,7 @@ function registerSchoolTest(bot, {
         const image = await certificateImage({
           name: "Aliyeva Gulnora", grade: 3, subject: "math", correct: 9, total: 10, percent: 90,
           certificate: "NAMUNA", createdAt: new Date(),
-        }, await getSettings());
+        }, await certificateDesign(await getSettings()));
         await bot.sendPhoto(ctx.chat.id, image, "namuna.jpg", { caption: "👁 Sertifikat namunasi" });
         return;
       }
@@ -911,6 +943,7 @@ function registerSchoolTest(bot, {
   return {
     async start() {
       if (stopSignal.signal.aborted) stopSignal = new AbortController();
+      warmInBackground();
       await Promise.all([
         SchoolResults.createIndex({ userId: 1, createdAt: -1 }),
         SchoolResults.createIndex({ createdAt: -1 }),

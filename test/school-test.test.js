@@ -116,7 +116,9 @@ function setup(gemini = fakeGemini()) {
     calls.push({ method, ...payload });
     return { message_id: calls.length };
   };
-  bot.sendPhoto = async (chatId, image, filename, options) => { calls.push({ method: "photo", chatId, image, filename, ...options }); };
+  bot.sendPhoto = async (chatId, image, filename, options) => { calls.push({ method: "photo", chatId, image, filename, ...options });
+    return { photo: [{ file_id: "small" }, { file_id: "big" }] };
+  };
   bot.sendDocument = async (chatId, file, filename, options) => { calls.push({ method: "document", chatId, file, filename, ...options }); };
   const db = {
     SchoolUsers: fakeCollection(),
@@ -213,10 +215,15 @@ test("pupil enters a name, passes the test and gets a certificate", async () => 
   );
   assert.equal(app.session(), undefined);
   const photo = app.calls.find((call) => call.method === "photo");
-  assert.equal((await sharp(photo.image).metadata()).width, 2480);
+  assert.equal((await sharp(photo.image).metadata()).width, 1600);
+  assert.ok(photo.image.length < 250_000, `${photo.image.length} bayt`);
+  await app.press("st:cert:BT-2627-00001"); // qayta chizilmaydi, saqlangan rasm ketadi
+  assert.equal(app.calls.filter((call) => call.method === "photo").length, 1);
+  assert.equal(app.calls.find((call) => call.method === "sendPhoto").photo, "big");
 
   await app.press("st:file:BT-2627-00001");
   assert.equal(app.calls.at(-1).method, "document");
+  assert.equal((await sharp(app.calls.at(-1).file).metadata()).width, 2480);
   await app.press("st:file:BT-2627-00001", 8); // birovning sertifikati berilmaydi
   assert.equal(app.calls.filter((call) => call.method === "document").length, 1);
 });
@@ -308,7 +315,7 @@ test("certificate fits a very long name", async () => {
   const image = await createCertificate({
     name: "Abdurahmonova-Muhammadjonova Gulchehraxon Qizi", grade: 1, subject: "ingliz tili", schoolYear: "2026–2027",
     correct: 10, total: 10, percent: 100, number: "BT-2627-00001", date: new Date(), organization: "", botName: "🎓", botUsername: "x",
-  });
+  }, { print: true });
   const { width, height, format } = await sharp(image).metadata();
   assert.deepEqual([width, height, format], [2480, 1754, "jpeg"]);
 });
@@ -407,9 +414,11 @@ test("the certificate is stamped with the bot name and username", async () => {
   await app.press("sta:sample", OWNER);
   // Pechat o'rnida (imzo joyi) ko'k siyoh bo'lishi kerak.
   const { data, info } = await sharp(app.calls.at(-1).image)
-    .extract({ left: 610, top: 1285, width: 340, height: 340 }).raw().toBuffer({ resolveWithObject: true });
+    .extract({ left: 394, top: 829, width: 219, height: 219 }).raw().toBuffer({ resolveWithObject: true });
   let blue = 0;
   for (let i = 0; i < data.length; i += info.channels) if (data[i + 2] - data[i] > 60) blue++;
-  assert.ok(blue / (340 * 340) > 0.08, `ko'k piksellar: ${blue}`);
+  assert.ok(blue / (219 * 219) > 0.05, `ko'k piksellar: ${blue}`);
+  const background = await sharp(app.calls.at(-1).image).extract({ left: 700, top: 330, width: 1, height: 1 }).raw().toBuffer();
+  [255, 251, 240].forEach((value, i) => assert.ok(Math.abs(background[i] - value) <= 3, `fon rangi: ${[...background]}`));
   assert.equal(cleanName("🎓 Bilimdon <Bot> O'quv"), "Bilimdon Bot O'quv");
 });
