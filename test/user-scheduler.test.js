@@ -669,7 +669,6 @@ test("MTProto AI listener is restricted to incoming private chats", () => {
     "utf8",
   );
   assert.match(source, /message\.peerId\?\.chatId/);
-  assert.match(source, /Number\(senderId\) === ownerId/);
   assert.match(source, /sender\?\.bot === true/);
   assert.match(source, /NewMessage\(\{ incoming: true \}\)/);
 });
@@ -2179,6 +2178,118 @@ test("User Bot AI falls back to another Gemini key after a rate limit", async ()
     assert.match(systemInstruction, /Joriy Toshkent vaqti: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(Asia\/Tashkent, UTC\+05:00\)/);
     assert.match(systemInstruction, /24 soatlik HH:mm format/);
     assert.match(systemInstruction, /Sensura sozlamasi joriy vaqt yoki timezone ma'lumotini o'zgartirmaydi/);
+  } finally {
+    global.fetch = originalFetch;
+    await runtime.stop();
+    if (oldApiId === undefined) delete process.env.TELEGRAM_API_ID;
+    else process.env.TELEGRAM_API_ID = oldApiId;
+    if (oldApiHash === undefined) delete process.env.TELEGRAM_API_HASH;
+    else process.env.TELEGRAM_API_HASH = oldApiHash;
+  }
+});
+
+test("User Bot AI replies after a different Telegram account is linked", async () => {
+  const bot = new BotConstructor("test-token");
+  const originalFetch = global.fetch;
+  const oldApiId = process.env.TELEGRAM_API_ID;
+  const oldApiHash = process.env.TELEGRAM_API_HASH;
+  process.env.TELEGRAM_API_ID = "12345";
+  process.env.TELEGRAM_API_HASH = "test-api-hash";
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    json: async () => ({ candidates: [{ content: { parts: [{ text: "AI reply" }] } }] }),
+  });
+  const makeClient = (id) => {
+    const client = {
+      handlers: [],
+      sent: [],
+      dialogsLoaded: false,
+      session: { save: () => `session-${id}` },
+      connect: async () => {},
+      checkAuthorization: async () => true,
+      getMe: async () => ({ id, username: `account_${id}` }),
+      signInUser: async () => ({ id, username: `account_${id}` }),
+      addEventHandler(handler) { client.handlers.push(handler); },
+      // Yangi sessiyada suhbatdosh faqat dialoglar yuklangach topiladi.
+      getInputEntity: async (peer) => {
+        if (!client.dialogsLoaded) throw new Error("Could not find the input entity");
+        return { inputUserId: peer.userId };
+      },
+      getDialogs: async () => { client.dialogsLoaded = true; return []; },
+      sendMessage: async (peer, params) => { client.sent.push({ peer, params }); },
+      logOut: async () => {},
+      disconnect: async () => {},
+    };
+    return client;
+  };
+  const first = makeClient(77);
+  const second = makeClient(99);
+  const clients = [first, second];
+  const histories = new Map();
+  const { runtime } = registerTestScheduler(bot, {
+    doc: {
+      _id: 123456,
+      ownerId: 77,
+      username: "test_user_bot",
+      userSessionEncrypted: "encrypted-session",
+      userAccount: { id: "77", username: "account_77" },
+    },
+    AiKeys: {
+      find: () => ({ toArray: async () => [{ _id: "key", keyEncrypted: "key", active: true }] }),
+      async updateOne() {},
+    },
+    AiUsers: {
+      async findOne({ _id }) { return histories.get(_id) || null; },
+      async updateOne({ _id }, update) { histories.set(_id, { ...update.$set }); },
+    },
+    encryptSecret: (value) => value,
+    decryptSecret: (value) => value,
+    createTelegramClient: () => clients.shift(),
+  });
+  const incoming = (client, senderId) => client.handlers.at(-1)({
+    chatId: senderId,
+    isPrivate: true,
+    message: { peerId: { userId: senderId }, senderId, text: "Salom", out: false },
+  });
+
+  try {
+    await bot.processUpdate({
+      message: { message_id: 1, chat: { id: 77, type: "private" }, from: { id: 77 }, text: "/start" },
+    });
+    await waitForCondition(() => first.handlers.length === 2);
+    incoming(first, 88);
+    await waitForCondition(() => histories.size === 1);
+    await bot.processUpdate({
+      callback_query: {
+        id: "unlink",
+        data: "userbot:unlink-confirm",
+        from: { id: 77 },
+        message: { chat: { id: 77, type: "private" }, message_id: 1 },
+      },
+    });
+    const initData = signedInitData("test-token", 77);
+    await runtime.handleApiRequest("start", { initData, consent: true, phoneNumber: "+998901234567" });
+    await waitForCondition(() => runtime.getConnectedAccounts()[0]?.accountId === "99");
+    assert.equal(second.handlers.length, 2, "yangi akkauntga tinglovchilar ulanishi kerak");
+
+    incoming(second, 88);
+    await waitForCondition(() => second.sent.length === 1);
+    assert.deepEqual(second.sent[0], { peer: { inputUserId: 88 }, params: { message: "AI reply" } });
+    await waitForCondition(() => histories.size === 2);
+    // Bir odamning ikki akkaunt bilan suhbati alohida saqlanadi.
+    assert.deepEqual([...histories.keys()], ["mtproto:77:88:88", "mtproto:99:88:88"]);
+    assert.equal(histories.get("mtproto:99:88:88").history.length, 2);
+
+    // Bot egasining boshqa akkaunti ulangan akkauntga yozsa ham javob beriladi.
+    incoming(second, 77);
+    await waitForCondition(() => second.sent.length === 2);
+
+    // Ulangan akkauntning o'ziga yozgan xabariga javob berilmaydi.
+    incoming(second, 99);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(second.sent.length, 2);
   } finally {
     global.fetch = originalFetch;
     await runtime.stop();

@@ -373,8 +373,9 @@ function registerUserSchedulerSession(bot, options) {
   let chatPickerActive = false;
   let pendingAlbum = null;
   const mtprotoMessageRefs = new Map();
-  let mtprotoSourceListenerAttached = false;
-  let mtprotoAiListenerAttached = false;
+  // Tinglovchi qaysi clientga ulangani: akkaunt almashsa, yangisiga qayta ulanadi.
+  let sourceListenerClient = null;
+  let aiListenerClient = null;
   let loginAttempt = null;
   let schedulerTimer = null;
   let sending = false;
@@ -1398,8 +1399,8 @@ function registerUserSchedulerSession(bot, options) {
   }
 
   function attachMtprotoSourceListener() {
-    if (!userClient || mtprotoSourceListenerAttached || typeof userClient.addEventHandler !== "function") return;
-    mtprotoSourceListenerAttached = true;
+    if (!userClient || sourceListenerClient === userClient || typeof userClient.addEventHandler !== "function") return;
+    sourceListenerClient = userClient;
     userClient.addEventHandler((event) => {
       try {
         const message = event?.message;
@@ -1649,14 +1650,29 @@ function registerUserSchedulerSession(bot, options) {
     throw new Error(errors.join("; ") || "Barcha Gemini API kalitlari ishlamadi.");
   }
 
+  // Yangi sessiyada suhbatdoshning access hash'i hali keshda bo'lmasligi mumkin;
+  // dialoglarni yuklash uni keshga qo'shadi.
+  async function resolveReplyPeer(client, peer) {
+    if (typeof client.getInputEntity !== "function") return peer;
+    try {
+      return await client.getInputEntity(peer);
+    } catch {
+      await client.getDialogs({ limit: 100 });
+      return client.getInputEntity(peer);
+    }
+  }
+
   async function replyToMtprotoMessage(event, text, media = null) {
     if (!userClient || aiEnabledForSession() === null) return;
     const chatId = event?.chatId ?? event?.message?.peerId?.chatId ?? event?.message?.peerId?.channelId ?? event?.message?.peerId?.userId;
     if (!chatId) return;
     const senderId = event?.message?.senderId ?? event?.senderId ?? event?.message?.peerId?.userId;
+    // Tarix har bir ulangan akkaunt uchun alohida: bir odam ikki akkauntga yozsa,
+    // suhbatlar aralashmasin.
+    const accountId = doc.userAccount?.id || ownerId;
     const conversationId = senderId && event?.isPrivate !== false
-      ? `mtproto:${chatId}:${senderId}`
-      : `mtproto:${chatId}`;
+      ? `mtproto:${accountId}:${chatId}:${senderId}`
+      : `mtproto:${accountId}:${chatId}`;
     const user = (await AiUsers.findOne({ _id: conversationId })) || {};
     const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
     const userParts = [];
@@ -1698,7 +1714,10 @@ function registerUserSchedulerSession(bot, options) {
       .join("")
       .trim();
     if (!answer) return;
-    await userClient.sendMessage(event.message.peerId || chatId, { message: answer });
+    const client = userClient;
+    if (!client) return;
+    const replyPeer = await resolveReplyPeer(client, event.message.peerId || chatId);
+    await client.sendMessage(replyPeer, { message: answer });
     const storedText = media
       ? `[${media.kind}] ${text || ""}`.trim()
       : text;
@@ -1716,8 +1735,8 @@ function registerUserSchedulerSession(bot, options) {
   }
 
   function attachMtprotoAiListener() {
-    if (!userClient || mtprotoAiListenerAttached || typeof userClient.addEventHandler !== "function") return;
-    mtprotoAiListenerAttached = true;
+    if (!userClient || aiListenerClient === userClient || typeof userClient.addEventHandler !== "function") return;
+    aiListenerClient = userClient;
     const inFlight = new Set();
     userClient.addEventHandler((event) => {
       void (async () => {
@@ -1733,7 +1752,9 @@ function registerUserSchedulerSession(bot, options) {
           const senderId = message.senderId
             ?? message.fromId?.userId
             ?? peerUserId;
-          if (Number(senderId) === ownerId) return;
+          // Ulangan akkaunt bot egasinikidan boshqa bo'lishi mumkin: faqat
+          // akkauntning o'z xabarlari o'tkazib yuboriladi.
+          if (String(senderId) === String(doc.userAccount?.id || ownerId)) return;
           if (getAiExcludedChats().some((chat) =>
             String(chat.userId) === String(senderId) ||
             String(chat.userId) === String(peerUserId),
@@ -2687,8 +2708,6 @@ function registerUserSchedulerSession(bot, options) {
       const client = userClient;
       userClient = null;
       sourceBotPeer = null;
-      mtprotoSourceListenerAttached = false;
-      mtprotoAiListenerAttached = false;
       await client.disconnect();
     }
   }
@@ -2723,8 +2742,6 @@ function registerUserSchedulerSession(bot, options) {
         });
         userClient = null;
         sourceBotPeer = null;
-        mtprotoSourceListenerAttached = false;
-        mtprotoAiListenerAttached = false;
         personalTargetsCache = null;
         throw new Error(
           "Telegram sessiyasini bekor qilib bo'lmadi. Saqlangan sessiya o'chirilmadi; Telegram → Sozlamalar → Qurilmalar bo'limida uni qo'lda bekor qiling.",
