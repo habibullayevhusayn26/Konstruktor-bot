@@ -12,9 +12,31 @@
   qidirish va bir nechta chatni belgilash mumkin. Yuborishdan oldin xabar va
   qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi; guruhlar, kanallar va
   botlar chiqarib tashlanadi.
+- **Biznes ma'lumotlari** — AI agent mijozlarga javobda tayanadigan narx, manzil,
+  ish vaqti, aloqa va savol-javoblar
+- **Statistika** — bugungi, 7 kunlik va jami yuborishlar, AI javoblari, mijozlar
+  hamda xato bergan chatlar
 - **Premium tarif** — bepul va Premium imkoniyatlarini ko'rish, Stars, **Avto to'lov**
   yoki balans orqali tarif xarid qilish
 - **Akkaunt** — Telegram sessiyasi holati, balans va balansni to'ldirish
+
+## AI agent
+
+- Ketma-ket kelgan xabarlar yig'iladi va 4 soniya jimlikdan keyin bitta javob beriladi.
+- Egasi suhbatga o'zi yozsa, AI shu chatda 30 daqiqa jim turadi. Vaqtni **Akkaunt**
+  bo'limida o'zgartirish yoki o'chirish mumkin. Server qayta ishga tushsa, pauza bekor bo'ladi.
+- Suhbatdosh telefon raqami qoldirsa yoki buyurtma bermoqchi bo'lsa, egasiga xabar boradi.
+- Sinov yoki Premium tugaganda foydalanuvchiga bir marta xabar yuboriladi. Gemini
+  kalitlari ishlamay qolsa, bot egasiga xabar boradi (bir sabab uchun soatiga bir marta).
+- Server yangilanganda sinovi yoki Premium'i faol akkauntlar avtomatik qayta ulanadi.
+
+## Bir nechta jadval
+
+**Auto xabar → Jadvallar** bo'limida Premium foydalanuvchi 10 tagacha jadval yaratadi.
+Har birining o'z xabari, chatlari va intervali bor. Bepul tarifda 1 ta jadval ishlaydi;
+Premium tugasa, qo'shimcha jadvallar to'xtatiladi, lekin o'chirilmaydi.
+
+## Akkaunt va xabar yuborish
 
 Auto xabar va shaxsiy xabar bo'limlari uchun avval **Akkaunt** ichidan sessiya
 orqali o'zingizga tegishli Telegram akkauntni ulang. Balansni to'ldirish uchun

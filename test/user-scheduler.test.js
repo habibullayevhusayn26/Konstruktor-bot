@@ -55,9 +55,14 @@ function createUserSchedulerStore() {
       if (!record && !options.upsert) return { matchedCount: 0 };
       if (!record) record = { botId: filter.botId, userId: filter.userId };
       if (inserted && update.$setOnInsert) Object.assign(record, update.$setOnInsert);
-      if (update.$set) Object.assign(record, update.$set);
-      if (update.$unset) {
-        for (const field of Object.keys(update.$unset)) delete record[field];
+      // "extraSchedules.id" kabi nuqtali yo'llar MongoDB'dagidek ishlaydi.
+      const parentOf = (path) => path.split(".").slice(0, -1)
+        .reduce((parent, key) => (parent[key] ||= {}), record);
+      for (const [path, value] of Object.entries(update.$set || {})) {
+        parentOf(path)[path.split(".").at(-1)] = value;
+      }
+      for (const path of Object.keys(update.$unset || {})) {
+        delete parentOf(path)[path.split(".").at(-1)];
       }
       records.set(key, record);
       return { matchedCount: inserted ? 0 : 1, upsertedCount: inserted ? 1 : 0 };
@@ -100,6 +105,7 @@ function registerTestScheduler(bot, options) {
     return sessionBot;
   });
   const runtime = registerUserScheduler(bot, {
+    aiBatchDelayMs: 20,
     ...options,
     Bots: options.Bots || { updateOne: async () => ({ matchedCount: 1 }) },
     UserSchedulerUsers: store.collection,
@@ -1004,6 +1010,7 @@ test("each private user gets an isolated panel and schedule", async () => {
     replies[0].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
     [
       ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["🏢 Biznes ma'lumotlari", "📊 Statistika"],
       ["⭐ Premium tarif"],
       ["⚙️ Akkaunt"],
     ],
@@ -1013,6 +1020,7 @@ test("each private user gets an isolated panel and schedule", async () => {
     replies[1].options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
     [
       ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+      ["🏢 Biznes ma'lumotlari", "📊 Statistika"],
       ["⭐ Premium tarif"],
       ["⚙️ Akkaunt"],
     ],
@@ -1064,6 +1072,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
       mainMenu.options.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)),
       [
         ["🤖 Auto xabar", "✉️ Shaxsiydan xabar"],
+        ["🏢 Biznes ma'lumotlari", "📊 Statistika"],
         ["⭐ Premium tarif"],
         ["⚙️ Akkaunt"],
       ],
@@ -1072,7 +1081,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
       mainMenu.options.reply_markup.inline_keyboard.map((row) =>
         row.map((button) => button.style || "default"),
       ),
-      [["primary", "primary"], ["success"], ["default"]],
+      [["primary", "primary"], ["primary", "primary"], ["success"], ["default"]],
     );
 
     await bot.processUpdate({
@@ -1127,6 +1136,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
         ["✅ Chatlar", "📨 Xabar"],
         ["⏱ Interval", "📅 Jadval"],
         ["🚀 Ko'rib chiqish va boshlash"],
+        ["🗂 Jadvallar (1)"],
         ["⏸ To'xtatish", "🔙 Asosiy menyu"],
       ],
     );
@@ -1138,6 +1148,7 @@ test("User Bot main, auto-message, and Premium menus use the requested layouts",
         ["primary", "primary"],
         ["primary", "primary"],
         ["success"],
+        ["default"],
         ["danger", "default"],
       ],
     );
@@ -2428,6 +2439,7 @@ test("User Bot AI can exclude a selected private contact from replies", async ()
         out: false,
       },
     });
+    await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(fetchCalls, 0);
   } finally {
     global.fetch = originalFetch;
