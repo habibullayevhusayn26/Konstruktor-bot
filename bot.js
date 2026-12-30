@@ -217,6 +217,7 @@ async function buildChild(doc) {
     SchoolResults: ConstructorDb.collection(`school_results_${doc._id}`),
     SchoolQuestions: ConstructorDb.collection(`school_questions_${doc._id}`),
     SchoolSettings: ConstructorDb.collection(`school_settings_${doc._id}`),
+    SchoolUsed: ConstructorDb.collection(`school_used_${doc._id}`),
     UserSchedulerUsers,
     encryptSecret: encrypt,
     decryptSecret: decrypt,
@@ -1787,7 +1788,7 @@ async function main() {
     if (b.type === "school-test") {
       // Bolalarning ismi va natijalari bot bilan birga o'chadi.
       await stopped.catch(() => {});
-      for (const name of ["school_users", "school_results", "school_questions", "school_settings"]) {
+      for (const name of ["school_users", "school_results", "school_questions", "school_settings", "school_used", "ai_keys"]) {
         await ConstructorDb.collection(`${name}_${b._id}`).drop().catch((error) => {
           console.error(`@${b.username} ${name} ma'lumotlarini o'chirib bo'lmadi:`, error.message);
         });
@@ -2550,7 +2551,7 @@ async function main() {
                         : doc.type === "cron-job"
                           ? "✅ Cron Job bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /start bosib birinchi cron ishni yarating. Limitlar va loglar: /admin → «⏰ Cron ishlar»."
                         : doc.type === "school-test"
-                          ? "✅ Test bot yaratildi. 3 kunlik bepul sinov boshlandi. 300 ta savol tayyor. Botda /admin → «🎓 Test boshqaruvi» → «⚙️ Sozlamalar» orqali maktab nomi va imzoni yozing."
+                          ? "✅ Test bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /admin → «🔑 Gemini API» bo'limida Gemini kalitini qo'shing: bot har o'quvchiga yangi savol tuzadi. Kalitsiz 300 ta tayyor savol ishlatiladi, har biri faqat bir marta. Maktab nomi: «🎓 Test boshqaruvi» → «⚙️ Sozlamalar»."
                         : doc.type === "join-request"
                           ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",

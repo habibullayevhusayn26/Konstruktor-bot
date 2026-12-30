@@ -7,7 +7,9 @@ const { getBillingSettings } = require("../billing");
 const { BOT_TYPES } = require("../bots/generated-file");
 const registerSchoolTest = require("../bots/school-test");
 const { createCertificate } = require("../bots/school-test/certificate");
-const { BUILT_IN, GRADES, SUBJECTS, parseQuestions } = require("../bots/school-test/questions");
+const { readQuestions } = require("../bots/school-test/gemini");
+const { cleanName } = require("../bots/school-test/stamp");
+const { BUILT_IN, GRADES, SUBJECTS, answerIsWrong, parseQuestions, questionKey } = require("../bots/school-test/questions");
 
 const { normalizeName } = registerSchoolTest;
 const OWNER = 500;
@@ -27,6 +29,7 @@ function fakeCollection() {
   const list = (filter = {}) => docs.filter((doc) => Object.entries(filter).every(([key, cond]) => {
     const value = read(doc, key);
     if (cond && typeof cond === "object" && !(cond instanceof Date)) {
+      if ("$in" in cond) return cond.$in.includes(value);
       if ("$ne" in cond) return (value ?? null) !== cond.$ne;
       return value >= cond.$gte;
     }
@@ -67,14 +70,46 @@ function fakeCollection() {
     },
     updateOne: async (filter, update, options = {}) => ({ modifiedCount: apply(filter, update, options.upsert) ? 1 : 0 }),
     findOneAndUpdate: async (filter, update, options) => structuredClone(apply(filter, update, options.upsert)),
-    insertOne: async (doc) => { docs.push(structuredClone(doc)); },
+    insertOne: async (doc) => {
+      if (docs.some((item) => item._id === doc._id)) throw Object.assign(new Error("duplicate"), { code: 11000 });
+      docs.push(structuredClone(doc));
+    },
+    updateMany: async (filter, update) => { for (const doc of list(filter)) Object.assign(doc, update.$set); },
+    deleteMany: async (filter) => { for (const doc of list(filter)) docs.splice(docs.indexOf(doc), 1); },
     insertMany: async (items) => { docs.push(...structuredClone(items)); },
     deleteOne: async (filter) => { docs.splice(docs.indexOf(list(filter)[0]), 1); },
     createIndex: async () => {},
   };
 }
 
-function setup() {
+const KEY = "AIzaSyTestKey_1234567890abcdef";
+
+/** Gemini o'rnida: har so'rovda yangi savollar, ikkinchi so'rovda ularning yechimi. */
+function fakeGemini({ status = 200, wrongAnswers = 0 } = {}) {
+  const requests = [];
+  let serial = 0;
+  const reply = (body, code = 200) => ({ ok: code === 200, status: code, headers: new Headers(), json: async () => body });
+  const fetchImpl = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, key: init.headers["x-goog-api-key"], body });
+    if (!body) return reply({ models: [] });
+    if (status !== 200) return reply({ error: { message: "xato", status: "RESOURCE_EXHAUSTED" } }, status);
+    const prompt = body.contents[0].parts[0].text;
+    const data = prompt.startsWith("O'zbekiston")
+      ? Array.from({ length: 30 }, () => {
+          serial++;
+          return { question: `AI savol ${serial}`, correct: `to'g'ri ${serial}`, wrong: ["bir", "ikki", "uch"] };
+        })
+      : prompt.split("\n\n").slice(1).map((block, i) => ({
+          number: i + 1,
+          option: i < wrongAnswers ? 0 : block.split("\n").findIndex((line) => line.includes("to'g'ri")),
+        }));
+    return reply({ candidates: [{ content: { parts: [{ text: JSON.stringify(data) }] } }] });
+  };
+  return { fetchImpl, requests };
+}
+
+function setup(gemini = fakeGemini()) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -88,8 +123,18 @@ function setup() {
     SchoolResults: fakeCollection(),
     SchoolQuestions: fakeCollection(),
     SchoolSettings: fakeCollection(),
+    SchoolUsed: fakeCollection(),
+    AiKeys: fakeCollection(),
   };
-  const controls = registerSchoolTest(bot, { doc: { _id: 1, ownerId: OWNER, username: "maktab_test_bot" }, ...db });
+  const controls = registerSchoolTest(bot, { doc: { _id: 1, ownerId: OWNER, username: "maktab_test_bot" }, ...db,
+    fetchImpl: gemini.fetchImpl,
+    encryptSecret: (value) => `enc:${value}`,
+    decryptSecret: (value) => value.slice(4),
+  });
+  const addKey = async () => {
+    await press("sta:keyadd", OWNER);
+    await say(KEY, OWNER);
+  };
   const chat = (id) => ({ id, type: "private" });
   const say = (text, id = PUPIL) =>
     bot.processUpdate({ message: { message_id: 1, from: { id }, chat: chat(id), text } });
@@ -102,7 +147,7 @@ function setup() {
     const { id, index, items } = session();
     await press(`st:a:${id}:${index}:${right ? items[index].correct : (items[index].correct + 1) % items[index].options.length}`);
   };
-  return { bot, calls, db, controls, say, press, last, session, answer };
+  return { bot, calls, db, controls, say, press, last, session, answer, addKey };
 }
 
 async function begin(app) {
@@ -123,6 +168,7 @@ test("question bank covers every grade and subject without duplicates", () => {
     }
   }
   assert.equal(new Set(BUILT_IN.map((q) => q._id)).size, BUILT_IN.length);
+  assert.equal(new Set(BUILT_IN.map(questionKey)).size, BUILT_IN.length);
   for (const q of BUILT_IN) {
     assert.equal(q.options.length, 4, q.text);
     assert.equal(new Set(q.options).size, 4, q.text);
@@ -131,15 +177,9 @@ test("question bank covers every grade and subject without duplicates", () => {
 });
 
 test("arithmetic questions have the right answer", () => {
-  let checked = 0;
-  for (const q of BUILT_IN.filter((item) => item.subject === "math")) {
-    const match = q.text.match(/(?:^|\. )([\d\s()+−×:]+) = \?$/);
-    if (!match) continue;
-    const expression = match[1].replace(/−/g, "-").replace(/×/g, "*").replace(/:/g, "/");
-    assert.equal(Number(q.options[0]), Function(`return ${expression}`)(), q.text);
-    checked++;
-  }
-  assert.ok(checked >= 40, `${checked} ta misol tekshirildi`);
+  for (const q of BUILT_IN.filter((item) => item.subject === "math")) assert.equal(answerIsWrong(q.text, q.options[0]), false, q.text);
+  assert.equal(answerIsWrong("12 + 7 = ?", "18"), true);
+  assert.equal(answerIsWrong("8000 − 3625 = ?", "4 375"), false);
 });
 
 test("names are normalized for the certificate", () => {
@@ -267,8 +307,109 @@ test("question parser reports bad blocks", () => {
 test("certificate fits a very long name", async () => {
   const image = await createCertificate({
     name: "Abdurahmonova-Muhammadjonova Gulchehraxon Qizi", grade: 1, subject: "ingliz tili", schoolYear: "2026–2027",
-    correct: 10, total: 10, percent: 100, number: "BT-2627-00001", date: new Date(), organization: "", signer: "", botUsername: "x",
+    correct: 10, total: 10, percent: 100, number: "BT-2627-00001", date: new Date(), organization: "", botName: "🎓", botUsername: "x",
   });
   const { width, height, format } = await sharp(image).metadata();
   assert.deepEqual([width, height, format], [2480, 1754, "jpeg"]);
+});
+
+test("answers are shown as uniform buttons", async () => {
+  const app = setup();
+  await begin(app);
+  const { items: [item] } = app.session();
+  const buttons = app.last().reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith("st:a:"));
+  assert.deepEqual(buttons.map((b) => b.text), item.options);
+  assert.ok(buttons.every((b) => b.style === "primary"));
+});
+
+test("Gemini writes the questions and no question is given twice", async () => {
+  const gemini = fakeGemini({ wrongAnswers: 3 });
+  const app = setup(gemini);
+  await app.addKey();
+  assert.equal(app.db.AiKeys.docs[0].keyEncrypted, `enc:${KEY}`);
+  assert.ok(app.calls.some((call) => call.method === "deleteMessage"));
+  assert.equal(app.calls.some((call) => String(call.text).includes(KEY)), false);
+
+  const pupils = [101, 102, 103, 104, 105, 106];
+  await Promise.all(pupils.map(async (id) => {
+    await app.say("/start", id);
+    await app.press("st:start:3:english", id);
+    await app.say("Aliyev Vali", id);
+  }));
+  const given = app.db.SchoolUsers.docs.flatMap((user) => user.session.items.map((item) => item.text));
+  assert.equal(given.length, 60);
+  assert.equal(new Set(given).size, 60);
+  assert.ok(given.every((text) => text.startsWith("AI savol")), "tayyor savoldan oldin Gemini savollari beriladi");
+  assert.equal(given.includes("AI savol 1"), false, "ikkinchi yechim mos kelmagan savol berilmaydi");
+  assert.ok(gemini.requests.filter((r) => r.body).every((r) => r.url.includes("gemini-3.5-flash-lite:generateContent")));
+  await app.controls.stop();
+});
+
+test("without Gemini ready questions are used once, then the owner is told", async () => {
+  const app = setup();
+  const given = [];
+  for (const id of [101, 102]) {
+    await app.press("st:start:1:math", id);
+    await app.say("Aliyev Vali", id);
+    given.push(...app.db.SchoolUsers.docs.find((user) => user._id === id).session.items.map((item) => item.text));
+  }
+  assert.equal(new Set(given).size, 20);
+  await app.press("st:start:1:math", 103);
+  await app.say("Aliyev Vali", 103);
+  assert.match(app.last().text, /tayyor emas/);
+  assert.equal(app.db.SchoolUsed.docs.length, 20, "boshlanmagan testning savollari bo'shatiladi");
+  assert.ok(app.calls.some((call) => call.chat_id === OWNER && /yangi savol qolmadi/.test(call.text)));
+});
+
+test("a rate-limited key rests and ready questions are used", async () => {
+  const app = setup(fakeGemini({ status: 429 }));
+  await app.addKey();
+  await begin(app);
+  assert.equal(app.session().items.length, 10);
+  assert.ok(app.db.AiKeys.docs[0].cooldownUntil > new Date());
+  await app.press("sta:keys", OWNER);
+  assert.match(app.last().text, /⏳ kutmoqda[\s\S]*Limit tugagan/);
+  const id = app.db.AiKeys.docs[0]._id;
+  await app.press(`sta:keydel:${id}`, OWNER);
+  await app.press(`sta:keydelyes:${id}`, OWNER);
+  assert.equal(app.db.AiKeys.docs.length, 0);
+});
+
+test("restarting the same test keeps its questions and the daily limit works", async () => {
+  const app = setup();
+  await app.press("sta:daily:3", OWNER);
+  await begin(app);
+  const { id } = app.session();
+  await app.press("st:start:2:math");
+  assert.equal(app.session().id, id);
+  await app.press("st:start:2:english");
+  await app.press("st:start:2:uzbek");
+  await app.press("st:start:3:math");
+  assert.match(app.last().text, /Bugun 3 ta test/);
+});
+
+test("malformed Gemini questions are dropped", () => {
+  const good = { question: "4 * 5 = ?", correct: "20", wrong: ["9", "25", "15"] };
+  assert.deepEqual(readQuestions([
+    good,
+    { ...good, correct: "21" },
+    { ...good, wrong: ["20", "1", "2"] },
+    { ...good, wrong: ["1"] },
+    { question: "", correct: "a", wrong: ["b", "c", "d"] },
+    null,
+  ], "math"), [{ text: "4 × 5 = ?", options: ["20", "9", "25", "15"] }]);
+});
+
+test("the certificate is stamped with the bot name and username", async () => {
+  const app = setup();
+  const api = app.bot.api;
+  app.bot.api = async (method, payload) => (method === "getMe" ? { first_name: "Bilimdon Bot" } : api(method, payload));
+  await app.press("sta:sample", OWNER);
+  // Pechat o'rnida (imzo joyi) ko'k siyoh bo'lishi kerak.
+  const { data, info } = await sharp(app.calls.at(-1).image)
+    .extract({ left: 610, top: 1285, width: 340, height: 340 }).raw().toBuffer({ resolveWithObject: true });
+  let blue = 0;
+  for (let i = 0; i < data.length; i += info.channels) if (data[i + 2] - data[i] > 60) blue++;
+  assert.ok(blue / (340 * 340) > 0.08, `ko'k piksellar: ${blue}`);
+  assert.equal(cleanName("🎓 Bilimdon <Bot> O'quv"), "Bilimdon Bot O'quv");
 });

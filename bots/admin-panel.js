@@ -80,7 +80,10 @@ function panelMarkup(doc) {
             ]]
           : []),
         ...(doc.type === "school-test"
-          ? [[{ text: "🎓 Test boshqaruvi", callback_data: "sta:home" }]]
+          ? [[
+              { text: "🎓 Test boshqaruvi", callback_data: "sta:home" },
+              { text: "🔑 Gemini API", callback_data: "sta:keys" },
+            ]]
           : []),
         [{ text: "🔄 Yangilash", callback_data: "admin:home" }],
       ],

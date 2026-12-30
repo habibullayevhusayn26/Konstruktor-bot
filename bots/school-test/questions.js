@@ -19,6 +19,24 @@ const MAX_OPTION = 80;
 /** Hisob belgilarini darslikdagidek ko'rsatadi: 3 * 4 -> 3 × 4. */
 const mathSigns = (text) => text.replace(/(?<=[\d)x] )\*(?= [\dx(])/g, "×").replace(/(?<=[\d)x] )-(?= [\dx(])/g, "−");
 
+/** Sof misol («12 + 7 = ?») javobini hisoblab tekshiradi; misol bo'lmasa false. */
+function answerIsWrong(text, answer) {
+  const match = text.match(/(?:^|\. )([\d\s()+−×:-]+) = \?$/);
+  if (!match) return false;
+  try {
+    const value = Function(`return ${match[1].replace(/−/g, "-").replace(/×/g, "*").replace(/:/g, "/")}`)();
+    return Number(answer.replace(/\s/g, "").replace("−", "-")) !== value;
+  } catch {
+    return true;
+  }
+}
+
+/** Takrorni aniqlash kaliti: savol matni va to'g'ri javob bir xil bo'lsa, savol bitta. */
+function questionKey({ text, options }) {
+  const clean = (value) => value.toLowerCase().replace(/−/g, "-").replace(/×/g, "*").replace(/[^\p{L}\p{N}+\-*:/<>=]/gu, "");
+  return crypto.createHash("sha1").update(`${clean(text)}|${clean(options[0])}`).digest("hex");
+}
+
 function parseLine(line, grade, subject) {
   const [text, ...options] = line.split(" | ").map((part) => part.trim());
   return {
@@ -67,4 +85,4 @@ function parseQuestions(input) {
   return { questions, errors };
 }
 
-module.exports = { BUILT_IN, GRADES, SUBJECTS, parseQuestions };
+module.exports = { BUILT_IN, GRADES, SUBJECTS, answerIsWrong, mathSigns, parseQuestions, questionKey };

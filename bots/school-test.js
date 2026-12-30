@@ -3,13 +3,15 @@
 /**
  * Boshlang'ich sinf test boti (1–4-sinf): matematika, ingliz tili va ona tili.
  * Hammasi oddiy tugmalar bilan ishlaydi, Mini App yo'q. Belgilangan natijaga
- * yetgan o'quvchi sertifikat oladi. Savollar, natijalar va sertifikat
+ * yetgan o'quvchi sertifikat oladi. Savollarni Gemini tuzadi va har savol faqat
+ * bir marta, bitta o'quvchiga tushadi (SchoolUsed). Savollar, natijalar va sertifikat
  * sozlamalari /admin → «🎓 Test boshqaruvi» bo'limida.
  */
 
 const crypto = require("node:crypto");
 const { createCertificate, formatDate } = require("./school-test/certificate");
-const { BUILT_IN, GRADES, SUBJECTS, parseQuestions } = require("./school-test/questions");
+const { MODEL, createGemini } = require("./school-test/gemini");
+const { BUILT_IN, GRADES, SUBJECTS, parseQuestions, questionKey } = require("./school-test/questions");
 
 const SCHOOL_YEAR = "2026–2027";
 const DEFAULT_SETTINGS = {
@@ -17,12 +19,17 @@ const DEFAULT_SETTINGS = {
   passPercent: 60,
   certificates: true,
   organization: "",
-  signer: "",
   hidden: [],
+  dailyLimit: 10,
 };
 const COUNT_OPTIONS = [5, 10, 15, 20, 25];
 const PASS_OPTIONS = [0, 50, 60, 70, 80, 90];
-const LETTERS = ["A", "B", "C", "D"];
+const DAILY_OPTIONS = [3, 5, 10, 20, 50, 0];
+const SHORT_OPTION = 14; // shundan qisqa javoblar ikki ustunda chiqadi
+const LONG_OPTION = 32; // bundan uzuni telefonda qirqilishi mumkin
+const AVOID_LIMIT = 80;
+const NO_STOCK_NOTICE_MS = 60 * 60 * 1000;
+const NO_QUESTIONS = "Yangi savollar hali tayyor emas. Birozdan keyin qayta urinib ko'ring.";
 const RESULTS_PER_PAGE = 10;
 const QUESTIONS_PER_PAGE = 5;
 const USER_LIST_LIMIT = 10;
@@ -37,6 +44,7 @@ const ADD_HELP =
 
 const esc = (value) =>
   String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const tashkentDay = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(new Date());
 const newId = () => crypto.randomBytes(6).toString("hex");
 const chunk = (items, size) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
@@ -61,7 +69,20 @@ function normalizeName(input) {
   return name.toLowerCase().replace(/(^|[ -])(\p{L})/gu, (_, start, letter) => start + letter.toUpperCase());
 }
 
-function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuestions, SchoolSettings }) {
+function registerSchoolTest(bot, {
+  doc, SchoolUsers, SchoolResults, SchoolQuestions, SchoolSettings, SchoolUsed, AiKeys,
+  encryptSecret, decryptSecret, fetchImpl = (...args) => fetch(...args),
+}) {
+  let stopSignal = new AbortController();
+  let noStockNoticeAt = 0;
+  const refills = new Map(); // sinf:fan -> bajarilayotgan savol yaratish
+  const notifyOwner = (text) => bot.sendMessage(doc.ownerId, text).catch((error) =>
+    console.error(`@${doc.username} egasiga xabar yuborilmadi:`, error.message));
+  const gemini = createGemini({
+    AiKeys, encryptSecret, decryptSecret, notifyOwner,
+    // Bot to'xtaganda uzoq Gemini so'rovi ham darhol uziladi.
+    fetchImpl: (url, init) => fetchImpl(url, { ...init, signal: AbortSignal.any([init.signal, stopSignal.signal]) }),
+  });
   // Foydalanuvchidan kutilayotgan matn: ism yoki admin kiritadigan ma'lumot.
   const states = new Map();
   const isOwner = (id) => id === doc.ownerId;
@@ -76,13 +97,120 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
   const saveUser = (id, update) =>
     SchoolUsers.updateOne({ _id: id }, { $setOnInsert: { createdAt: new Date() }, ...update }, { upsert: true });
 
+  const usedKeys = async (keys) =>
+    new Set((await SchoolUsed.find({ _id: { $in: keys } }).toArray()).map((item) => item._id));
+
+  /** Hali hech kimga tushmagan savollar: admin yozgani, Gemini tuzgani, keyin tayyorlari. */
   async function getQuestions(grade, subject, settings) {
-    const hidden = new Set(settings.hidden);
-    const custom = await SchoolQuestions.find({ grade, subject }).sort({ createdAt: -1 }).toArray();
+    const builtIn = BUILT_IN.filter((q) =>
+      q.grade === grade && q.subject === subject && !settings.hidden.includes(q._id));
+    const [stored, used] = await Promise.all([
+      SchoolQuestions.find({ grade, subject, used: { $ne: true } }).sort({ createdAt: -1 }).toArray(),
+      usedKeys(builtIn.map(questionKey)),
+    ]);
     return [
-      ...custom,
-      ...BUILT_IN.filter((q) => q.grade === grade && q.subject === subject && !hidden.has(q._id)),
+      ...stored.filter((q) => !q.ai),
+      ...stored.filter((q) => q.ai),
+      ...builtIn.filter((q) => !used.has(questionKey(q))),
     ];
+  }
+
+  /** Avval chiqqan yoki bazada bor savollarni tashlab, qolganini saqlaydi. */
+  async function storeQuestions(grade, subject, questions, ai) {
+    const unique = new Map(questions.map((question) => [questionKey(question), question]));
+    const keys = [...unique.keys()];
+    const [used, existing] = await Promise.all([
+      usedKeys(keys),
+      SchoolQuestions.find({ key: { $in: keys } }).toArray(),
+    ]);
+    for (const key of [...used, ...existing.map((q) => q.key)]) unique.delete(key);
+    const now = Date.now();
+    const docs = [...unique].map(([key, question], i) => ({
+      _id: `c${newId()}`, grade, subject, ...question, key, ai, used: false, createdAt: new Date(now - i),
+    }));
+    if (docs.length) await SchoolQuestions.insertMany(docs);
+    return docs.length;
+  }
+
+  /** Gemini'dan yangi savollar oladi. Bir bo'lim uchun bir vaqtda bitta so'rov ketadi. */
+  function refill(grade, subject) {
+    const id = `${grade}:${subject}`;
+    if (!refills.has(id)) {
+      refills.set(id, (async () => {
+        const recent = await SchoolQuestions.find({ grade, subject }).sort({ createdAt: -1 }).limit(AVOID_LIMIT).toArray();
+        const questions = await gemini.createQuestions(grade, subject, recent.map((q) => q.text));
+        return storeQuestions(grade, subject, questions, true);
+      })().finally(() => refills.delete(id)));
+    }
+    return refills.get(id);
+  }
+
+  const storedCount = (grade, subject) =>
+    SchoolQuestions.countDocuments({ grade, subject, used: { $ne: true } });
+
+  /** Zaxirani kerakli songacha to'ldiradi; Gemini ishlamasa, xato yozib to'xtaydi. */
+  async function ensureStock(grade, subject, target) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (stopSignal.signal.aborted || await storedCount(grade, subject) >= target || !(await gemini.hasReadyKey())) return;
+      try {
+        await refill(grade, subject);
+      } catch (error) {
+        console.error(`@${doc.username} Gemini savol tuza olmadi:`, error.message);
+        return;
+      }
+    }
+  }
+
+  /** Keyingi o'quvchi kutmasligi uchun zaxira oldindan, orqa fonda to'ldiriladi. */
+  function prepareStock(sections) {
+    return (async () => {
+      const { questionCount } = await getSettings();
+      for (const [grade, subject] of sections) await ensureStock(grade, subject, questionCount * 2);
+    })().catch((error) => console.error(`@${doc.username} savol zaxirasi to'ldirilmadi:`, error.message));
+  }
+
+  // Bir vaqtda boshlagan o'quvchilar zaxirani talashib, savolsiz qolmasligi uchun navbat.
+  const turns = new Map();
+  function inTurn(id, task) {
+    const result = (turns.get(id) || Promise.resolve()).then(task);
+    turns.set(id, result.catch(() => {}));
+    return result;
+  }
+
+  /**
+   * Savollarni band qiladi. SchoolUsed'dagi _id takrorlanmasligi bir savol ikki
+   * o'quvchiga tushmasligini kafolatlaydi. Yetarli savol bo'lmasa null.
+   */
+  async function claimQuestions(userId, grade, subject, settings) {
+    const available = await getQuestions(grade, subject, settings);
+    const ordered = [
+      ...shuffle(available.filter((q) => !q.ai && !q.builtIn)),
+      ...shuffle(available.filter((q) => q.ai)),
+      ...shuffle(available.filter((q) => q.builtIn)),
+    ];
+    const claimed = [];
+    const release = () => SchoolUsed.deleteMany({ _id: { $in: claimed.map(questionKey) } });
+    const markUsed = (questions) =>
+      SchoolQuestions.updateMany({ _id: { $in: questions.map((q) => q._id) } }, { $set: { used: true } });
+    for (const question of ordered) {
+      if (claimed.length === settings.questionCount) break;
+      try {
+        await SchoolUsed.insertOne({ _id: questionKey(question), userId, usedAt: new Date() });
+        claimed.push(question);
+      } catch (error) {
+        if (error.code !== 11000) {
+          await release();
+          throw error;
+        }
+        await markUsed([question]);
+      }
+    }
+    if (claimed.length < settings.questionCount) {
+      await release();
+      return null;
+    }
+    await markUsed(claimed);
+    return claimed;
   }
 
   const send = (ctx, page) =>
@@ -129,9 +257,16 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
         (feedback ? `${feedback}\n\n` : "") +
         `${SUBJECTS[session.subject].emoji} ${session.grade}-sinf · ${session.index + 1}/${session.items.length}-savol\n\n` +
         `<b>${esc(item.text)}</b>\n\n` +
-        item.options.map((option, i) => `${LETTERS[i]}) ${esc(option)}`).join("\n"),
+        (item.options.some((option) => option.length > LONG_OPTION)
+          ? `${item.options.map((option) => `▫️ ${esc(option)}`).join("\n")}\n\n`
+          : "") +
+        "Javobni tanlang 👇",
       rows: [
-        ...chunk(item.options.map((_, i) => button(LETTERS[i], `st:a:${session.id}:${session.index}:${i}`)), 2),
+        // Rang bir xil beriladi: aks holda «yo'q» kabi javob qizil bo'lib, ajralib qolardi.
+        ...chunk(
+          item.options.map((option, i) => ({ ...button(option, `st:a:${session.id}:${session.index}:${i}`), style: "primary" })),
+          item.options.every((option) => option.length <= SHORT_OPTION) ? 2 : 1,
+        ),
         [button("❌ Testni to'xtatish", "st:stop")],
       ],
     };
@@ -144,11 +279,37 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
     );
   }
 
-  /** Yangi test sahifasini qaytaradi; savol bo'lmasa null. */
+  const messagePage = (text) => ({ text, rows: [HOME] });
+
+  /** Test sahifasini yoki test boshlanmaganining sababini qaytaradi. */
   async function startTest(userId, grade, subject) {
     const settings = await getSettings();
-    const questions = shuffle(await getQuestions(grade, subject, settings)).slice(0, settings.questionCount);
-    if (!questions.length) return null;
+    const user = await getUser(userId);
+    // Shu bo'limdagi tugallanmagan test davom etadi: yangi savollar bekorga sarflanmaydi.
+    const current = user.session;
+    if (current && current.grade === grade && current.subject === subject && current.index < current.items.length) {
+      return questionPage(current);
+    }
+    const today = tashkentDay();
+    const testsToday = user.testDay === today ? user.testCount || 0 : 0;
+    if (settings.dailyLimit && testsToday >= settings.dailyLimit && !isOwner(userId)) {
+      return messagePage(`Bugun ${testsToday} ta test ishladingiz. Zo'r! 👏 Ertaga davom ettiramiz.`);
+    }
+    const questions = await inTurn(`${grade}:${subject}`, async () => {
+      await ensureStock(grade, subject, settings.questionCount);
+      return claimQuestions(userId, grade, subject, settings);
+    });
+    void prepareStock([[grade, subject]]);
+    if (!questions) {
+      if (Date.now() - noStockNoticeAt > NO_STOCK_NOTICE_MS) {
+        noStockNoticeAt = Date.now();
+        await notifyOwner(
+          `⚠️ ${grade}-sinf, ${SUBJECTS[subject].label}: yangi savol qolmadi, o'quvchi test boshlay olmadi. ` +
+            "/admin → «🔑 Gemini API» bo'limida kalitlarni tekshiring.",
+        );
+      }
+      return messagePage(NO_QUESTIONS);
+    }
     const session = {
       id: newId(),
       grade,
@@ -161,7 +322,7 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
         return { text: question.text, options, correct: options.indexOf(question.options[0]) };
       }),
     };
-    await saveUser(userId, { $set: { session } });
+    await saveUser(userId, { $set: { session, testDay: today, testCount: testsToday + 1 } });
     return questionPage(session);
   }
 
@@ -172,6 +333,19 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
       { upsert: true, returnDocument: "after" },
     );
     return `BT-2627-${String(counter.count).padStart(5, "0")}`;
+  }
+
+  /** Pechatga yoziladigan bot nomi; Telegram javob bermasa username ishlatiladi. */
+  let botName = "";
+  async function getBotName() {
+    if (!botName) {
+      const info = await bot.api("getMe").catch((error) => {
+        console.error(`@${doc.username} bot nomi olinmadi:`, error.message);
+        return null;
+      });
+      botName = info?.first_name || "";
+    }
+    return botName || doc.username;
   }
 
   const certificateImage = async (result, settings) => createCertificate({
@@ -185,7 +359,7 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
     number: result.certificate,
     date: result.createdAt,
     organization: settings.organization,
-    signer: settings.signer,
+    botName: await getBotName(),
     botUsername: doc.username,
   });
 
@@ -333,7 +507,7 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
       rows: [
         [button("📊 Natijalar", "sta:results:0"), button("📥 Excel (CSV)", "sta:csv")],
         [button("❓ Savollar", "sta:questions"), button("🔎 Sertifikat tekshirish", "sta:find")],
-        [button("⚙️ Sozlamalar", "sta:settings")],
+        [button("🔑 Gemini API", "sta:keys"), button("⚙️ Sozlamalar", "sta:settings")],
         [button("⬅️ Admin panel", "admin:home")],
       ],
     };
@@ -364,7 +538,7 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
     }))));
     return {
       text:
-        "❓ <b>Savollar</b>\n\nSinf va fanni tanlang, raqam — savollar soni.\n" +
+        "❓ <b>Savollar</b>\n\nSinf va fanni tanlang. Raqam — hali hech kimga tushmagan savollar soni.\n" +
         Object.keys(SUBJECTS).map(subjectLabel).join(" · "),
       rows: [
         ...rows,
@@ -383,9 +557,9 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
     const visible = questions.slice(start, start + QUESTIONS_PER_PAGE);
     return {
       text:
-        `<b>${grade}-sinf, ${SUBJECTS[subject].label}</b> (${questions.length} ta)\n\n` +
+        `<b>${grade}-sinf, ${SUBJECTS[subject].label}</b> (ishlatilmagan ${questions.length} ta)\n\n` +
         (visible.map((q, i) =>
-          `${start + i + 1}. ${esc(q.text)}\n✅ ${esc(q.options[0])}\n▫️ ${q.options.slice(1).map(esc).join(" · ")}`)
+          `${start + i + 1}. ${q.ai ? "🤖 " : ""}${esc(q.text)}\n✅ ${esc(q.options[0])}\n▫️ ${q.options.slice(1).map(esc).join(" · ")}`)
           .join("\n\n") || "Savol yo'q."),
       rows: [
         ...(visible.length
@@ -407,17 +581,67 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
       text:
         `⚙️ <b>Sozlamalar</b>\n\nTestdagi savollar: <b>${settings.questionCount} ta</b>\n` +
         `Sertifikat uchun natija: <b>${settings.passPercent ? `${settings.passPercent}%` : "testni tugatgan hammaga"}</b>\n` +
+        `Bir o'quvchiga kuniga: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta test` : "cheklanmagan"}</b>\n` +
         `Sertifikat: <b>${settings.certificates ? "yoqilgan" : "o'chirilgan"}</b>\n` +
-        `Tashkilot: <b>${esc(settings.organization || "yozilmagan")}</b>\nImzo egasi: <b>${esc(settings.signer || "yozilmagan")}</b>`,
+        `Tashkilot: <b>${esc(settings.organization || "yozilmagan")}</b>\nPechat: <b>bot nomi va @${esc(doc.username)}</b>`,
       rows: [
         ...options(COUNT_OPTIONS, settings.questionCount, "count", (value) => `${value} savol`),
         ...options(PASS_OPTIONS, settings.passPercent, "pass", (value) => (value ? `${value}%` : "Hammaga")),
+        ...options(DAILY_OPTIONS, settings.dailyLimit, "daily", (value) => (value ? `${value} test/kun` : "Cheksiz")),
         [button(settings.certificates ? "⛔ Sertifikatni o'chirish" : "✅ Sertifikatni yoqish", "sta:toggle")],
-        [button("🏦 Tashkilot nomi", "sta:org"), button("✍️ Imzo egasi", "sta:signer")],
+        [button("🏦 Tashkilot nomi", "sta:org")],
         [button("👁 Sertifikat namunasi", "sta:sample")],
         ADMIN_HOME,
       ],
     };
+  }
+
+  async function adminKeys() {
+    const keys = await gemini.listKeys();
+    const lines = keys.map((key, i) => {
+      const status = !key.active ? "🔴 ishlamayapti" : gemini.isReady(key) ? "🟢 ishlayapti" : "⏳ kutmoqda";
+      return `${i + 1}. <code>${esc(key.mask)}</code> — ${status}, ${key.uses || 0} so'rov` +
+        (key.lastError ? `\n     ${esc(key.lastError)}` : "");
+    });
+    return {
+      text:
+        `🔑 <b>Gemini API</b>\n\nModel: <code>${MODEL}</code>\n\n` +
+        (lines.join("\n") || "Hali kalit yo'q. Hozir faqat tayyor savollar beriladi, ular tugasa test to'xtaydi.") +
+        "\n\nBirinchi kalitning limiti tugasa, bot keyingisiga o'tadi.",
+      rows: [
+        ...chunk(keys.map((key, i) => button(`🗑 ${i + 1}-kalit`, `sta:keydel:${key._id}`)), 3),
+        [button("➕ Kalit qo'shish", "sta:keyadd"), button("🔄 Yangilash", "sta:keys")],
+        ADMIN_HOME,
+      ],
+    };
+  }
+
+  async function addKeys(ctx) {
+    // Kalit yozilgan xabar chatda qolmasin.
+    await ctx.api("deleteMessage", { chat_id: ctx.chat.id, message_id: ctx.message.message_id })
+      .catch(() => ctx.reply("⚠️ Kalit yozilgan xabaringizni o'chira olmadim, uni o'zingiz o'chiring."));
+    const keys = (ctx.message.text || "").split(/\s+/).filter(Boolean).slice(0, 10);
+    if (!keys.length) throw new Error("Kalitni matn qilib yuboring.");
+    const labels = {
+      added: "✅ qo'shildi",
+      duplicate: "▫️ avval qo'shilgan",
+      invalid: "❌ Google bu kalitni qabul qilmadi",
+      format: "❌ kalitga o'xshamaydi",
+    };
+    const lines = [];
+    let added = false;
+    for (const key of keys) {
+      const result = await gemini.addKey(key);
+      added ||= result.status === "added";
+      lines.push(`${result.mask ? `<code>${esc(result.mask)}</code> ` : ""}${labels[result.status]}`);
+    }
+    if (added) {
+      states.delete(ctx.from.id);
+      lines.push("", "Bot barcha sinf va fanlar uchun savol tayyorlashni boshladi.");
+      void prepareStock(GRADES.flatMap((grade) => Object.keys(SUBJECTS).map((subject) => [grade, subject])));
+    }
+    await ctx.reply(lines.join("\n"), { parse_mode: "HTML" });
+    await send(ctx, await adminKeys());
   }
 
   async function sendCsv(ctx) {
@@ -446,18 +670,15 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
 
   async function handleAdminInput(ctx, state) {
     const userId = ctx.from.id;
+    if (state.type === "keys") return addKeys(ctx);
     if (state.type === "add") {
       const { questions, errors } = parseQuestions(await readQuestionInput(ctx));
-      if (questions.length) {
-        const now = Date.now();
-        await SchoolQuestions.insertMany(questions.map((question, i) => ({
-          _id: `c${newId()}`, grade: state.grade, subject: state.subject, ...question, createdAt: new Date(now - i),
-        })));
-      }
+      const added = await storeQuestions(state.grade, state.subject, questions, false);
       if (!questions.length && !errors.length) throw new Error("Savol topilmadi.");
       await send(ctx, {
         text:
-          `${questions.length ? "✅" : "❌"} Qo'shildi: ${questions.length} ta` +
+          `${added ? "✅" : "❌"} Qo'shildi: ${added} ta` +
+          (added < questions.length ? `\nTakror savollar o'tkazib yuborildi: ${questions.length - added} ta` : "") +
           (errors.length ? `\n\nQo'shilmadi: ${errors.length} ta\n${errors.slice(0, 15).map(esc).join("\n")}` : "") +
           "\n\nYana yuborishingiz mumkin yoki /cancel.",
         rows: [[button("📋 Ro'yxatni ko'rish", `sta:list:${state.grade}:${state.subject}:0`)]],
@@ -514,6 +735,7 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
     }
     await saveUser(userId, { $set: { name } });
     states.delete(userId);
+    ctx.loadingText = "Savollar tayyorlanmoqda";
     const page = state.next && await startTest(userId, state.next.grade, state.next.subject);
     await send(ctx, page || homePage(await getUser(userId)));
   });
@@ -536,8 +758,9 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
           await ctx.answer().catch(() => {});
           return askName(ctx, { grade, subject: second });
         }
-        const page = await startTest(userId, grade, second);
-        return page ? show(page) : ctx.answer({ text: "Bu bo'limda hali savol yo'q.", show_alert: true });
+        await ctx.answer().catch(() => {});
+        ctx.loadingText = "Savollar tayyorlanmoqda";
+        return safeEdit(ctx, await startTest(userId, grade, second));
       }
       case "resume": {
         const user = await getUser(userId);
@@ -567,9 +790,14 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
   });
 
   const PROMPTS = {
+    keyadd: [
+      "keys",
+      "🔑 Gemini API kalitini yuboring.\n\n1. https://aistudio.google.com/apikey sahifasini oching.\n" +
+        "2. «Create API key» ni bosib, kalitni nusxalang.\n3. Shu yerga yuboring. Bir nechta bo'lsa, har birini yangi qatorda.\n\n" +
+        "🔒 Kalit shifrlab saqlanadi, xabaringiz o'chiriladi.",
+    ],
     find: ["find", "🔎 Sertifikat raqamini yuboring, masalan: BT-2627-00001"],
     org: ["organization", "🏦 Sertifikat tepasiga yoziladigan tashkilot yoki maktab nomini yuboring. O'chirish uchun «-»."],
-    signer: ["signer", "✍️ Imzo ustiga yoziladigan ismni yuboring, masalan: Direktor A. Karimov. O'chirish uchun «-»."],
   };
 
   bot.onCallbackData(/^sta:([a-z]+)(?::(\w+))?(?::(\w+))?(?::(\d+))?$/, async (ctx, [, action, first, second, third]) => {
@@ -635,11 +863,30 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
         await SchoolQuestions.deleteOne({ _id: question._id });
         return show(await adminList(grade, subject, page), { text: "O'chirildi" });
       }
+      case "keys":
+        return show(await adminKeys());
+      case "keydel": {
+        const key = (await gemini.listKeys()).find((item) => item._id === first);
+        if (!key) return show(await adminKeys());
+        return show({
+          text: `🗑 <code>${esc(key.mask)}</code> kaliti o'chirilsinmi?`,
+          rows: [[button("🗑 Ha, o'chirish", `sta:keydelyes:${key._id}`), button("⬅️ Yo'q", "sta:keys")]],
+        });
+      }
+      case "keydelyes":
+        await gemini.deleteKey(String(first));
+        return show(await adminKeys(), { text: "O'chirildi" });
       case "count":
-      case "pass": {
+      case "pass":
+      case "daily": {
+        const [field, allowed] = {
+          count: ["questionCount", COUNT_OPTIONS],
+          pass: ["passPercent", PASS_OPTIONS],
+          daily: ["dailyLimit", DAILY_OPTIONS],
+        }[action];
         const value = Number(first);
-        if (!(action === "count" ? COUNT_OPTIONS : PASS_OPTIONS).includes(value)) return ctx.answer();
-        await saveSettings({ [action === "count" ? "questionCount" : "passPercent"]: value });
+        if (!allowed.includes(value)) return ctx.answer();
+        await saveSettings({ [field]: value });
         return show(await adminSettings(), { text: "Saqlandi" });
       }
       case "toggle":
@@ -663,13 +910,20 @@ function registerSchoolTest(bot, { doc, SchoolUsers, SchoolResults, SchoolQuesti
 
   return {
     async start() {
+      if (stopSignal.signal.aborted) stopSignal = new AbortController();
       await Promise.all([
         SchoolResults.createIndex({ userId: 1, createdAt: -1 }),
         SchoolResults.createIndex({ createdAt: -1 }),
         SchoolResults.createIndex({ certificate: 1 }),
-        SchoolQuestions.createIndex({ grade: 1, subject: 1 }),
+        SchoolQuestions.createIndex({ grade: 1, subject: 1, createdAt: -1 }),
+        SchoolQuestions.createIndex({ key: 1 }),
       ]);
     },
+    async stop() {
+      stopSignal.abort();
+      await Promise.allSettled([...refills.values()]);
+    },
+    idle: () => Promise.allSettled([...refills.values()]),
     async cancelPending(ctx) {
       return states.delete(ctx?.from?.id);
     },

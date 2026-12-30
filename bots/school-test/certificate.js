@@ -3,6 +3,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const sharp = require("sharp");
+const { drawStamp } = require("./stamp");
 
 const WIDTH = 2480;
 const HEIGHT = 1754;
@@ -59,25 +60,47 @@ function loadBackground() {
   return backgroundPromise;
 }
 
-/** Matnni markazi (x, y) nuqtada bo'lgan qatlamga aylantiradi; keng bo'lsa kichraytiradi. */
-async function textLayer(text, { font, size, color, x, y, maxWidth }) {
+async function textImage(text, font, size, color = NAVY) {
   const [family, file] = FONTS[font];
-  let { data, info } = await sharp({
+  return sharp({
     text: {
       text: `<span foreground="${color}">${escapeMarkup(typography(text))}</span>`,
-      font: `${family} ${size}`,
+      font: `${family} ${Math.round(size)}`,
       fontfile: path.join(__dirname, "fonts", file),
       rgba: true,
       dpi: 72,
     },
-  }).png().toBuffer({ resolveWithObject: true });
+  }).png().toBuffer();
+}
+
+const STAMP = { x: 780, y: 1455, diameter: 340 };
+const stamps = new Map(); // bot nomi o'zgarmaguncha pechat bir marta chiziladi
+async function stampLayer(name, username, schoolYear) {
+  const key = `${name}\n${username}\n${schoolYear}`;
+  if (!stamps.has(key)) {
+    if (stamps.size >= 100) stamps.delete(stamps.keys().next().value);
+    stamps.set(key, await drawStamp({
+      name, username, center: ["TASDIQLANDI", schoolYear], diameter: STAMP.diameter, textImage,
+    }));
+  }
+  return {
+    input: stamps.get(key),
+    left: STAMP.x - STAMP.diameter / 2,
+    top: STAMP.y - STAMP.diameter / 2,
+    blend: "multiply",
+  };
+}
+
+/** Matnni markazi (x, y) nuqtada bo'lgan qatlamga aylantiradi; keng bo'lsa kichraytiradi. */
+async function textLayer(text, { font, size, color, x, y, maxWidth }) {
+  let { data, info } = await sharp(await textImage(text, font, size, color)).toBuffer({ resolveWithObject: true });
   if (info.width > maxWidth) {
     ({ data, info } = await sharp(data).resize({ width: maxWidth }).png().toBuffer({ resolveWithObject: true }));
   }
   return { input: data, left: Math.round(x - info.width / 2), top: Math.round(y - info.height / 2) };
 }
 
-async function render({ name, grade, subject, schoolYear, correct, total, percent, number, date, organization, signer, botUsername }) {
+async function render({ name, grade, subject, schoolYear, correct, total, percent, number, date, organization, botName, botUsername }) {
   const center = { x: WIDTH / 2, maxWidth: 1840 };
   const line = (x) => ({
     input: { create: { width: 520, height: 4, channels: 4, background: NAVY } }, left: x - 260, top: 1460,
@@ -91,13 +114,12 @@ async function render({ name, grade, subject, schoolYear, correct, total, percen
     textLayer("muvaffaqiyatli bajargani uchun taqdirlanadi", { ...center, font: "sans", size: 56, color: NAVY, y: 1010 }),
     textLayer(`Natija: ${total} tadan ${correct} ta to'g'ri (${percent}%)`, { ...center, font: "bold", size: 64, color: NAVY, y: 1130 }),
     textLayer(`№ ${number}  •  @${botUsername}`, { ...center, font: "sans", size: 38, color: GREY, y: 1245 }),
-    ...(signer ? [textLayer(signer, { font: "bold", size: 46, color: NAVY, x: 780, y: 1415, maxWidth: 560 })] : []),
-    textLayer("Imzo", { font: "sans", size: 38, color: GREY, x: 780, y: 1505, maxWidth: 560 }),
+    stampLayer(botName, botUsername, schoolYear),
     textLayer(formatDate(date), { font: "bold", size: 46, color: NAVY, x: 1700, y: 1415, maxWidth: 560 }),
     textLayer("Berilgan sana", { font: "sans", size: 38, color: GREY, x: 1700, y: 1505, maxWidth: 560 }),
   ]);
   return sharp(await loadBackground())
-    .composite([line(780), line(1700), ...layers])
+    .composite([line(1700), ...layers])
     .jpeg({ quality: 90 })
     .toBuffer();
 }

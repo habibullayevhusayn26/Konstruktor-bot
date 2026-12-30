@@ -47,12 +47,15 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   tarifida server uxlab qolsa ishlar kechikadi: `/health` manziliga tashqi
   ping sozlang yoki pullik tarifdan foydalaning.
 
-- Test bot (1–4-sinf): matematika, ingliz tili va ona tilidan 300 ta tayyor savol
-  (har sinf va fanga 25 tadan). Hammasi oddiy tugmalar bilan, Mini App'siz ishlaydi.
+- Test bot (1–4-sinf): matematika, ingliz tili va ona tili savollarini Gemini
+  (`gemini-3.5-flash-lite`) tuzadi va ikkinchi so'rovda qayta yechib tekshiradi. Bir
+  o'quvchiga tushgan savol boshqa hech kimga chiqmaydi. Kalit `/admin` → **Gemini API**
+  bo'limida qo'shiladi; kalit bo'lmasa yoki limiti tugasa, 300 ta tayyor savoldan
+  ishlatilmaganlari beriladi. Hammasi oddiy tugmalar bilan, Mini App'siz ishlaydi.
   Belgilangan foizga (standart 60%) yetgan o'quvchi ismi yozilgan sertifikat oladi.
   `/admin` → **Test boshqaruvi**: natijalar va CSV, savol qo'shish (matn yoki .txt) va
-  o'chirish, sertifikat raqamini tekshirish, savollar soni, o'tish foizi, maktab nomi
-  va imzo. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
+  o'chirish, sertifikat raqamini tekshirish, savollar soni, o'tish foizi, maktab nomi.
+  Sertifikatga imzo o'rniga botning nomi va @username'i yozilgan pechat bosiladi. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
   fayl bo'lmasa oddiy fon chiziladi. Fonni almashtirgach serverni qayta ishga tushiring.
 
 Kanal-footer botni ishga tushirgach `/start` yuboring, tag matnini o'rnating,
