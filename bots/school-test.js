@@ -336,18 +336,42 @@ function registerSchoolTest(bot, {
     return `BT-2627-${String(counter.count).padStart(5, "0")}`;
   }
 
-  /** Pechatga yoziladigan bot nomi; Telegram javob bermasa username ishlatiladi. */
-  let botName = "";
-  async function getBotName() {
-    if (!botName) {
+  let botInfo = null;
+  /** Pechatdagi nom va inline rejim holati. fresh — Telegram'dan qayta so'raladi. */
+  async function getBotInfo(fresh = false) {
+    if (!botInfo || fresh) {
       const info = await bot.api("getMe").catch((error) => {
-        console.error(`@${doc.username} bot nomi olinmadi:`, error.message);
+        console.error(`@${doc.username} bot ma'lumoti olinmadi:`, error.message);
         return null;
       });
-      botName = info?.first_name || "";
+      if (info?.first_name) botInfo = info;
     }
-    return botName || doc.username;
+    return botInfo || {};
   }
+  const getBotName = async () => (await getBotInfo()).first_name || doc.username;
+  /** Inline yoqilgani eslab qolinadi; o'chiq bo'lsa, egasi yoqqan-yoqmagani har safar tekshiriladi. */
+  const canShareImage = async () => Boolean(
+    (await getBotInfo()).supports_inline_queries || (await getBotInfo(true)).supports_inline_queries,
+  );
+
+  const botLink = `https://t.me/${doc.username}`;
+  const shareText = (r) =>
+    `🏆 ${r.name} ${r.grade}-sinf ${SUBJECTS[r.subject].label.toLowerCase()} testidan ${r.percent}% natija bilan sertifikat oldi!\n\n` +
+    "Siz ham bilimingizni sinab ko'ring 👇";
+  const shareButton = async (result) => ({
+    text: "📤 Ulashish",
+    ...(await canShareImage()
+      ? {
+          switch_inline_query_chosen_chat: {
+            query: result.certificate,
+            allow_user_chats: true,
+            allow_group_chats: true,
+            allow_channel_chats: true,
+          },
+        }
+      // Inline rejim yoqilmagan: rasmsiz, matn va havola ulashiladi.
+      : { url: `https://t.me/share/url?url=${encodeURIComponent(botLink)}&text=${encodeURIComponent(shareText(result))}` }),
+  });
 
   const certificateDesign = async (settings) => ({
     schoolYear: SCHOOL_YEAR,
@@ -382,13 +406,15 @@ function registerSchoolTest(bot, {
       return;
     }
     const options = {
-      caption: `🏆 Tabriklaymiz, ${result.name}!\nSertifikat № ${result.certificate}`,
+      caption:
+        `🏆 ${result.name}, bu sizning sertifikatingiz. Tabriklaymiz! 🎉\n\n№ ${result.certificate}\n\n` +
+        "Natijangizni yaqinlaringizga ulashing 👇",
       reply_markup: {
-        inline_keyboard: [[button("🖨 Chop etish uchun fayl", `st:file:${result.certificate}`)]],
+        inline_keyboard: [[await shareButton(result)], [button("🖨 Chop etish uchun fayl", `st:file:${result.certificate}`)]],
       },
     };
     const key = designKey(design);
-    if (result.photo?.key === key) {
+    if (result.photo?.key === key && result.photo.bot === doc.username) {
       // Avval yuborilgan rasm Telegram'da turibdi: qayta chizilmaydi va yuklanmaydi.
       try {
         await bot.api("sendPhoto", { chat_id: ctx.chat.id, photo: result.photo.id, ...options });
@@ -400,7 +426,7 @@ function registerSchoolTest(bot, {
     const message = await bot.sendPhoto(ctx.chat.id, await certificateImage(result, design), filename, options);
     const id = message?.photo?.at(-1)?.file_id;
     if (id) {
-      SchoolResults.updateOne({ _id: result._id }, { $set: { photo: { id, key } } }).catch((error) =>
+      SchoolResults.updateOne({ _id: result._id }, { $set: { photo: { id, key, bot: doc.username } } }).catch((error) =>
         console.error(`@${doc.username} sertifikat rasmi saqlanmadi:`, error.message));
     }
   }
@@ -605,7 +631,7 @@ function registerSchoolTest(bot, {
   }
 
   async function adminSettings() {
-    const settings = await getSettings();
+    const [settings, imageShare] = await Promise.all([getSettings(), canShareImage()]);
     const options = (values, current, action, label) => chunk(
       values.map((value) => button(`${value === current ? "✅ " : ""}${label(value)}`, `sta:${action}:${value}`)), 3,
     );
@@ -615,7 +641,12 @@ function registerSchoolTest(bot, {
         `Sertifikat uchun natija: <b>${settings.passPercent ? `${settings.passPercent}%` : "testni tugatgan hammaga"}</b>\n` +
         `Bir o'quvchiga kuniga: <b>${settings.dailyLimit ? `${settings.dailyLimit} ta test` : "cheklanmagan"}</b>\n` +
         `Sertifikat: <b>${settings.certificates ? "yoqilgan" : "o'chirilgan"}</b>\n` +
-        `Tashkilot: <b>${esc(settings.organization || "yozilmagan")}</b>\nPechat: <b>bot nomi va @${esc(doc.username)}</b>`,
+        `Tashkilot: <b>${esc(settings.organization || "yozilmagan")}</b>\nPechat: <b>bot nomi va @${esc(doc.username)}</b>\n` +
+        `Ulashish: <b>${imageShare ? "sertifikat rasmi bilan ✅" : "faqat havola ⚠️"}</b>` +
+        (imageShare
+          ? ""
+          : `\n\n⚠️ Sertifikat rasmi bilan ulashilishi uchun @BotFather'da /setinline yuboring, @${esc(doc.username)} ni tanlang va ` +
+            "«Sertifikat» deb yozing."),
       rows: [
         ...options(COUNT_OPTIONS, settings.questionCount, "count", (value) => `${value} savol`),
         ...options(PASS_OPTIONS, settings.passPercent, "pass", (value) => (value ? `${value}%` : "Hammaga")),
@@ -819,6 +850,30 @@ function registerSchoolTest(bot, {
       default:
         return show(homePage(await getUser(userId)));
     }
+  });
+
+  /** «Ulashish»: tanlangan chatda o'quvchining o'z sertifikati rasm bo'lib chiqadi. */
+  bot.onUpdate("inline_query", async (ctx) => {
+    ctx.handled = true;
+    const number = ctx.text.trim().toUpperCase();
+    const results = await SchoolResults.find({
+      userId: ctx.from.id,
+      certificate: number || { $ne: null },
+      "photo.bot": doc.username, // rasm ID'si faqat uni yuborgan botda ishlaydi
+    }).sort({ createdAt: -1 }).limit(USER_LIST_LIMIT).toArray();
+    await ctx.api("answerInlineQuery", {
+      inline_query_id: ctx.inlineQuery.id,
+      is_personal: true,
+      cache_time: 0,
+      results: results.map((result) => ({
+        type: "photo",
+        id: result._id,
+        photo_file_id: result.photo.id,
+        caption: `${shareText(result)}\n${botLink}`,
+        reply_markup: { inline_keyboard: [[{ text: "🚀 Testni boshlash", url: `${botLink}?start=ulashish` }]] },
+      })),
+      ...(results.length ? {} : { button: { text: "Sertifikatni botdan oling", start_parameter: "sertifikat" } }),
+    });
   });
 
   const PROMPTS = {

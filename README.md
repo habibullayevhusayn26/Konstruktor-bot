@@ -55,7 +55,8 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   Belgilangan foizga (standart 60%) yetgan o'quvchi ismi yozilgan sertifikat oladi.
   `/admin` → **Test boshqaruvi**: natijalar va CSV, savol qo'shish (matn yoki .txt) va
   o'chirish, sertifikat raqamini tekshirish, savollar soni, o'tish foizi, maktab nomi.
-  Sertifikatga imzo o'rniga botning nomi va @username'i yozilgan pechat bosiladi. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
+  Sertifikatga imzo o'rniga botning nomi va @username'i yozilgan pechat bosiladi. «📤 Ulashish» tugmasi sertifikat rasmini tanlangan chatga yuboradi; buning uchun
+  @BotFather'da `/setinline` yoqilishi kerak, aks holda faqat havola ulashiladi. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
   fayl bo'lmasa oddiy fon chiziladi. Fonni almashtirgach serverni qayta ishga tushiring.
 
 Kanal-footer botni ishga tushirgach `/start` yuboring, tag matnini o'rnating,

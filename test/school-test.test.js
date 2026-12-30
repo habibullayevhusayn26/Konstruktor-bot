@@ -112,8 +112,10 @@ function fakeGemini({ status = 200, wrongAnswers = 0 } = {}) {
 function setup(gemini = fakeGemini()) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
+  const inline = { enabled: true };
   bot.api = async (method, payload) => {
     calls.push({ method, ...payload });
+    if (method === "getMe") return { first_name: "Alobaho", supports_inline_queries: inline.enabled };
     return { message_id: calls.length };
   };
   bot.sendPhoto = async (chatId, image, filename, options) => { calls.push({ method: "photo", chatId, image, filename, ...options });
@@ -149,7 +151,7 @@ function setup(gemini = fakeGemini()) {
     const { id, index, items } = session();
     await press(`st:a:${id}:${index}:${right ? items[index].correct : (items[index].correct + 1) % items[index].options.length}`);
   };
-  return { bot, calls, db, controls, say, press, last, session, answer, addKey };
+  return { inline, bot, calls, db, controls, say, press, last, session, answer, addKey };
 }
 
 async function begin(app) {
@@ -421,4 +423,41 @@ test("the certificate is stamped with the bot name and username", async () => {
   const background = await sharp(app.calls.at(-1).image).extract({ left: 700, top: 330, width: 1, height: 1 }).raw().toBuffer();
   [255, 251, 240].forEach((value, i) => assert.ok(Math.abs(background[i] - value) <= 3, `fon rangi: ${[...background]}`));
   assert.equal(cleanName("🎓 Bilimdon <Bot> O'quv"), "Bilimdon Bot O'quv");
+});
+
+test("the certificate can be shared to any chat as a picture", async () => {
+  const app = setup();
+  await begin(app);
+  for (let i = 0; i < 10; i++) await app.answer(true);
+  const photo = app.calls.find((call) => call.method === "photo");
+  assert.match(photo.caption, /sizning sertifikatingiz/);
+  const [[share]] = photo.reply_markup.inline_keyboard;
+  assert.equal(share.switch_inline_query_chosen_chat.query, "BT-2627-00001");
+  assert.ok(app.bot.allowedUpdates().includes("inline_query"));
+
+  const ask = async (id, query) => {
+    await app.bot.processUpdate({ inline_query: { id: "iq", from: { id }, query } });
+    return app.calls.at(-1);
+  };
+  const { results: [shared], is_personal } = await ask(PUPIL, "BT-2627-00001");
+  assert.equal(is_personal, true);
+  assert.equal(shared.photo_file_id, "big");
+  assert.match(shared.caption, /Aliyev Vali[\s\S]*https:\/\/t\.me\/maktab_test_bot/);
+  assert.equal((await ask(PUPIL, "")).results.length, 1);
+  const foreign = await ask(8, "BT-2627-00001"); // birovning sertifikati ko'rinmaydi
+  assert.deepEqual([foreign.results.length, foreign.button.start_parameter], [0, "sertifikat"]);
+});
+
+test("sharing falls back to a link while inline mode is off", async () => {
+  const app = setup();
+  app.inline.enabled = false;
+  await begin(app);
+  for (let i = 0; i < 10; i++) await app.answer(true);
+  const [[share]] = app.calls.find((call) => call.method === "photo").reply_markup.inline_keyboard;
+  assert.match(share.url, /^https:\/\/t\.me\/share\/url\?url=https%3A%2F%2Ft\.me%2Fmaktab_test_bot&text=/);
+  await app.press("sta:settings", OWNER);
+  assert.match(app.last().text, /setinline/);
+  app.inline.enabled = true; // yoqilgach qayta ishga tushirish shart emas
+  await app.press("sta:settings", OWNER);
+  assert.match(app.last().text, /rasmi bilan ✅/);
 });

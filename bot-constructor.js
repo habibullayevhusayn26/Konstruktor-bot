@@ -20,7 +20,7 @@ function updateKey(update) {
   for (const [type] of CHAT_UPDATE_TYPES) {
     if (update[type]) return `chat:${update[type].chat?.id}`;
   }
-  const source = update.message || update.callback_query || update.pre_checkout_query;
+  const source = update.message || update.callback_query || update.pre_checkout_query || update.inline_query;
   if (source?.from) return `user:${source.from.id}`;
   return `chat:${(source || update.channel_post)?.chat?.id}`;
 }
@@ -521,6 +521,17 @@ class BotConstructor {
       return;
     }
 
+    const inlineQuery = update.inline_query;
+    if (inlineQuery) {
+      // Bu yerda chat yo'q: xabar yuborib bo'lmaydi, shuning uchun middleware'lar chaqirilmaydi.
+      const context = { update, inlineQuery, from: inlineQuery.from, text: inlineQuery.query || "", api: this.api.bind(this) };
+      for (const handler of this.updateHandlers.get("inline_query") || []) {
+        await handler(context);
+        if (context.handled) return;
+      }
+      return;
+    }
+
     const callbackQuery = update.callback_query;
     if (callbackQuery) {
       const message = callbackQuery.message;
@@ -758,6 +769,7 @@ class BotConstructor {
     for (const [type] of CHAT_UPDATE_TYPES) {
       if (this.updateHandlers.get(type)?.length) types.push(type);
     }
+    if (this.updateHandlers.get("inline_query")?.length) types.push("inline_query");
     return types;
   }
 
