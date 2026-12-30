@@ -120,6 +120,11 @@ Token bu faylga yozilmaydi; u MongoDB'da shifrlangan holda saqlanadi. Fayl deplo
 yoki restart'dan keyin bazadagi bot yozuvidan qayta yaratiladi. Tayyor bot
 shablonlari `bots/qr-generator.js` va `bots/nickname-font.js` fayllarida.
 
+**Botlarim** → bot → **API tokenni almashtirish**: bot egasi istalgan turdagi botining
+tokenini yangilaydi yoki uni boshqa botga o'tkazadi. Yozuvning `_id` si o'zgarmaydi,
+shuning uchun ma'lumotlar va to'lov muddati saqlanadi; Telegram ID `telegramId` maydonida
+turadi. Yangi token bilan bot ishga tushmasa, avvalgisi qaytariladi.
+
 ## Bot admin paneli
 
 Har bir tayyor bot egasi o'z botida `/admin` yuborib:

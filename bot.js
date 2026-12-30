@@ -23,6 +23,7 @@ const {
   getBillingSettings,
   parseSampleBotUsername,
 } = require("./billing");
+const { createTokenManager } = require("./bot-token");
 const {
   BOT_TYPES,
   removeGeneratedBotFile,
@@ -116,6 +117,7 @@ const fullAdminRights = () => ({
 let Bots, Users, Subs, FooterSettings, WatermarkProfiles, UserSchedulerUsers;
 let PlatformSettings, Topups, BalanceTransactions, billingService, ConstructorDb;
 let constructorGate = null;
+let tokenManager;
 const getConstructorGateChats = () => {
   if (!constructorGate) return [];
   if (Array.isArray(constructorGate.chats)) return constructorGate.chats;
@@ -329,9 +331,10 @@ async function startChild(doc) {
 function stopChild(id) {
   const c = children.get(id);
   if (c) {
+    let webhookStop = null;
     if (c.webhookPath) {
       guardWebhooks.delete(c.webhookPath);
-      c.bot.api.deleteWebhook().catch((error) => {
+      webhookStop = c.bot.api.deleteWebhook().catch((error) => {
         console.error(`@${c.config.username} webhook'ini o'chirib bo'lmadi:`, error.message);
       });
     }
@@ -346,7 +349,8 @@ function stopChild(id) {
     });
     c.stop();
     children.delete(id);
-    return templateStop;
+    // Webhook o'chishi ham kutiladi: aks holda qayta ishga tushgan botnikini o'chirib qo'yardi.
+    return webhookStop ? webhookStop.then(() => templateStop) : templateStop;
   }
   return Promise.resolve();
 }
@@ -362,17 +366,11 @@ async function createBot(ownerId, botType, token) {
   if (!isAdmin(ownerId) && (await Bots.countDocuments({ ownerId })) >= MAX_BOTS) {
     throw new Error(`Siz maksimal ${MAX_BOTS} ta bot yarata olasiz.`);
   }
-  if (!/^\d{6,}:[\w-]{30,}$/.test(token)) throw new Error("Token formati noto'g'ri.");
-  let info;
-  try {
-    info = await new BotConstructor(token).api("getMe");
-  } catch {
-    throw new Error("Token ishlamadi. BotFather'dan to'g'ri token oling.");
-  }
-  if (await Bots.findOne({ _id: info.id })) throw new Error("Bu bot allaqachon ulangan.");
+  const info = await tokenManager.verify(token);
 
   const doc = {
-    _id: info.id,
+    _id: await tokenManager.freeRecordId(info.id),
+    telegramId: info.id,
     token: encrypt(token),
     username: info.username,
     ownerId,
@@ -777,6 +775,7 @@ const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
     ...(b.pricing && !b.banned
       ? [[{ text: "💳 Botga to'lov qilish", callback_data: `botpay:${b._id}` }]]
       : []),
+    ...(b.banned ? [] : [[{ text: "🔑 API tokenni almashtirish", callback_data: `bottoken:${b._id}` }]]),
     [{ text: "🗑 O'chirish", callback_data: `del:${b._id}` }],
     back("my"),
   ]),
@@ -811,6 +810,14 @@ async function main() {
   PlatformSettings = mother.collection("platform_settings");
   Topups = mother.collection("balance_topups");
   BalanceTransactions = mother.collection("balance_transactions");
+  tokenManager = createTokenManager({
+    Bots,
+    encrypt,
+    getMe: (token) => new BotConstructor(token).api("getMe"),
+    start: startChild,
+    stop: stopChild,
+    motherToken: TELEGRAM_BOT_TOKEN,
+  });
   await Subs.createIndex({ botId: 1, userId: 1 }, { unique: true });
   await UserSchedulerUsers.createIndex(
     { botId: 1, userId: 1 },
@@ -1741,6 +1748,25 @@ async function main() {
     );
   });
 
+  cb(/^bottoken:(\d+)$/, async (ctx, match) => {
+    const bot = await getOwned(ctx, match[1]);
+    if (!bot || bot.banned || !BOT_TYPES[bot.type]) return;
+    // Konstruktor admini ham birovning botini boshqa tokenga o'tkaza olmaydi.
+    if (bot.ownerId !== ctx.from.id) {
+      return show(ctx, "Tokenni faqat bot egasi almashtira oladi.", kb([back("menu", "🏠 Menyu")]));
+    }
+    states.set(ctx.from.id, { type: "bot_token", botId: bot._id });
+    await show(
+      ctx,
+      `🔑 @${bot.username} uchun yangi API tokenni yuboring.\n\n` +
+        "• Shu botning yangi tokeni bo'lsa, hammasi avvalgidek ishlaydi.\n" +
+        "• Boshqa bot tokeni bo'lsa, sozlamalar, ma'lumotlar va to'lov muddati yangi botga o'tadi, eski bot ishlamay qoladi. " +
+        "Foydalanuvchilar yangi botda /start bosishi, kanal va guruhlarda esa yangi botni admin qilish kerak bo'ladi.\n\n" +
+        "🔒 Token shifrlab saqlanadi, xabaringiz o'chiriladi.\nBekor qilish: /cancel",
+      kb([back(`bot:${bot._id}`, "⬅️ Bekor qilish")]),
+    );
+  });
+
   cb(/^del:(\d+)$/, async (ctx, m) => {
     const b = await getOwned(ctx, m[1]);
     if (!b) return;
@@ -2564,6 +2590,29 @@ async function main() {
             await ctx.reply(...botPanel(doc));
           } catch (e) {
             await ctx.reply("❌ " + e.message + "\nQayta yuboring yoki /cancel.");
+          }
+          break;
+        }
+        case "bot_token": {
+          ctx.loadingText = "Token tekshirilmoqda, bot qayta ishga tushirilmoqda";
+          ctx.api("deleteMessage", {
+            chat_id: ctx.chat.id,
+            message_id: ctx.message.message_id,
+          }).catch((error) => {
+            console.error("Yuborilgan bot tokeni xabarini o'chirib bo'lmadi:", error.message);
+          });
+          try {
+            const { bot, oldUsername, anotherBot } = await tokenManager.change(uid, st.botId, ctx.text.trim());
+            states.delete(uid);
+            await ctx.reply(
+              anotherBot
+                ? `✅ @${oldUsername} o'rniga @${bot.username} ulandi. Ma'lumotlar saqlandi.\n\n` +
+                  "Foydalanuvchilar yangi botda /start bosishi kerak. Bot kanal yoki guruhlarda ishlasa, yangisini u yerda admin qiling."
+                : `✅ @${bot.username} tokeni almashtirildi.`,
+            );
+            await ctx.reply(...botPanel(bot));
+          } catch (error) {
+            await ctx.reply(`❌ ${error.message}\nQayta yuboring yoki /cancel.`);
           }
           break;
         }

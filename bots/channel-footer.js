@@ -98,7 +98,7 @@ function registerChannelFooter(bot, { doc, Settings }) {
 
       const botMember = await ctx.api("getChatMember", {
         chat_id: chat.id,
-        user_id: doc._id,
+        user_id: doc.telegramId || doc._id,
       });
       if (botMember.status !== "administrator" || !botMember.can_edit_messages) {
         throw new Error(

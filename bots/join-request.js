@@ -292,7 +292,7 @@ function registerJoinRequest(bot, { doc, JoinChats, JoinRequests, JoinSettings }
       if (!["channel", "supergroup", "group"].includes(chat.type)) {
         throw new Error("Faqat kanal yoki guruh ulash mumkin.");
       }
-      const member = await bot.api("getChatMember", { chat_id: chat.id, user_id: doc._id });
+      const member = await bot.api("getChatMember", { chat_id: chat.id, user_id: doc.telegramId || doc._id });
       if (member.status !== "administrator") {
         throw new Error(`@${doc.username} bu chatda administrator emas. Avval botni admin qiling.`);
       }

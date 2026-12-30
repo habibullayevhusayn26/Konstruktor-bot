@@ -1528,7 +1528,7 @@ async function setRequiredChannel(bot, Bots, doc, channelInput) {
   }
   const botMember = await bot.api("getChatMember", {
     chat_id: chat.id,
-    user_id: doc._id,
+    user_id: doc.telegramId || doc._id,
   });
   if (botMember.status !== "administrator" && botMember.status !== "creator") {
     throw new Error("Bot tanlangan kanal yoki guruhga to'liq admin huquqi bilan qo'shilishi kerak.");

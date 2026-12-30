@@ -3086,7 +3086,7 @@ function registerAiChat(bot, {
       return null;
     }
     const mentioned = text.search(mentionPattern) !== -1;
-    if (!mentioned && message.reply_to_message?.from?.id !== Number(doc._id)) return null;
+    if (!mentioned && message.reply_to_message?.from?.id !== Number(doc.telegramId || doc._id)) return null;
     return text.replace(mentionPattern, " ").replace(/[ \t]+/g, " ").trim();
   }
 
