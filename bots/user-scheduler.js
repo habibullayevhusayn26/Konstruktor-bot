@@ -40,8 +40,10 @@ const USERBOT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1bet
 const USERBOT_AI_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 const USERBOT_AI_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 const HOUR_MS = 60 * 60 * 1000;
-const AI_BATCH_DELAY_MS = 4_000; // shuncha jimlikdan keyin yig'ilgan xabarlarga bitta javob beriladi
-const AI_BATCH_MAX_WAIT_MS = 20_000;
+const AI_BATCH_DELAY_MS = 1_200; // shuncha jimlikdan keyin yig'ilgan xabarlarga bitta javob beriladi
+const AI_BATCH_MAX_WAIT_MS = 6_000;
+const AI_TEXT_TIMEOUT_MS = 20_000; // Gemini osilib qolsa, keyingi kalitga o'tiladi
+const AI_MEDIA_TIMEOUT_MS = 60_000;
 const AI_PAUSE_OPTIONS = [0, 15, 30, 60, 180]; // daqiqa
 const AI_PAUSE_DEFAULT = 30;
 const LEAD_REPEAT_MS = 30 * 60 * 1000;
@@ -1916,6 +1918,9 @@ function registerUserSchedulerSession(bot, options) {
 
     const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tashkent" }).format(now);
     const errors = [];
+    const body = JSON.stringify(requestBody);
+    const hasMedia = requestBody.contents.some((item) => item.parts.some((part) => part.inlineData));
+    const timeoutMs = hasMedia ? AI_MEDIA_TIMEOUT_MS : AI_TEXT_TIMEOUT_MS;
     for (const key of available) {
       let apiKey;
       try {
@@ -1929,19 +1934,29 @@ function registerUserSchedulerSession(bot, options) {
         continue;
       }
 
-      const response = await fetch(
-        `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
+      let response;
+      let data;
+      try {
+        response = await fetch(
+          `${USERBOT_GEMINI_BASE_URL}/models/${USERBOT_GEMINI_MODEL}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey,
+            },
+            body,
+            signal: AbortSignal.timeout(timeoutMs),
           },
-          body: JSON.stringify(requestBody),
-          signal: AbortSignal.timeout(60_000),
-        },
-      );
-      const data = await response.json().catch(() => null);
+        );
+        data = await response.json().catch((error) => {
+          if (error.name === "TimeoutError" || error.name === "AbortError") throw error;
+          return null;
+        });
+      } catch (error) {
+        errors.push(`Tarmoq xatosi: ${error.message}`);
+        continue;
+      }
       const errorReason = String(data?.error?.message || "");
       const exhausted = response.status === 429 ||
         /RESOURCE_EXHAUSTED|rate limit|quota exceeded/i.test(errorReason);
@@ -1985,22 +2000,31 @@ function registerUserSchedulerSession(bot, options) {
           errors.push(reason);
           continue;
         }
+        if (response.status >= 500) {
+          errors.push(reason);
+          continue;
+        }
         throw new Error(reason);
       }
 
       const tokenCount = Number(data?.usageMetadata?.totalTokenCount) || 0;
-      await AiKeys.updateOne(
-        { _id: key._id, usesDay: { $ne: today } },
-        { $set: { usesDay: today, usesToday: 0, tokensToday: 0 } },
-      );
-      await AiKeys.updateOne({ _id: key._id }, {
-        $set: {
-          tokensDay: today,
-          lastUsedAt: new Date(),
-          cooldownUntil: null,
-          lastError: null,
-        },
-        $inc: { uses: 1, tokens: tokenCount, usesToday: 1, tokensToday: tokenCount },
+      // Hisob-kitob javobni kuttirmaydi.
+      void (async () => {
+        await AiKeys.updateOne(
+          { _id: key._id, usesDay: { $ne: today } },
+          { $set: { usesDay: today, usesToday: 0, tokensToday: 0 } },
+        );
+        await AiKeys.updateOne({ _id: key._id }, {
+          $set: {
+            tokensDay: today,
+            lastUsedAt: new Date(),
+            cooldownUntil: null,
+            lastError: null,
+          },
+          $inc: { uses: 1, tokens: tokenCount, usesToday: 1, tokensToday: tokenCount },
+        });
+      })().catch((error) => {
+        console.error(`User scheduler ${doc._id} kalit statistikasini saqlay olmadi:`, error.message);
       });
       return data;
     }
@@ -2017,6 +2041,12 @@ function registerUserSchedulerSession(bot, options) {
       await client.getDialogs({ limit: 100 });
       return client.getInputEntity(peer);
     }
+  }
+
+  /** Suhbatdosh javob tayyorlanayotganini darhol ko'radi. */
+  async function showTyping(client, peer) {
+    if (typeof client.invoke !== "function") return;
+    await client.invoke(new Api.messages.SetTyping({ peer, action: new Api.SendMessageTypingAction() }));
   }
 
   /** items — bitta suhbatdoshdan ketma-ket kelgan xabarlar: { id, text, media }. */
@@ -2046,7 +2076,14 @@ function registerUserSchedulerSession(bot, options) {
     const kinds = medias.map((media) => media.kind).join(", ");
     // Telefon raqami AI ishlamay qolsa ham egasiga yetib borsin.
     const phones = findPhones(text);
-    if (phones.length) await notifyLead(String(chatId), contact, { phones, summary: "", text });
+    const reportLead = (details) => void notifyLead(String(chatId), contact, { ...details, text }).catch((error) => {
+      console.error(`User scheduler ${doc._id} mijoz haqida xabar berolmadi:`, error.message);
+    });
+    if (phones.length) reportLead({ phones, summary: "" });
+
+    // Manzil AI javobi bilan bir vaqtda aniqlanadi; xatosi yuborish paytida ko'riladi.
+    const replyPeerReady = resolveReplyPeer(client, event.message.peerId || chatId);
+    replyPeerReady.then((peer) => showTyping(client, peer)).catch(() => {});
 
     const user = (await AiUsers.findOne({ _id: conversationId })) || {};
     const history = Array.isArray(user.history) ? user.history.slice(-20) : [];
@@ -2094,10 +2131,10 @@ function registerUserSchedulerSession(bot, options) {
       .filter((part) => typeof part.text === "string" && !part.thought)
       .map((part) => part.text)
       .join(""));
-    if (lead) await notifyLead(String(chatId), contact, { phones: [], summary: lead, text });
+    if (lead) reportLead({ phones: [], summary: lead });
     // Javob tayyorlanguncha akkaunt almashgan, AI o'chirilgan yoki egasi o'zi yozgan bo'lishi mumkin.
     if (!answer || userClient !== client || doc.aiEnabled === false || isAiPaused(String(chatId))) return;
-    const replyPeer = await resolveReplyPeer(client, event.message.peerId || chatId);
+    const replyPeer = await replyPeerReady;
     await sendAsBot(chatId, () => client.sendMessage(replyPeer, { message: answer }));
     stats.add("ai");
     const storedText = kinds ? `[${kinds}] ${text}`.trim() : text;
@@ -2143,7 +2180,8 @@ function registerUserSchedulerSession(bot, options) {
           const chatId = String(peerUserId);
           if (isAiPaused(chatId)) return;
           let sender = event.sender || message.sender || null;
-          if (typeof userClient.getEntity === "function") {
+          // Yuboruvchi hodisaning o'zida kelgan bo'lsa, Telegram'dan qayta so'ralmaydi.
+          if (!sender && typeof userClient.getEntity === "function") {
             try {
               sender = await userClient.getEntity(Number(senderId));
               if (sender?.bot === true) return;

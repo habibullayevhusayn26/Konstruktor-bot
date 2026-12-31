@@ -90,7 +90,7 @@ const withPanelText = (payload) => (payload?.premiumRich
   ? { ...payload, text: payload.rich_message.html.replace(/<\/td><td[^>]*>/g, ": ") }
   : payload);
 
-function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null, username = "ai_bot" } = {}) {
+function setup({ gemini, cloudflare, web, background = false, streaming = false, stickers = null, telegram = null, username = "ai_bot", streamIdleMs } = {}) {
   const bot = new BotConstructor("1:test", { disableLoading: true });
   const calls = [];
   bot.api = async (method, payload) => {
@@ -125,7 +125,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
     return (gemini || (() => jsonResponse(200, {
       candidates: [{ content: { parts: [{ text: "**Salom!** Qanday yordam bera olaman?" }] } }],
       usageMetadata: { totalTokenCount: 12 },
-    })))(key, url);
+    })))(key, url, init);
   };
   const db = { AiKeys: fakeCollection(), AiUsers: fakeCollection(), AiSettings: fakeCollection(), AiPayments: fakeCollection() };
   const controls = registerAiChat(bot, {
@@ -136,6 +136,7 @@ function setup({ gemini, cloudflare, web, background = false, streaming = false,
     fetchImpl,
     background,
     streaming,
+    streamIdleMs,
     publicApiBaseUrl: "https://bots.example",
     createTelegramClient: telegram || undefined,
   });
@@ -1151,6 +1152,23 @@ test("a broken stream removes the partial message and never leaves it hanging", 
   await h.say(USER, "Savol");
   assert.ok(h.calls.some((c) => c.method === "deleteMessage" && c.payload.chat_id === USER));
   assert.match(h.calls.filter((c) => c.method === "sendMessage" && c.payload.chat_id === USER).at(-1).payload.text, /qayta yozing/);
+});
+
+test("a hanging Gemini connection is dropped and asked again with the same key", async () => {
+  let attempts = 0;
+  const h = setup({
+    streaming: true,
+    streamIdleMs: 50,
+    gemini: (_key, _url, init) => ++attempts === 1
+      ? new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)))
+      : sse(["Javob tayyor."]),
+  });
+  await markMenuShown(h);
+  await addKeys(h, GOOD_KEY);
+  await h.say(USER, "Savol");
+  assert.equal(attempts, 2);
+  assert.equal(h.calls.filter((c) => c.payload.chat_id === USER && c.payload.text).at(-1).payload.text, "Javob tayyor.");
+  assert.equal((await h.db.AiKeys.find({}).toArray())[0].cooldownUntil ?? null, null);
 });
 
 test("stickers are sent in warm chats, not too often, and can be turned off", async () => {

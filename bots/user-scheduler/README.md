@@ -22,7 +22,7 @@
 
 ## AI agent
 
-- Ketma-ket kelgan xabarlar yig'iladi va 4 soniya jimlikdan keyin bitta javob beriladi.
+- Ketma-ket kelgan xabarlar yig'iladi va 1,2 soniya jimlikdan keyin bitta javob beriladi.
 - Egasi suhbatga o'zi yozsa, AI shu chatda 30 daqiqa jim turadi. Vaqtni **Akkaunt**
   bo'limida o'zgartirish yoki o'chirish mumkin. Server qayta ishga tushsa, pauza bekor bo'ladi.
 - Suhbatdosh telefon raqami qoldirsa yoki buyurtma bermoqchi bo'lsa, egasiga xabar boradi.

@@ -40,7 +40,7 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
   process.env.TELEGRAM_API_ID = "1";
   process.env.TELEGRAM_API_HASH = "hash";
   const store = createStore(record);
-  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], outgoing: null, incoming: null, nextId: 1000 };
+  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], invoked: [], outgoing: null, incoming: null, nextId: 1000 };
   global.fetch = async (_url, { body }) => {
     ctx.requests.push(JSON.parse(body));
     const result = await answer(ctx.requests.length);
@@ -66,6 +66,7 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
       if (event.incoming) ctx.incoming = handler;
       else ctx.outgoing = handler;
     },
+    async invoke(request) { ctx.invoked.push(request.className); },
     async sendMessage(peer, params) {
       if (ctx.failPeer && String(peer?.entity?.id) === ctx.failPeer) throw new Error("CHAT_WRITE_FORBIDDEN");
       const message = { id: ctx.nextId++ };
@@ -193,6 +194,22 @@ test("bot owner is told about Gemini failures without repeats", async (t) => {
   assert.equal(bot.ownerMessages.length, 1);
   assert.equal(bot.ownerMessages[0].chatId, 500);
   assert.match(bot.ownerMessages[0].text, /internal/);
+});
+
+test("a network or server failure moves on to the next key and typing is shown", async (t) => {
+  const bot = await setup(t, {
+    record: premium,
+    keys: ["a", "b", "c"].map((id) => ({ _id: id, keyEncrypted: id, active: true })),
+    answer: (n) => {
+      if (n === 1) throw new Error("fetch failed");
+      return n === 2 ? { status: 503, message: "overloaded" } : "Javob";
+    },
+  });
+  await bot.write("Salom");
+  await until(() => bot.sent.length === 1, "javob");
+  assert.equal(bot.requests.length, 3);
+  assert.deepEqual(bot.invoked, ["messages.SetTyping"]);
+  assert.equal(bot.ownerMessages.length, 0);
 });
 
 test("business information is edited in the bot and given to AI", async (t) => {

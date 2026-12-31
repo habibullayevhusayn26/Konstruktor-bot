@@ -165,6 +165,9 @@ const CLOUDFLARE_IMAGE_TIMEOUT_MS = 35_000;
 const LIGHT_IMAGE_BYTES = 250 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 const STREAM_TIMEOUT_MS = 120_000;
+// Oqimda shuncha vaqt hech narsa kelmasa, ulanish osilib qolgan: so'rov uzilib, qayta yuboriladi.
+const STREAM_IDLE_MS = 10_000;
+const MEDIA_STREAM_IDLE_MS = 45_000;
 const LIVE_SEARCH_TIMEOUT_MS = 3500;
 const EXCHANGE_CACHE_MS = 10 * 60_000;
 const KEYS_CACHE_MS = 30_000;
@@ -428,26 +431,49 @@ function cleanCandidAnswer(text) {
   return result;
 }
 
-async function geminiRequest(fetchImpl, path, key, { method = "POST", body, onText = null } = {}) {
+async function geminiRequest(fetchImpl, path, key, { method = "POST", body, onText = null, idleMs = STREAM_IDLE_MS } = {}) {
   let response;
+  const idle = new AbortController();
+  let idleTimer = null;
+  const watchIdle = () => {
+    clearTimeout(idleTimer);
+    if (onText) idleTimer = setTimeout(() => idle.abort(new Error("Gemini javobi kechikdi")), idleMs);
+  };
+  const networkError = (error) => Object.assign(
+    new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" }),
+    { stalled: idle.signal.aborted },
+  );
+  const watched = async function* (stream) {
+    for await (const bytes of stream) {
+      watchIdle();
+      yield bytes;
+    }
+  };
+  watchIdle();
   try {
     response = await fetchImpl(`${GEMINI_BASE_URL}/${path}`, {
       method,
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(onText ? STREAM_TIMEOUT_MS : REQUEST_TIMEOUT_MS),
+      signal: onText
+        ? AbortSignal.any([idle.signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
-    throw new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" });
+    clearTimeout(idleTimer);
+    throw networkError(error);
   }
   if (onText && response.ok && response.body) {
     try {
-      return await readGeminiStream(response.body, onText);
+      return await readGeminiStream(watched(response.body), onText);
     } catch (error) {
       if (error instanceof GeminiError) throw error;
-      throw new GeminiError(`Tarmoq xatosi: ${error.message}`, { kind: "retry" });
+      throw networkError(error);
+    } finally {
+      clearTimeout(idleTimer);
     }
   }
+  clearTimeout(idleTimer);
   let data = null;
   try {
     data = await response.json();
@@ -499,6 +525,7 @@ function registerAiChat(bot, {
   background = true,
   // Javob yozilishi bilan ko'rsatib boriladi; testlarda alohida yoqiladi.
   streaming = true,
+  streamIdleMs = STREAM_IDLE_MS,
 }) {
   if (!AiKeys || !AiUsers || !AiSettings) {
     throw new Error("AI Chat bot uchun ma'lumotlar bazasi kolleksiyalari berilmagan.");
@@ -1117,6 +1144,9 @@ function registerAiChat(bot, {
         },
       } : {}),
     };
+    const hasMedia = contents.some((item) => item.parts.some((part) => part.inline_data));
+    const idleMs = hasMedia ? MEDIA_STREAM_IDLE_MS : streamIdleMs;
+    let stallRetried = false;
     let lastError = null;
     const modelCandidates = [GEMINI_MODEL];
     for (const keyDoc of keys.slice(0, MAX_KEY_ATTEMPTS)) {
@@ -1131,12 +1161,18 @@ function registerAiChat(bot, {
       for (const model of modelCandidates) {
         let data;
         try {
-          data = await withRetry(() => geminiRequest(
+          const send = () => geminiRequest(
             fetchImpl,
             `models/${encodeURIComponent(model)}:${onText ? "streamGenerateContent?alt=sse" : "generateContent"}`,
             key,
-            { body, onText },
-          ), [...retryDelays]);
+            { body, onText, idleMs },
+          );
+          data = await withRetry(() => send().catch((error) => {
+            // Osilgan ulanish kalitning aybi emas: bir marta shu zahoti yangidan so'raladi.
+            if (!error.stalled || stallRetried) throw error;
+            stallRetried = true;
+            return send();
+          }), [...retryDelays]);
         } catch (error) {
           if (!(error instanceof GeminiError)) throw error;
           lastError = error;
@@ -1423,7 +1459,8 @@ function registerAiChat(bot, {
         : CODE_REQUEST_PATTERN.test(text || "") ? CANDID_CODE_TEMPERATURE : CANDID_TEMPERATURE;
       let result;
       // Guruhda xabarni tez-tez tahrirlash cheklangan, javob tayyor holda yuboriladi.
-      const onText = () => (streaming && !inGroup && !withMenu ? live.update : null);
+      // Oqim baribir ishlatiladi: osilib qolgan ulanish shunda tez seziladi.
+      const onText = () => (!streaming ? null : inGroup || withMenu ? () => {} : live.update);
       try {
         const withMemory = includeMemory && !inGroup;
         const memories = withMemory && Array.isArray(user.memory)
