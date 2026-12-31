@@ -286,6 +286,26 @@ function escapeHtml(value) {
   })[character]);
 }
 
+/** Matnning qisqa HTML ko'rinishi: premium emojilar saqlanadi, o'rtasidan kesilmaydi. */
+function shortHtml(text, entities, limit) {
+  const emojis = (Array.isArray(entities) ? entities : [])
+    .filter((entity) => entity?.type === "custom_emoji" && /^\d+$/.test(String(entity.custom_emoji_id)))
+    .sort((left, right) => left.offset - right.offset);
+  let end = text.length > limit ? limit : text.length;
+  const cut = emojis.find((entity) => entity.offset < end && entity.offset + entity.length > end);
+  if (cut) end = cut.offset;
+  else if (/[\uD800-\uDBFF]/.test(text[end - 1] || "")) end -= 1;
+  const plain = (from, to) => escapeHtml(text.slice(from, to).replace(/\s+/g, " "));
+  let html = "";
+  let position = 0;
+  for (const { offset, length, custom_emoji_id: id } of emojis) {
+    if (offset < position || offset + length > end) continue;
+    html += `${plain(position, offset)}<tg-emoji emoji-id="${id}">${plain(offset, offset + length)}</tg-emoji>`;
+    position = offset + length;
+  }
+  return `${html}${plain(position, end)}${end < text.length ? "…" : ""}`.trim();
+}
+
 function formatTargetFailure(target, error) {
   const title = String(target.title || target.peerId || "Noma'lum chat")
     .replace(/\s+/g, " ")
@@ -508,10 +528,11 @@ function registerUserSchedulerSession(bot, options) {
     ];
   }
 
+  /** Variantning ro'yxatdagi HTML ko'rinishi. */
   function describeVariant({ message, messageRef }) {
-    const text = String(messageRef?.text || message || "").replace(/\s+/g, " ").trim();
+    const text = shortHtml(String(messageRef?.text || message || ""), messageRef?.entities, 60);
     const kind = messageRef?.description || "matn";
-    return [kind === "matn" && text ? "" : `[${kind}]`, text.length > 60 ? `${text.slice(0, 60)}…` : text].filter(Boolean).join(" ");
+    return [kind === "matn" && text ? "" : `[${kind}]`, text].filter(Boolean).join(" ");
   }
 
   const timingText = (schedule) => hasSendTimes(schedule.sendTimes)
@@ -747,7 +768,7 @@ function registerUserSchedulerSession(bot, options) {
       `🔁 <b>MATN VARIANTLARI</b>\n🗂 ${escapeHtml(scheduleName())}\n\n` +
         "Har yuborishda navbatdagi variant chiqadi: bir xil post takrorlanavermaydi.\n\n" +
         (messages.length
-          ? messages.map((item, index) => `${index + 1}. ${escapeHtml(describeVariant(item))}`).join("\n")
+          ? messages.map((item, index) => `${index + 1}. ${describeVariant(item)}`).join("\n")
           : "Hali xabar qo'shilmagan."),
       {
         parse_mode: "HTML",
@@ -4110,10 +4131,15 @@ function registerUserSchedulerSession(bot, options) {
       const preview = personalText.length > 300
         ? `${personalText.slice(0, 300)}…`
         : personalText;
+      const heading = `📨 XABAR KO'RINISHI\n\nQabul qiluvchilar: ${peerIds.length} ta shaxsiy chat\n\n`;
+      // Formatlash va premium emojilar ko'rinishda ham yuboriladigan xabardagidek chiqadi.
+      const previewEntities = (Array.isArray(message.entities) ? message.entities : [])
+        .filter((entity) => entity.offset + entity.length <= Math.min(personalText.length, 300))
+        .map((entity) => ({ ...entity, offset: entity.offset + heading.length }));
       await ctx.reply(
-        `📨 XABAR KO'RINISHI\n\nQabul qiluvchilar: ${peerIds.length} ta shaxsiy chat` +
-          `\n\n${preview}\n\nBitta xabar har bir tanlangan chatga ketma-ket yuboriladi.`,
+        `${heading}${preview}\n\nBitta xabar har bir tanlangan chatga ketma-ket yuboriladi.`,
         {
+          ...(previewEntities.length ? { entities: previewEntities } : {}),
           reply_markup: {
             inline_keyboard: [
               [{ text: "✅ Tasdiqlash va yuborish", callback_data: "userbot:personal-send", style: "success" }],

@@ -491,3 +491,18 @@ test("message variants are added in a row, sent in turn and can be removed", asy
   await bot.click(`userbot:variant-remove:${saved().variants[0].messageIds[0]}`);
   assert.equal(saved().variants.length, 0);
 });
+
+test("premium emojis stay premium in the variants list and are never cut in half", async (t) => {
+  const text = "👆 a<b " + "x".repeat(52) + "👍 oxiri"; // 👍 60-belgida turadi
+  const emoji = (offset, id) => ({ type: "custom_emoji", offset, length: 2, custom_emoji_id: id });
+  const bot = await setup(t, {
+    record: { ...premium, userSchedule: mainSchedule({
+      message: "",
+      messageRef: { messageIds: [5], forwarded: false, description: "matn", text, entities: [emoji(0, "111"), emoji(59, "222")] },
+    }) },
+  });
+  assert.equal(text.indexOf("👍"), 59);
+  await bot.click("userbot:variants");
+  const shown = bot.replies.at(-1).text;
+  assert.ok(shown.endsWith(`1. <tg-emoji emoji-id="111">👆</tg-emoji> a&lt;b ${"x".repeat(52)}…`), shown);
+});
