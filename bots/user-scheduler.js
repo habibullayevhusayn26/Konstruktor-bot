@@ -1197,7 +1197,7 @@ function registerUserSchedulerSession(bot, options) {
     await ctx.reply(
       `👤 SHAXSIY XABAR\n\n` +
         `Bir xabarni tanlangan chatlarga yoki barcha shaxsiy chatlarga yuborishingiz mumkin. Yuborishdan oldin xabar va qabul qiluvchilar soni tasdiqlanadi.` +
-        (personalExcluded().size ? `\n\n🚫 Istisno: ${personalExcluded().size} ta chat. «Barcha shaxsiy chatlarga» yuborishda ularga xabar bormaydi.` : ""),
+        (personalExcluded().size ? `\n\n🚫 Istisno: ${personalExcluded().size} kishi. «Barcha shaxsiy chatlarga» yuborishda ularga xabar bormaydi.` : ""),
       {
         reply_markup: {
           inline_keyboard: [
@@ -1323,6 +1323,27 @@ function registerUserSchedulerSession(bot, options) {
     );
   }
 
+  /** Akkaunt kontaktlari, yozishmasi yo'qlari ham. O'qib bo'lmasa, tanlash oynasi chatlar bilan ishlayveradi. */
+  async function personalContacts() {
+    try {
+      const response = await userClient.invoke(new Api.contacts.GetContacts({ hash: BigInt(0) }));
+      const ownId = String(doc.userAccount?.id || ownerId);
+      const contacts = [];
+      for (const entity of Array.isArray(response?.users) ? response.users : []) {
+        if (entity?.className !== "User" || entity.bot || entity.deleted || String(entity.id) === ownId) continue;
+        contacts.push({
+          peerId: String(await userClient.getPeerId(entity, true)),
+          title: [entity.firstName, entity.lastName].filter(Boolean).join(" ") ||
+            (entity.username ? `@${entity.username}` : `Telegram ID ${entity.id}`),
+        });
+      }
+      return contacts.sort((left, right) => left.title.localeCompare(right.title));
+    } catch (error) {
+      console.error(`User scheduler ${doc._id} kontaktlarni o'qiy olmadi:`, error?.errorMessage || error.message);
+      return [];
+    }
+  }
+
   async function savePersonalExclusions(peerIds, targets) {
     const result = await Bots.updateOne({ _id: doc._id, ownerId }, { $set: { personalExcluded: peerIds } });
     if (result?.matchedCount !== 1) throw httpError("Istisnolarni saqlab bo'lmadi.", 500);
@@ -1337,7 +1358,7 @@ function registerUserSchedulerSession(bot, options) {
     }
     if (mode?.type === "personal-message" && mode.all) inputModes.delete(ownerId);
     await reply(
-      `🚫 Istisno: ${peerIds.length} ta chat.\n«Barcha shaxsiy chatlarga» yuborilsa, xabar ${included.length} ta chatga boradi.`,
+      `🚫 Istisno: ${peerIds.length} kishi.\n«Barcha shaxsiy chatlarga» yuborilsa, xabar ${included.length} ta chatga boradi.`,
       { reply_markup: { inline_keyboard: [[{ text: "✉️ Shaxsiydan xabar", callback_data: "userbot:personal", style: "primary" }]] } },
     );
   }
@@ -3536,6 +3557,7 @@ function registerUserSchedulerSession(bot, options) {
           targets: targets.map(({ peerId, title }) => ({ peerId, title })),
           selectedPeerIds: [...selectedPersonalPeerIds],
           excludedPeerIds: [...personalExcluded()],
+          ...(body.contacts === true ? { contacts: await personalContacts() } : {}),
         };
       }
       if (action === "exclude-private-chats") {
@@ -3546,8 +3568,13 @@ function registerUserSchedulerSession(bot, options) {
         ) {
           throw httpError("Istisnolar ro'yxati noto'g'ri.", 400);
         }
-        const chosen = new Set(body.peerIds);
-        const excluded = targets.map((target) => target.peerId).filter((peerId) => chosen.has(peerId));
+        // Avval saqlanganlari kontaktlar vaqtincha o'qilmasa ham yo'qolmaydi.
+        const known = new Set([
+          ...targets.map((target) => target.peerId),
+          ...(await personalContacts()).map((contact) => contact.peerId),
+          ...personalExcluded(),
+        ]);
+        const excluded = [...new Set(body.peerIds)].filter((peerId) => known.has(peerId));
         await savePersonalExclusions(excluded, targets);
         return { excludedCount: excluded.length };
       }

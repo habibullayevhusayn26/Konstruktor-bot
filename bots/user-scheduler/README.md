@@ -17,7 +17,8 @@
   qiluvchilar rejalashtirilgan paytdagi ro'yxat bo'yicha olinadi. Xabar Telegram'ning native
   copy/forward amali bilan o'zgarmasdan ketadi; buning uchun u ulangan akkauntning o'zidan
   botga yuborilishi va yuborilguncha chatdan o'chirilmasligi kerak (oddiy matn bundan mustasno).
-  **Istisnolar** ro'yxatidagi chatlarga «Barcha shaxsiy chatlarga» yuborishda xabar bormaydi.
+  **Istisnolar** ro'yxatidagi chatlarga «Barcha shaxsiy chatlarga» yuborishda xabar bormaydi;
+  ular shaxsiy chatlar yoki akkaunt kontaktlari orasidan tanlanadi.
 - **Biznes ma'lumotlari** — AI agent mijozlarga javobda tayanadigan narx, manzil,
   ish vaqti, aloqa va savol-javoblar
 - **Statistika** — bugungi, 7 kunlik va jami yuborishlar, AI javoblari, mijozlar

@@ -54,7 +54,7 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
   process.env.TELEGRAM_API_ID = "1";
   process.env.TELEGRAM_API_HASH = "hash";
   const store = createStore(record);
-  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], invoked: [], source: [], apiCalls: [], outgoing: null, incoming: null, nextId: 1000 };
+  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], invoked: [], source: [], contacts: [], apiCalls: [], outgoing: null, incoming: null, nextId: 1000 };
   global.fetch = async (_url, { body }) => {
     ctx.requests.push(JSON.parse(body));
     const result = await answer(ctx.requests.length);
@@ -93,7 +93,13 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
         return { id: ctx.nextId++ };
       });
     },
-    async invoke(request) { ctx.invoked.push(request.className); },
+    async invoke(request) {
+      if (request.className === "contacts.GetContacts") {
+        if (ctx.contacts instanceof Error) throw ctx.contacts;
+        return { users: ctx.contacts };
+      }
+      ctx.invoked.push(request.className);
+    },
     async sendMessage(peer, params) {
       if (ctx.failPeer && String(peer?.entity?.id) === ctx.failPeer) throw new Error("CHAT_WRITE_FORBIDDEN");
       const message = { id: ctx.nextId++ };
@@ -659,4 +665,26 @@ test("excluded chats are skipped when sending to everyone, also in scheduled mes
   assert.deepEqual(deliveries(bot)[1], [99, "Salom"]);
   await bot.runtime.handleApiRequest("exclude-private-chats", { initData, peerIds: [] });
   assert.deepEqual(bot.store.record.personalExcluded, []);
+});
+
+test("contacts without a chat can be excluded and survive a failed contacts request", async (t) => {
+  const bot = await setup(t, { record: premium, dialogs: people });
+  const initData = initDataFor(USER);
+  const api = (action, body) => bot.runtime.handleApiRequest(action, { initData, ...body });
+  bot.contacts = [
+    { id: 501, className: "User", firstName: "Vali" },
+    { id: 99, className: "User", firstName: "Anvar" },
+    { id: 502, className: "User", firstName: "Bot", bot: true },
+    { id: USER, className: "User", firstName: "O'zim" },
+  ];
+  assert.equal((await api("private-chats")).contacts, undefined);
+  assert.deepEqual((await api("private-chats", { contacts: true })).contacts, [
+    { peerId: "99", title: "Anvar" }, { peerId: "501", title: "Vali" },
+  ]);
+  assert.deepEqual(await api("exclude-private-chats", { peerIds: ["99", "501", "502"] }), { excludedCount: 2 });
+  assert.match(bot.replies.at(-1).text, /2 kishi[\s\S]*1 ta chatga/);
+  bot.contacts = new Error("FLOOD");
+  assert.deepEqual((await api("private-chats", { contacts: true })).contacts, []);
+  await api("exclude-private-chats", { peerIds: ["501"] });
+  assert.deepEqual(bot.store.record.personalExcluded, ["501"]);
 });

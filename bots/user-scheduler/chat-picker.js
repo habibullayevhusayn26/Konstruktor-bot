@@ -10,7 +10,8 @@
   const excluding = new URLSearchParams(window.location.search).get("mode") === "exclude";
   const saveLabel = excluding ? "Istisnolarni saqlash" : "Tanlovni saqlash";
   let loaded = false;
-  let targets = [];
+  let targets = []; // ochiq bo'limdagi ro'yxat
+  let sources = { chats: [], contacts: [] };
 
   function setStatus(message, type = "") {
     const status = $("status");
@@ -27,6 +28,7 @@
   if (excluding) {
     document.title = "Istisnolarni tanlash";
     $("title").textContent = "Kimga yuborilmasin?";
+    $("tabs").hidden = false;
   }
   $("saveBtn").textContent = saveLabel;
 
@@ -59,6 +61,14 @@
     return result;
   }
 
+  /** Belgilar ikkala bo'lim uchun umumiy: bo'lim almashsa ham saqlanib qoladi. */
+  function openTab(name) {
+    targets = sources[name];
+    $("tabChats").setAttribute("aria-pressed", String(name === "chats"));
+    $("tabContacts").setAttribute("aria-pressed", String(name === "contacts"));
+    render();
+  }
+
   function visibleTargets() {
     const query = $("search").value.trim().toLocaleLowerCase();
     return targets.filter((target) => target.title.toLocaleLowerCase().includes(query));
@@ -72,7 +82,7 @@
   function updateSummary() {
     const visible = visibleTargets().length;
     $("summary").textContent =
-      `${targets.length} ta shaxsiy chat · ${selected.size} ta ${excluding ? "istisno" : "tanlandi"}` +
+      `${targets.length} ta ${targets === sources.contacts ? "kontakt" : "shaxsiy chat"} · ${selected.size} ta ${excluding ? "istisno" : "tanlandi"}` +
       (visible !== targets.length ? ` · ${visible} ta topildi` : "");
     $("saveBtn").disabled = !canSave();
     $("saveBtn").textContent = selected.size ? `${saveLabel} (${selected.size})` : saveLabel;
@@ -84,7 +94,9 @@
     if (!visible.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = targets.length ? "Qidiruv bo‘yicha chat topilmadi." : "Shaxsiy chatlar topilmadi.";
+      empty.textContent = targets.length
+        ? "Qidiruv bo‘yicha hech kim topilmadi."
+        : targets === sources.contacts ? "Kontaktlar topilmadi." : "Shaxsiy chatlar topilmadi.";
       list.appendChild(empty);
       updateSummary();
       return;
@@ -117,6 +129,8 @@
   }
 
   $("search").addEventListener("input", render);
+  $("tabChats").addEventListener("click", () => openTab("chats"));
+  $("tabContacts").addEventListener("click", () => openTab("contacts"));
   $("selectVisible").addEventListener("click", () => {
     visibleTargets().forEach((target) => selected.add(target.peerId));
     render();
@@ -153,13 +167,16 @@
     setStatus("Chatlar yuklanmoqda…");
     $("saveBtn").disabled = true;
     try {
-      const result = await request("private-chats");
-      targets = Array.isArray(result.targets) ? result.targets : [];
+      const result = await request("private-chats", { contacts: excluding });
+      sources = {
+        chats: Array.isArray(result.targets) ? result.targets : [],
+        contacts: Array.isArray(result.contacts) ? result.contacts : [],
+      };
       const initial = excluding ? result.excludedPeerIds : result.selectedPeerIds;
       (Array.isArray(initial) ? initial : []).forEach((peerId) => selected.add(peerId));
       loaded = true;
       setStatus("");
-      render();
+      openTab("chats");
     } catch (error) {
       $("summary").textContent = "";
       list.replaceChildren();

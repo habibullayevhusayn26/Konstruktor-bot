@@ -29,6 +29,10 @@
     .search span { color: var(--muted); font-size: 18px; }
     .search input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
     .search input::placeholder { color: var(--muted); }
+    .tabs { display: flex; gap: 6px; margin-bottom: 12px; padding: 4px; border: 1px solid var(--line); border-radius: 14px; background: var(--field); }
+    .tabs[hidden] { display: none; }
+    .tab { flex: 1; min-height: 40px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font: inherit; font-weight: 600; }
+    .tab[aria-pressed="true"] { background: var(--accent); color: #fff; }
     .toolbar { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
     .small-btn { border: 0; padding: 8px 10px; border-radius: 10px; background: transparent; color: var(--accent); font: inherit; font-size: 13px; font-weight: 600; }
     #chatList { display: grid; gap: 8px; }
@@ -51,6 +55,10 @@
   <main>
     <h1 id="title">Shaxsiy chatlarni tanlang</h1>
     <p class="hint" id="summary">Chatlar yuklanmoqda…</p>
+    <div class="tabs" id="tabs" hidden>
+      <button class="tab" id="tabChats" type="button" aria-pressed="true">💬 Chatlar</button>
+      <button class="tab" id="tabContacts" type="button" aria-pressed="false">👥 Kontaktlarim</button>
+    </div>
     <label class="search">
       <span aria-hidden="true">⌕</span>
       <input id="search" type="search" autocomplete="off" placeholder="Chatdan qidirish" aria-label="Shaxsiy chatlardan qidirish">
