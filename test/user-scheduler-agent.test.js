@@ -7,6 +7,10 @@ const { registerUserScheduler } = require("../bots/user-scheduler");
 const { buildBusinessPrompt, extractLead, findPhones } = require("../bots/user-scheduler/ai-agent");
 const { createStats } = require("../bots/user-scheduler/stats");
 
+const {
+  isAiWorkingTime, minGapSeconds, nextSendAt, normalizeSendTimes, parseHoursRange,
+} = require("../bots/user-scheduler/time-rules");
+
 const USER = 77;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(condition, label = "shart") {
@@ -354,4 +358,136 @@ test("statistics are saved in batches and old days are dropped", async () => {
   assert.equal(saves[0].total.sent, 5);
   assert.equal(Object.keys(saves[0].days).length, 30);
   assert.equal(stats.summary().today.sent, 5);
+});
+
+const tashkent = (value) => Date.parse(`${value}:00+05:00`);
+
+test("AI working hours cover days off and shifts past midnight", () => {
+  const office = { mode: "outside", from: "09:00", to: "18:00", days: [1, 2, 3, 4, 5] };
+  assert.equal(isAiWorkingTime(office, tashkent("2026-12-28T10:00")), false, "dushanba, ish payti");
+  assert.equal(isAiWorkingTime(office, tashkent("2026-12-28T18:00")), true);
+  assert.equal(isAiWorkingTime(office, tashkent("2026-12-27T10:00")), true, "yakshanba");
+  const night = { mode: "inside", from: "20:00", to: "02:00", days: [7] };
+  assert.equal(isAiWorkingTime(night, tashkent("2026-12-28T01:00")), true, "yakshanbadan boshlangan");
+  assert.equal(isAiWorkingTime(night, tashkent("2026-12-29T01:00")), false);
+  assert.equal(isAiWorkingTime(null), true);
+  assert.deepEqual(parseHoursRange("9:00 - 18.30"), { from: "09:00", to: "18:30" });
+  assert.throws(() => parseHoursRange("25:00-18:00"));
+});
+
+test("exact send times are validated and the next one is found", () => {
+  const now = tashkent("2026-12-28T09:00"); // dushanba
+  const times = normalizeSendTimes({ weekly: [{ days: [5, 1], time: "9:00" }], dates: ["2026-12-29 15:00"] }, now);
+  assert.equal(nextSendAt(times, now).getTime(), tashkent("2026-12-29T15:00"));
+  assert.equal(nextSendAt(times, tashkent("2026-12-29T15:00")).getTime(), tashkent("2027-01-01T09:00"));
+  assert.equal(nextSendAt({ weekly: times.weekly, dates: [] }, tashkent("2027-01-01T09:00")).getTime(), tashkent("2027-01-04T09:00"));
+  assert.equal(normalizeSendTimes({ dates: ["2026-12-27 15:00"] }, now), null, "o'tgan sana");
+  assert.equal(normalizeSendTimes({ dates: ["2027-02-31 15:00"] }, now), null);
+  assert.equal(normalizeSendTimes({ weekly: [{ days: [1], time: "24:10" }] }, now), null);
+  const gap = (weekly, dates) => minGapSeconds(normalizeSendTimes({ weekly, dates }, now), now);
+  assert.equal(gap([{ days: [7], time: "23:58" }, { days: [1], time: "00:03" }]), 300);
+  assert.equal(gap([{ days: [2], time: "15:05" }], ["2026-12-29 15:00"]), 300);
+  assert.equal(gap([{ days: [1], time: "09:00" }]), Infinity);
+});
+
+test("AI stays silent outside the chosen hours", async (t) => {
+  const bot = await setup(t, { record: premium });
+  await bot.click("userbot:ai-hours-mode:outside");
+  const now = new Date(Date.now() + 5 * 60 * 60_000);
+  const at = (hours) => new Date(now.getTime() + hours * 60 * 60_000).toISOString().slice(11, 16);
+  await bot.click("userbot:ai-hours-edit");
+  await bot.text(`${at(-2)}-${at(2)}`); // hozir ish vaqti
+  assert.equal(bot.store.record.aiHours.from, at(-2));
+  await bot.write("Salom");
+  await wait(80);
+  assert.equal(bot.requests.length, 0);
+  await bot.click("userbot:ai-hours-mode:inside");
+  await bot.write("Salom");
+  await until(() => bot.sent.length === 1, "javob");
+});
+
+const mainSchedule = (extra = {}) => ({
+  message: "Reklama", intervalSeconds: 600, chatIds: ["-1001"], chatTitles: {}, enabled: false, nextRunAt: null, ...extra,
+});
+
+test("the user explains send times in words and AI turns them into a running schedule", async (t) => {
+  const answers = [
+    '{"action":"ask","text":"Soat nechada?"}',
+    '```json\n{"action":"times","schedule":0,"weekly":[{"days":[1,5],"time":"18:00"}]}\n```',
+    '{"action":"stop","schedule":0}',
+    '{"action":"none"}',
+    '{"action":"times","schedule":0,"weekly":[{"days":[1],"time":"26:00"}]}',
+  ];
+  const bot = await setup(t, { record: { ...premium, userSchedule: mainSchedule() }, answer: (n) => answers[n - 1] });
+  await bot.text("dushanba va juma yubor");
+  assert.equal(bot.replies.at(-1).text, "Soat nechada?");
+  await bot.text("kechki 6 da");
+  assert.equal(bot.requests[1].contents.length, 3, "oldingi savol esda");
+  const saved = () => bot.store.record.userSchedule;
+  assert.deepEqual(saved().sendTimes, { weekly: [{ time: "18:00", days: [1, 5] }], dates: [] });
+  assert.equal(saved().enabled, true);
+  assert.ok(new Date(saved().nextRunAt) > new Date());
+  assert.match(bot.replies.at(-1).text, /Du, Ju 18:00/);
+  assert.equal(bot.sent.length, 0, "darhol yuborilmaydi");
+  await bot.text("to'xtat");
+  assert.equal(saved().enabled, false);
+  await bot.text("bugun havo qanday?");
+  assert.match(bot.replies.at(-1).text, /Post vaqtini yozsangiz/);
+  await bot.text("dushanba 26 da");
+  assert.match(bot.replies.at(-1).text, /aniq tushunmadim/);
+  assert.equal(saved().sendTimes.weekly[0].time, "18:00", "noto'g'ri javob saqlanmaydi");
+  await bot.text("123456");
+  assert.equal(bot.requests.length, 5, "kod AI'ga yuborilmaydi");
+});
+
+test("send times without a chosen chat are saved but not started; free plan keeps a 10 minute gap", async (t) => {
+  const answers = [
+    '{"action":"times","weekly":[{"days":[1],"time":"18:00"}]}',
+    '{"action":"times","weekly":[{"days":[1],"time":"18:00"},{"days":[1],"time":"18:05"}]}',
+  ];
+  const bot = await setup(t, { record: { userSchedule: mainSchedule({ chatIds: [] }) }, answer: (n) => answers[n - 1] });
+  await bot.text("dushanba 18:00 da");
+  assert.match(bot.replies.at(-1).text, /Hali ishga tushmadi: Kamida bitta guruh/);
+  assert.equal(bot.store.record.userSchedule.enabled, false);
+  await bot.text("18:05 da ham");
+  assert.match(bot.replies.at(-1).text, /kamida 10 daqiqa/);
+  assert.equal(bot.store.record.userSchedule.sendTimes.weekly.length, 1);
+});
+
+test("a one-time post is sent once, a badly delayed one is skipped", async (t) => {
+  const due = (ms) => {
+    const date = new Date(Date.now() - ms).toISOString();
+    return mainSchedule({ enabled: true, nextRunAt: date, sendTimes: { weekly: [], dates: [date] } });
+  };
+  const bot = await setup(t, {
+    record: { ...premium, userSchedule: due(1000), extraSchedules: { s1: { ...due(2 * 60 * 60_000), message: "Kechikkan" } } },
+  });
+  await until(() => bot.store.record.extraSchedules.s1.enabled === false, "kechikkan jadval");
+  await until(() => bot.store.record.userSchedule.enabled === false, "tugagan jadval");
+  assert.deepEqual(bot.sent.map((item) => item.text), ["Reklama"]);
+  assert.ok(bot.replies.some((item) => /yuborilmadi: bot o'sha payt/.test(item.text)));
+});
+
+test("message variants are added in a row, sent in turn and can be removed", async (t) => {
+  const bot = await setup(t, { record: { ...premium, userSchedule: mainSchedule() } });
+  const saved = () => bot.store.record.userSchedule;
+  await bot.click("userbot:variant-add");
+  await bot.text("Ikkinchi matn");
+  await bot.text("Uchinchi matn");
+  await bot.click("userbot:variants");
+  assert.equal(saved().variants.length, 2);
+  assert.match(bot.replies.at(-1).text, /1\. Reklama\n2\. Ikkinchi matn\n3\. Uchinchi matn/);
+  assert.equal(bot.requests.length, 0);
+  for (let round = 1; round <= 4; round++) {
+    await bot.click("userbot:activate");
+    await until(() => bot.sent.length === round && saved().lastResult && saved().variantIndex === round % 3, `${round}-yuborish`);
+    await bot.click("userbot:stop");
+    await wait(20);
+  }
+  assert.deepEqual(bot.sent.map((item) => item.text), ["Reklama", "Ikkinchi matn", "Uchinchi matn", "Reklama"]);
+  await bot.click("userbot:variant-remove:0");
+  assert.equal(saved().messageRef.text, "Ikkinchi matn");
+  assert.equal(saved().variants.length, 1);
+  await bot.click(`userbot:variant-remove:${saved().variants[0].messageIds[0]}`);
+  assert.equal(saved().variants.length, 0);
 });

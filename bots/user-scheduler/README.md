@@ -25,6 +25,8 @@
 - Ketma-ket kelgan xabarlar yig'iladi va 1,2 soniya jimlikdan keyin bitta javob beriladi.
 - Egasi suhbatga o'zi yozsa, AI shu chatda 30 daqiqa jim turadi. Vaqtni **Akkaunt**
   bo'limida o'zgartirish yoki o'chirish mumkin. Server qayta ishga tushsa, pauza bekor bo'ladi.
+- **Akkaunt → AI ish vaqti**: AI doim, faqat ish vaqtidan tashqari yoki faqat ish vaqtida
+  javob beradi. Ish kunlari va soatlari Toshkent vaqti bo'yicha tanlanadi.
 - Suhbatdosh telefon raqami qoldirsa yoki buyurtma bermoqchi bo'lsa, egasiga xabar boradi.
 - Sinov yoki Premium tugaganda foydalanuvchiga bir marta xabar yuboriladi. Gemini
   kalitlari ishlamay qolsa, bot egasiga xabar boradi (bir sabab uchun soatiga bir marta).
@@ -35,6 +37,20 @@
 **Auto xabar → Jadvallar** bo'limida Premium foydalanuvchi 10 tagacha jadval yaratadi.
 Har birining o'z xabari, chatlari va intervali bor. Bepul tarifda 1 ta jadval ishlaydi;
 Premium tugasa, qo'shimcha jadvallar to'xtatiladi, lekin o'chirilmaydi.
+
+## Aniq vaqtda yuborish
+
+Foydalanuvchi vaqtni bot chatiga oddiy gap bilan yozadi, tugma kerak emas: «har kuni
+09:00 da yubor», «dushanba va juma kechki 6 da», «ertaga 15:00 da bir marta», «to'xtat».
+AI uni jadvalga aylantiradi, bot natijani ko'rsatadi va jadvalni ishga tushiradi (xabar yoki
+chat tanlanmagan bo'lsa, nima yetishmayotganini aytadi). Vaqt Toshkent bo'yicha. Bot
+belgilangan vaqtda ishlamay, 1 soatdan ko'p kechiksa, o'sha post yuborilmaydi va egasiga
+xabar boradi. **Interval** tugmasi orqali interval kiritilsa, aniq vaqtlar bekor bo'ladi.
+
+## Matn variantlari
+
+**Auto xabar → Matn variantlari** bo'limida bitta jadvalga 10 tagacha xabar qo'shiladi.
+Har yuborishda navbatdagi variant barcha chatlarga ketadi.
 
 ## Akkaunt va xabar yuborish
 

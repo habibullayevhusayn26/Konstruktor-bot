@@ -16,6 +16,23 @@ const {
   findPhones,
 } = require("./user-scheduler/ai-agent");
 const { createStats, tashkentDay } = require("./user-scheduler/stats");
+const {
+  AI_HOURS_MODES,
+  ALL_DAYS,
+  DAY_NAMES,
+  buildSendTimesPrompt,
+  formatDays,
+  formatMoment,
+  formatSendTimes,
+  getAiHours,
+  hasSendTimes,
+  isAiWorkingTime,
+  minGapSeconds,
+  nextSendAt,
+  normalizeSendTimes,
+  parseHoursRange,
+  parseSendTimesAnswer,
+} = require("./user-scheduler/time-rules");
 
 const MIN_INTERVAL_SECONDS = 10;
 const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
@@ -50,10 +67,18 @@ const LEAD_REPEAT_MS = 30 * 60 * 1000;
 const MAIN_SCHEDULE = "main";
 const MAX_SCHEDULES = 10;
 const SCHEDULE_NAME_MAX = 30;
+const MAX_VARIANTS = 10;
+const FREE_MIN_GAP_SECONDS = 600;
+const LATE_SEND_MS = 60 * 60_000; // aniq vaqtdan shuncha kechikkan post yuborilmaydi
+const TIME_TALK_TTL_MS = 10 * 60_000;
+const TIME_TALK_MAX_CHARS = 500;
+const TIME_TALK_PER_DAY = 50;
+const TIME_EXAMPLES = "«har kuni 09:00 da yubor», «dushanba va juma kechki 6 da», «ertaga 15:00 da bir marta»";
 // Bu amallar tugmasida jadval ID'si bo'ladi; ID yo'q bo'lsa, asosiy jadval.
 const SCHEDULE_ACTIONS = new Set([
   "auto", "chats", "message", "interval", "schedule", "preview", "activate", "stop",
   "chat-remove", "sched-rename", "sched-delete", "sched-delete-ok",
+  "variants", "variant-add", "variant-remove",
 ]);
 
 function formatTashkentDateTime(date = new Date()) {
@@ -419,6 +444,7 @@ function registerUserSchedulerSession(bot, options) {
   const ownMessageIds = new Set(); // bot yuborgan, egasi yozmagan xabarlar
   const leadNotices = new Map();
   let aiAccessTimer = null;
+  let timeTalk = { at: 0, turns: [], day: "", count: 0, busy: false };
   const stats = createStats(doc.userStats, (userStats) =>
     Bots.updateOne({ _id: doc._id, ownerId }, { $set: { userStats } }));
 
@@ -473,6 +499,42 @@ function registerUserSchedulerSession(bot, options) {
     return schedule;
   }
 
+  /** Jadvalning barcha matnlari: asosiy xabar va variantlar. Ular navbat bilan yuboriladi. */
+  function scheduleMessages(schedule) {
+    const { message, messageRef, variants } = schedule;
+    return [
+      ...(hasScheduleMessage(schedule) ? [{ message, messageRef }] : []),
+      ...(Array.isArray(variants) ? variants : []).filter(isValidMessageRef).map((ref) => ({ message: "", messageRef: ref })),
+    ];
+  }
+
+  function describeVariant({ message, messageRef }) {
+    const text = String(messageRef?.text || message || "").replace(/\s+/g, " ").trim();
+    const kind = messageRef?.description || "matn";
+    return [kind === "matn" && text ? "" : `[${kind}]`, text.length > 60 ? `${text.slice(0, 60)}…` : text].filter(Boolean).join(" ");
+  }
+
+  const timingText = (schedule) => hasSendTimes(schedule.sendTimes)
+    ? formatSendTimes(schedule.sendTimes)
+    : formatInterval(Number(schedule.intervalSeconds) || MIN_INTERVAL_SECONDS);
+  const timingLabel = (schedule) => (hasSendTimes(schedule.sendTimes) ? "Vaqti" : "Interval");
+
+  /** Vaqt sozlamasidagi xato matni; hammasi joyida bo'lsa bo'sh. */
+  function timingProblem(schedule) {
+    const minimum = doc.premium ? MIN_INTERVAL_SECONDS : FREE_MIN_GAP_SECONDS;
+    if (hasSendTimes(schedule.sendTimes)) {
+      if (!nextSendAt(schedule.sendTimes)) return "Belgilangan sana o'tib ketgan. Yangi vaqtni shu chatga yozing.";
+      return minGapSeconds(schedule.sendTimes) < minimum
+        ? "Bepul tarifda yuborishlar orasi kamida 10 daqiqa bo'lsin."
+        : "";
+    }
+    const seconds = Number(schedule.intervalSeconds);
+    if (Number.isInteger(seconds) && seconds >= minimum && seconds <= MAX_INTERVAL_SECONDS) return "";
+    return doc.premium
+      ? "Interval noto'g'ri. Eng qisqa interval — 10 soniya."
+      : "Bepul tarifda eng qisqa interval — 10 daqiqa.";
+  }
+
   async function createSchedule() {
     const id = `s${crypto.randomBytes(4).toString("hex")}`;
     const schedule = { ...EMPTY_SCHEDULE, intervalSeconds: 600, name: `Jadval ${scheduleIds().length + 1}` };
@@ -524,6 +586,11 @@ function registerUserSchedulerSession(bot, options) {
           { text: "⏱ Interval", callback_data: scheduleData("interval"), style: "primary" },
           { text: "📅 Jadval", callback_data: scheduleData("schedule"), style: "primary" },
         ],
+        [{
+          text: `🔁 Matn variantlari (${scheduleMessages(getSchedule()).length})`,
+          callback_data: scheduleData("variants"),
+          style: "primary",
+        }],
         [{ text: "🚀 Ko'rib chiqish va boshlash", callback_data: scheduleData("preview"), style: "success" }],
         [{ text: `🗂 Jadvallar (${scheduleIds().length})`, callback_data: "userbot:schedules" }],
         [
@@ -552,6 +619,7 @@ function registerUserSchedulerSession(bot, options) {
             ? { text: "🟢 AI agentni yoqish", callback_data: "userbot:ai-toggle:on", style: "success" }
             : { text: "🔴 AI agentni o‘chirish", callback_data: "userbot:ai-toggle:off", style: "danger" },
         ],
+        [{ text: "🕘 AI ish vaqti", callback_data: "userbot:ai-hours", style: "primary" }],
         [{ text: "🛡 AI senzura sozlamalari", callback_data: "userbot:ai-censor", style: "primary" }],
         [{ text: "🚫 AI javob bermaydigan chatlar", callback_data: "userbot:ai-exclude" }],
         [{
@@ -601,12 +669,13 @@ function registerUserSchedulerSession(bot, options) {
       `🗂 <b>Jadval:</b> ${escapeHtml(scheduleName())}\n` +
       `✅ <b>Chatlar:</b> ${schedule.chatIds.length} ta tanlangan\n` +
       `📨 <b>Xabar turi:</b> ${hasScheduleMessage(schedule) ? "Tanlangan" : "Tanlanmagan"}\n` +
-      `⏱ <b>Interval:</b> ${formatInterval(Number(schedule.intervalSeconds) || MIN_INTERVAL_SECONDS)}\n` +
+      `⏱ <b>${timingLabel(schedule)}:</b> ${escapeHtml(timingText(schedule))}\n` +
       `${schedule.enabled ? "🟢" : "🔴"} <b>Holat:</b> ${schedule.enabled ? "Ishlayapti" : "To'xtatilgan"}\n` +
       `⏭ <b>Keyingi yuborish:</b> ${schedule.nextRunAt
         ? new Date(schedule.nextRunAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })
         : "Belgilanmagan"}`;
-    await ctx.reply(`${text}</blockquote>`, {
+    const hint = AiKeys ? `\n\n💬 Aniq vaqt kerak bo'lsa, shu chatga oddiy qilib yozing: ${TIME_EXAMPLES}.` : "";
+    await ctx.reply(`${text}</blockquote>${hint}`, {
       parse_mode: "HTML",
       reply_markup: autoPanelKeyboard(),
     });
@@ -624,7 +693,8 @@ function registerUserSchedulerSession(bot, options) {
         `Holati: ${schedule.enabled ? "🟢 Faol" : "🔴 To'xtatilgan"}\n` +
         `Chatlar: ${schedule.chatIds.length} ta\n` +
         `Xabar: ${message}\n` +
-        `Interval: ${formatInterval(Number(schedule.intervalSeconds) || MIN_INTERVAL_SECONDS)}\n` +
+        `${timingLabel(schedule)}: ${timingText(schedule)}\n` +
+        `Matn variantlari: ${scheduleMessages(schedule).length} ta\n` +
         `Keyingi yuborish: ${schedule.nextRunAt
           ? new Date(schedule.nextRunAt).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent" })
           : "Belgilanmagan"}`,
@@ -644,7 +714,7 @@ function registerUserSchedulerSession(bot, options) {
     const rows = scheduleIds().map((id) => {
       const schedule = getSchedule(id);
       return [{
-        text: `${schedule.enabled ? "🟢" : "🔴"} ${scheduleName(id)} · ${schedule.chatIds.length} chat · ${formatInterval(schedule.intervalSeconds)}`,
+        text: `${schedule.enabled ? "🟢" : "🔴"} ${scheduleName(id)} · ${schedule.chatIds.length} chat · ${hasSendTimes(schedule.sendTimes) ? "aniq vaqtda" : timingText(schedule)}`,
         callback_data: scheduleData("auto", id),
         style: "primary",
       }];
@@ -664,6 +734,89 @@ function registerUserSchedulerSession(bot, options) {
             [{ text: "➕ Yangi jadval", callback_data: "userbot:sched-new", style: "success" }],
             [{ text: "✏️ Nomini o'zgartirish", callback_data: scheduleData("sched-rename") }, ...extra],
             [{ text: "⬅️ Auto xabar", callback_data: scheduleData("auto") }],
+          ],
+        },
+      },
+    );
+  }
+
+  async function showVariants(ctx) {
+    const messages = scheduleMessages(getSchedule());
+    const removable = messages.length > 1;
+    await ctx.reply(
+      `🔁 <b>MATN VARIANTLARI</b>\n🗂 ${escapeHtml(scheduleName())}\n\n` +
+        "Har yuborishda navbatdagi variant chiqadi: bir xil post takrorlanavermaydi.\n\n" +
+        (messages.length
+          ? messages.map((item, index) => `${index + 1}. ${escapeHtml(describeVariant(item))}`).join("\n")
+          : "Hali xabar qo'shilmagan."),
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            ...(removable ? messages.map(({ messageRef }, index) => [{
+              text: `🗑 ${index + 1}-variantni o'chirish`,
+              callback_data: scheduleData(`variant-remove:${messageRef?.messageIds?.[0] || 0}`),
+              style: "danger",
+            }]) : []),
+            ...(messages.length < MAX_VARIANTS
+              ? [[{ text: "➕ Variant qo'shish", callback_data: scheduleData("variant-add"), style: "success" }]]
+              : []),
+            [{ text: "⬅️ Auto xabar", callback_data: scheduleData("auto") }],
+          ],
+        },
+      },
+    );
+  }
+
+  async function removeVariant(messageId) {
+    const messages = scheduleMessages(getSchedule());
+    const left = messages.filter(({ messageRef }) => (messageRef?.messageIds?.[0] || 0) !== messageId);
+    if (left.length === messages.length || !left.length) return;
+    const [{ message, messageRef }, ...rest] = left;
+    await saveSchedule({
+      message: message || "",
+      messageRef: messageRef || null,
+      variants: rest.map((item) => item.messageRef),
+      variantIndex: 0,
+    });
+  }
+
+  function aiHoursText() {
+    const { mode, from, to, days } = getAiHours(doc.aiHours);
+    return mode === "always" ? AI_HOURS_MODES.always : `${AI_HOURS_MODES[mode]} (${formatDays(days)} ${from}–${to})`;
+  }
+
+  async function saveAiHours(changes) {
+    const aiHours = { ...getAiHours(doc.aiHours), ...changes };
+    await Bots.updateOne({}, { $set: { aiHours } });
+    doc.aiHours = aiHours;
+  }
+
+  async function showAiHours(ctx) {
+    const { mode, from, to, days } = getAiHours(doc.aiHours);
+    const dayButtons = ALL_DAYS.map((day) => ({
+      text: `${days.includes(day) ? "✅" : "▫️"} ${DAY_NAMES[day - 1]}`,
+      callback_data: `userbot:ai-hours-day:${day}`,
+    }));
+    await ctx.reply(
+      `🕘 <b>AI ISH VAQTI</b>\n\n` +
+        `AI javob beradi: <b>${AI_HOURS_MODES[mode]}</b>\n` +
+        `Ish vaqtingiz: <b>${formatDays(days)}, ${from}–${to}</b> (Toshkent vaqti)\n` +
+        `Hozir: ${isAiWorkingTime(doc.aiHours) ? "🟢 AI javob beradi" : "🌙 AI jim turadi"}\n\n` +
+        "«Ish vaqtidan tashqari» tanlansa, ish paytida o'zingiz javob berasiz, qolgan vaqtda va dam olish kunlari AI javob beradi.",
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            ...Object.entries(AI_HOURS_MODES).map(([value, label]) => [{
+              text: `${value === mode ? "🔘" : "⚪️"} ${label[0].toUpperCase()}${label.slice(1)}`,
+              callback_data: `userbot:ai-hours-mode:${value}`,
+              style: value === mode ? "success" : "primary",
+            }]),
+            [{ text: `✏️ Ish soatlari: ${from}–${to}`, callback_data: "userbot:ai-hours-edit" }],
+            dayButtons.slice(0, 4),
+            dayButtons.slice(4),
+            [{ text: "⬅️ Akkaunt", callback_data: "userbot:account" }],
           ],
         },
       },
@@ -765,6 +918,7 @@ function registerUserSchedulerSession(bot, options) {
         `🆔 Telegram ID: ${ownerId}\n` +
         `💰 Balans: ${(Number(doc.balance) || 0).toLocaleString("uz-UZ")} so'm\n` +
         `🤖 AI agent: ${aiStatusText()}\n` +
+        `🕘 AI ish vaqti: ${aiHoursText()}\n` +
         `🛡 AI senzura: ${censorship ? "sozlangan" : "standart"}\n` +
         `🚫 AI javob bermaydigan chatlar: ${excludedCount} ta`,
       { reply_markup: accountPanelKeyboard() },
@@ -1739,12 +1893,13 @@ function registerUserSchedulerSession(bot, options) {
 
   function aiStatusText() {
     if (doc.aiEnabled === false) return "o‘chirilgan";
-    if (doc.premium) return "yoqilgan";
+    const quiet = isAiWorkingTime(doc.aiHours) ? "" : ", hozir jim (ish vaqti sozlamasi)";
+    if (doc.premium) return `yoqilgan${quiet}`;
     const endsAt = aiAccessEndsAt();
     if (!endsAt) return "yoqilgan (24 soatlik sinov birinchi xabardan boshlanadi)";
     const minutes = Math.ceil((endsAt.getTime() - Date.now()) / 60_000);
     if (minutes <= 0) return "to‘xtagan, muddat tugagan (Premium kerak)";
-    return `yoqilgan (sinov: ${minutes >= 60 ? `${Math.floor(minutes / 60)} soat` : `${minutes} daqiqa`} qoldi)`;
+    return `yoqilgan (sinov: ${minutes >= 60 ? `${Math.floor(minutes / 60)} soat` : `${minutes} daqiqa`} qoldi)${quiet}`;
   }
 
   /** Muddat tugaganini egasiga har bir muddat uchun faqat bir marta aytadi. */
@@ -2178,7 +2333,7 @@ function registerUserSchedulerSession(bot, options) {
           )) return;
           if (event.sender?.bot === true || message.sender?.bot === true) return;
           const chatId = String(peerUserId);
-          if (isAiPaused(chatId)) return;
+          if (isAiPaused(chatId) || !isAiWorkingTime(doc.aiHours)) return;
           let sender = event.sender || message.sender || null;
           // Yuboruvchi hodisaning o'zida kelgan bo'lsa, Telegram'dan qayta so'ralmaydi.
           if (!sender && typeof userClient.getEntity === "function") {
@@ -2582,18 +2737,28 @@ function registerUserSchedulerSession(bot, options) {
         await notify("Premium muddati tugagani uchun qo'shimcha jadval to'xtatildi.");
         return;
       }
-      const intervalSeconds = Number(schedule.intervalSeconds);
-      if (
-        !Number.isInteger(intervalSeconds) ||
-        intervalSeconds < (doc.premium ? MIN_INTERVAL_SECONDS : 600) ||
-        intervalSeconds > MAX_INTERVAL_SECONDS
-      ) {
+      const exact = hasSendTimes(schedule.sendTimes);
+      const following = exact
+        ? nextSendAt(schedule.sendTimes)
+        : new Date(Date.now() + Number(schedule.intervalSeconds) * 1_000);
+      // Oxirgi bir martalik sana kelganda keyingi vaqt yo'q, bu xato emas.
+      const problem = exact && !following ? "" : timingProblem(schedule);
+      if (problem) {
         await save({ enabled: false, nextRunAt: null });
-        await notify("Jadval xavfsiz interval tekshiruvidan o'tmadi va to'xtatildi.");
+        await notify(`Jadval to'xtatildi: ${problem}`);
         return;
       }
+      if (exact && Date.now() - new Date(schedule.nextRunAt).getTime() > LATE_SEND_MS) {
+        await save({ enabled: Boolean(following), nextRunAt: following });
+        await notify(
+          `⏰ ${formatMoment(schedule.nextRunAt)} dagi post yuborilmadi: bot o'sha payt ishlamayotgan edi.` +
+            (following ? `\nKeyingisi: ${formatMoment(following)}.` : "\nBoshqa vaqt belgilanmagan, jadval to'xtadi."),
+        );
+        return;
+      }
+      const messages = scheduleMessages(schedule);
       if (
-        !hasScheduleMessage(schedule) ||
+        !messages.length ||
         (typeof schedule.message === "string" && schedule.message.length > 4096)
       ) {
         await save({ enabled: false, nextRunAt: null });
@@ -2601,8 +2766,11 @@ function registerUserSchedulerSession(bot, options) {
         return;
       }
 
+      const variantIndex = (Number(schedule.variantIndex) || 0) % messages.length;
+      const outgoing = { ...schedule, ...messages[variantIndex] };
       await save({
-        nextRunAt: new Date(Date.now() + intervalSeconds * 1_000),
+        nextRunAt: following,
+        ...(messages.length > 1 ? { variantIndex: (variantIndex + 1) % messages.length } : {}),
       });
 
       const selectedIds = getSchedule(id).chatIds;
@@ -2644,7 +2812,7 @@ function registerUserSchedulerSession(bot, options) {
               `Telegram User akkaunti chatga avtomatik a'zo bo'lmadi: ${membershipResult || "noma'lum"}`,
             );
           }
-          await sendScheduledMessage(target.dialog, schedule);
+          await sendScheduledMessage(target.dialog, outgoing);
           sent++;
           stats.add("sent");
         } catch (error) {
@@ -2661,7 +2829,10 @@ function registerUserSchedulerSession(bot, options) {
       await save({
         lastSentAt: new Date(),
         lastResult: { sent, failed },
+        // Yuborish paytida yangi vaqt belgilangan bo'lsa, jadval ishlashda davom etadi.
+        ...(following || getSchedule(id).nextRunAt ? {} : { enabled: false }),
       });
+      if (!following && !getSchedule(id).enabled && sent) await notify("✅ Belgilangan vaqtdagi oxirgi post yuborildi. Jadval tugadi.");
       if (failed > 0) {
         await notify(
           `${failed} ta chatga rejalashtirilgan xabar yuborilmadi. ` +
@@ -3270,7 +3441,7 @@ function registerUserSchedulerSession(bot, options) {
     try {
       const [action, ...args] = match[1].split(":");
       if (SCHEDULE_ACTIONS.has(action)) {
-        const scheduleId = args[action === "chat-remove" ? 1 : 0] || MAIN_SCHEDULE;
+        const scheduleId = args[action === "chat-remove" || action === "variant-remove" ? 1 : 0] || MAIN_SCHEDULE;
         if (!scheduleExists(scheduleId)) throw new Error("Bu jadval o'chirilgan.");
         activeScheduleId = scheduleId;
       }
@@ -3333,6 +3504,35 @@ function registerUserSchedulerSession(bot, options) {
         doc.aiPauseMinutes = minutes;
         if (!minutes) pausedAiChats.clear();
         await showAccountPanel(ctx);
+      } else if (action === "ai-hours") {
+        await showAiHours(ctx);
+      } else if (action === "ai-hours-mode" && Object.hasOwn(AI_HOURS_MODES, args[0] || "")) {
+        await saveAiHours({ mode: args[0] });
+        await showAiHours(ctx);
+      } else if (action === "ai-hours-day" && ALL_DAYS.includes(Number(args[0]))) {
+        const { days } = getAiHours(doc.aiHours);
+        const next = ALL_DAYS.filter((day) => days.includes(day) !== (day === Number(args[0])));
+        if (!next.length) throw new Error("Kamida bitta ish kuni qolsin.");
+        await saveAiHours({ days: next });
+        await showAiHours(ctx);
+      } else if (action === "ai-hours-edit") {
+        inputModes.set(ownerId, { type: "ai-hours" });
+        await ctx.reply("🕘 Ish vaqtingizni yuboring, masalan: 09:00-18:00\n/cancel — bekor qilish.");
+      } else if (action === "variants") {
+        if (inputModes.get(ownerId)?.variant) {
+          await flushPendingAlbum(false);
+          inputModes.delete(ownerId);
+        }
+        await showVariants(ctx);
+      } else if (action === "variant-add") {
+        inputModes.set(ownerId, { type: "message", scheduleId: activeScheduleId, variant: true });
+        await ctx.reply(
+          "🔁 Variantlarni birma-bir yuboring: matn, rasm, video yoki fayl.\nTugatgach, «Tayyor» ni bosing.",
+          { reply_markup: { inline_keyboard: [[{ text: "✅ Tayyor", callback_data: scheduleData("variants"), style: "success" }]] } },
+        );
+      } else if (action === "variant-remove") {
+        await removeVariant(Number(args[0]));
+        await showVariants(ctx);
       } else if (action === "ai-leads") {
         const enabled = doc.aiLeadNotify === false;
         await Bots.updateOne({}, { $set: { aiLeadNotify: enabled } });
@@ -3523,11 +3723,17 @@ function registerUserSchedulerSession(bot, options) {
           return;
         }
         await ctx.reply("👀 XABAR KO'RINISHI:");
-        await previewScheduledMessage(ctx, schedule);
+        const messages = scheduleMessages(schedule);
+        for (const [index, item] of messages.entries()) {
+          if (messages.length > 1) await ctx.reply(`${index + 1}-variant:`);
+          await previewScheduledMessage(ctx, { ...schedule, ...item });
+        }
         await ctx.reply(
           `Manzillar: ${validation.targets.length}\n` +
-            `Interval: ${formatInterval(schedule.intervalSeconds)}\n` +
-            "Tasdiqlasangiz, birinchi yuborish hozir boshlanadi; keyingilari tanlangan intervalda davom etadi.",
+            `${timingLabel(schedule)}: ${timingText(schedule)}\n` +
+            (hasSendTimes(schedule.sendTimes)
+              ? `Tasdiqlasangiz, birinchi yuborish: ${formatMoment(nextSendAt(schedule.sendTimes))}.`
+              : "Tasdiqlasangiz, birinchi yuborish hozir boshlanadi; keyingilari tanlangan intervalda davom etadi."),
           {
             reply_markup: {
               inline_keyboard: [
@@ -3549,7 +3755,7 @@ function registerUserSchedulerSession(bot, options) {
         }
         await saveSchedule({
           enabled: true,
-          nextRunAt: new Date(),
+          nextRunAt: hasSendTimes(schedule.sendTimes) ? nextSendAt(schedule.sendTimes) : new Date(),
         });
         startScheduler();
         await showPanel(ctx, false, "✅ Jadval faollashtirildi.");
@@ -3624,8 +3830,8 @@ function registerUserSchedulerSession(bot, options) {
     }
   }
 
-  async function validateSchedule() {
-    const schedule = getSchedule();
+  async function validateSchedule(id = activeScheduleId) {
+    const schedule = getSchedule(id);
     if (!userClient) return { error: "Avval Telegram akkauntingizni ulang." };
     if (
       !hasScheduleMessage(schedule) ||
@@ -3633,17 +3839,8 @@ function registerUserSchedulerSession(bot, options) {
     ) {
       return { error: "Takror yuboriladigan xabarni tanlang yoki yuboring." };
     }
-    if (
-      !Number.isInteger(Number(schedule.intervalSeconds)) ||
-      schedule.intervalSeconds < (doc.premium ? MIN_INTERVAL_SECONDS : 600) ||
-      schedule.intervalSeconds > MAX_INTERVAL_SECONDS
-    ) {
-      return {
-        error: doc.premium
-          ? "Interval noto'g'ri. Eng qisqa interval — 10 soniya."
-          : "Bepul tarifda eng qisqa interval — 10 daqiqa.",
-      };
-    }
+    const problem = timingProblem(schedule);
+    if (problem) return { error: problem };
     if (!schedule.chatIds.length) return { error: "Kamida bitta guruh yoki kanalni tanlang." };
     const targets = await resolveSelectedTargets(schedule.chatIds);
     if (targets.length !== schedule.chatIds.length) {
@@ -3652,8 +3849,131 @@ function registerUserSchedulerSession(bot, options) {
     return { targets };
   }
 
+  async function replyVariantSaved(ctx, scheduleId, count) {
+    await ctx.reply(
+      count < MAX_VARIANTS
+        ? `✅ ${count}-variant saqlandi. Yana yuboring yoki «Tayyor» ni bosing.`
+        : `✅ ${count}-variant saqlandi. Bu eng ko'pi, «Tayyor» ni bosing.`,
+      { reply_markup: { inline_keyboard: [[{ text: "✅ Tayyor", callback_data: scheduleData("variants", scheduleId), style: "success" }]] } },
+    );
+  }
+
+  /** Post vaqtini foydalanuvchi oddiy gap bilan aytadi, AI uni jadvalga aylantiradi. */
+  async function handleTimeTalk(ctx, value) {
+    // Bir so'zli matn kod yoki parol bo'lishi mumkin: u AI'ga yuborilmaydi.
+    const isStop = /^(?:to['‘’ʻʼ`]?xtat\S*|stop)$/i.test(value);
+    if (!isStop && !/\p{L}.*\s|\s.*\p{L}/su.test(value)) return;
+    const help = `💬 Post vaqtini yozsangiz, o'zim belgilab qo'yaman. Masalan: ${TIME_EXAMPLES}.\n\nQolgan sozlamalar: /start`;
+    if (value.length > TIME_TALK_MAX_CHARS) {
+      await ctx.reply(help);
+      return;
+    }
+    if (timeTalk.busy) {
+      await ctx.reply("⏳ Oldingi xabaringizni o'qiyapman, biroz kuting.");
+      return;
+    }
+    const day = tashkentDay();
+    if (timeTalk.day !== day) Object.assign(timeTalk, { day, count: 0 });
+    if (timeTalk.count >= TIME_TALK_PER_DAY) {
+      await ctx.reply("Bugun juda ko'p so'rov yubordingiz. Ertaga davom eting yoki intervalni /start orqali sozlang.");
+      return;
+    }
+    if (Date.now() - timeTalk.at > TIME_TALK_TTL_MS) timeTalk.turns = [];
+    timeTalk.busy = true;
+    timeTalk.count += 1;
+    try {
+      bot.api("sendChatAction", { chat_id: ownerId, action: "typing" }).catch(() => {});
+      const ids = scheduleIds();
+      const turns = [...timeTalk.turns, { role: "user", parts: [{ text: value }] }];
+      const data = await generateMtprotoAiAnswer({
+        contents: turns,
+        systemInstruction: {
+          parts: [{
+            text: buildSendTimesPrompt({
+              schedules: ids.map((id) => {
+                const { enabled, sendTimes } = getSchedule(id);
+                return {
+                  name: scheduleName(id),
+                  active: id === activeScheduleId,
+                  enabled,
+                  times: hasSendTimes(sendTimes) ? { weekly: sendTimes.weekly || [], dates: sendTimes.dates || [] } : null,
+                };
+              }),
+            }),
+          }],
+        },
+        generationConfig: { temperature: 0, responseMimeType: "application/json" },
+      }).catch((error) => {
+        console.error(`User scheduler ${doc._id} post vaqtini AI o'qiy olmadi:`, error.message);
+        return null;
+      });
+      if (!data) {
+        await ctx.reply("⚠️ AI hozir ishlamayapti. Birozdan keyin qayta yozing yoki intervalni /start orqali sozlang.");
+        return;
+      }
+      const raw = (data.candidates?.[0]?.content?.parts || [])
+        .filter((part) => typeof part.text === "string" && !part.thought).map((part) => part.text).join("");
+      const answer = parseSendTimesAnswer(raw);
+      if (answer) {
+        timeTalk.turns = [...turns, { role: "model", parts: [{ text: JSON.stringify(answer) }] }].slice(-6);
+        timeTalk.at = Date.now();
+      }
+      if (answer?.action === "ask" && typeof answer.text === "string" && answer.text.trim()) {
+        await ctx.reply(answer.text.trim().slice(0, 500));
+        return;
+      }
+      if (answer?.action !== "times" && answer?.action !== "stop") {
+        await ctx.reply(help);
+        return;
+      }
+      const id = answer.schedule == null ? activeScheduleId : ids[Number(answer.schedule)];
+      if (!id || !scheduleExists(id)) {
+        await ctx.reply("Qaysi jadval ekanini tushunmadim. Jadval nomini ham yozing.");
+        return;
+      }
+      activeScheduleId = id;
+      if (answer.action === "stop") {
+        await saveSchedule({ enabled: false, nextRunAt: null }, id);
+        startScheduler();
+        await ctx.reply(`⏸ «${scheduleName(id)}» to'xtatildi.`);
+        return;
+      }
+      await applySendTimes(ctx, id, normalizeSendTimes(answer));
+    } finally {
+      timeTalk.busy = false;
+    }
+  }
+
+  async function applySendTimes(ctx, id, sendTimes) {
+    if (!sendTimes) {
+      await ctx.reply(`Vaqtni aniq tushunmadim yoki u o'tib ketgan. Kun va soatni yozing, masalan: ${TIME_EXAMPLES}.`);
+      return;
+    }
+    const problem = timingProblem({ ...getSchedule(id), sendTimes });
+    if (problem) {
+      await ctx.reply(`⚠️ ${problem}`);
+      return;
+    }
+    await saveSchedule({ sendTimes, enabled: false, nextRunAt: null }, id);
+    startScheduler();
+    const summary = `🗂 ${scheduleName(id)}\n🕘 ${formatSendTimes(sendTimes)} (Toshkent vaqti)`;
+    const { error } = await validateSchedule(id);
+    if (error) {
+      await ctx.reply(`✅ Vaqt saqlandi.\n\n${summary}\n\n⚠️ Hali ishga tushmadi: ${error}`, { reply_markup: autoPanelKeyboard() });
+      return;
+    }
+    const nextRunAt = nextSendAt(sendTimes);
+    await saveSchedule({ enabled: true, nextRunAt }, id);
+    startScheduler();
+    await ctx.reply(
+      `✅ Tushundim, jadval ishga tushdi.\n\n${summary}\n👥 Chatlar: ${getSchedule(id).chatIds.length} ta\n⏭ Keyingi yuborish: ${formatMoment(nextRunAt)}\n\n` +
+        "Noto'g'ri bo'lsa, to'g'rilab yozing. To'xtatish uchun «to'xtat» deb yozing.",
+    );
+  }
+
   async function saveMessageReference(ctx, messageRef, notify = true) {
-    const scheduleId = inputModes.get(ownerId)?.scheduleId || activeScheduleId;
+    const mode = inputModes.get(ownerId);
+    const scheduleId = mode?.scheduleId || activeScheduleId;
     try {
       const sourceMessage = ctx.message;
       if (sourceMessage) {
@@ -3679,6 +3999,14 @@ function registerUserSchedulerSession(bot, options) {
       if (mtprotoMessageIds?.length === messageRef.messageIds.length) {
         messageRef.mtprotoMessageIds = mtprotoMessageIds;
       }
+      const schedule = getSchedule(scheduleId);
+      const saved = scheduleMessages(schedule).length;
+      if (mode?.variant && saved) {
+        if (saved >= MAX_VARIANTS) throw new Error(`ko'pi bilan ${MAX_VARIANTS} ta variant qo'shish mumkin.`);
+        await saveSchedule({ variants: [...(schedule.variants || []), messageRef] }, scheduleId);
+        if (notify) await replyVariantSaved(ctx, scheduleId, saved + 1);
+        return;
+      }
       await saveSchedule({
         message: "",
         messageRef,
@@ -3688,6 +4016,11 @@ function registerUserSchedulerSession(bot, options) {
     } catch (error) {
       console.error(`User scheduler ${doc._id} xabarni saqlay olmadi:`, error.message);
       if (notify) await ctx.reply(`Xabarni saqlab bo'lmadi: ${error.message}`);
+      return;
+    }
+    if (mode?.variant) {
+      startScheduler();
+      if (notify) await replyVariantSaved(ctx, scheduleId, 1);
       return;
     }
     inputModes.delete(ownerId);
@@ -3846,15 +4179,20 @@ function registerUserSchedulerSession(bot, options) {
     if (!isOwnerPrivateChat(ctx)) return;
     if (typeof ctx.message?.text !== "string") return;
     const mode = inputModes.get(ownerId);
-    if (!mode) return;
     const value = ctx.text.trim();
+    if (!mode) {
+      if (!AiKeys || !value || value.startsWith("/") || chatPickerActive || ctx.message.forward_origin) return;
+      ctx.handled = true;
+      await handleTimeTalk(ctx, value);
+      return;
+    }
     try {
       if (mode.type === "interval") {
         const intervalSeconds = parseInterval(value);
         if (!doc.premium && intervalSeconds < 600) {
           throw new Error("Bepul tarifda eng qisqa interval 10 daqiqa. Premium bilan 10 soniya.");
         }
-        await saveSchedule({ intervalSeconds, enabled: false, nextRunAt: null }, mode.scheduleId);
+        await saveSchedule({ intervalSeconds, sendTimes: null, enabled: false, nextRunAt: null }, mode.scheduleId);
         startScheduler();
       } else if (mode.type === "schedule-name") {
         if (!value || value.length > SCHEDULE_NAME_MAX) {
@@ -3880,6 +4218,11 @@ function registerUserSchedulerSession(bot, options) {
         const result = await tolovPayments.create(ownerId, { purpose: "balance", amount });
         inputModes.delete(ownerId);
         await replyAutoPayment(ctx, result);
+        return;
+      } else if (mode.type === "ai-hours") {
+        await saveAiHours(parseHoursRange(value));
+        inputModes.delete(ownerId);
+        await showAiHours(ctx);
         return;
       } else if (mode.type === "ai-censorship") {
         if (value.length > 4000) {
@@ -4247,6 +4590,7 @@ function registerUserScheduler(bot, options) {
       aiExcludedChats: Array.isArray(record.aiExcludedChats) ? record.aiExcludedChats : [],
       aiBusiness: record.aiBusiness || {},
       aiPauseMinutes: record.aiPauseMinutes,
+      aiHours: record.aiHours || null,
       aiLeadNotify: record.aiLeadNotify !== false,
       aiEndNotifiedFor: record.aiEndNotifiedFor || "",
       extraSchedules: record.extraSchedules || {},
