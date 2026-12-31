@@ -11,6 +11,7 @@ const BOT_TYPES = [
   "ai-chat",
   "cron-job",
   "school-test",
+  "video-cover",
 ];
 
 const DEFAULT_BILLING_SETTINGS = Object.freeze({

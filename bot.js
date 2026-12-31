@@ -397,6 +397,8 @@ async function createBot(ownerId, botType, token) {
                     ? "Havolalaringizga jadval bo'yicha avtomatik so'rov yuboraman."
                   : botType === "school-test"
                     ? "Assalomu alaykum! 👋\nBu yerda 1–4-sinf o'quvchilari matematika, ingliz tili va ona tili fanlaridan test ishlaydi."
+                  : botType === "video-cover"
+                    ? "👋 Assalomu alaykum! Menga video va rasm yuboring — rasmni videoga muqova qilib qo'yaman."
                   : botType === "ai-chat"
                     ? "👋 Assalomu alaykum! Men sun'iy intellekt yordamchisiman. Istalgan savolingizni yozing yoki rasm yuboring.\n🆕 Yangi suhbat: /new"
                   : "Fayl yuboring — nomi, rasmi va MP3 ma'lumotlarini tahrirlayman.",
@@ -768,6 +770,8 @@ const botPanel = (b) => !BOT_TYPES[b.type] ? retiredBotPanel(b) : [
             ? "Botdan hamma foydalana oladi: /start bosib havola va jadval kiritiladi.\nBarcha ishlar, loglar va limitlar: /admin → «⏰ Cron ishlar»."
           : b.type === "school-test"
             ? "O'quvchi /start bosib sinf va fanni tanlaydi, testdan o'tsa sertifikat oladi.\nSavollar, natijalar va sertifikat: /admin → «🎓 Test boshqaruvi»."
+          : b.type === "video-cover"
+            ? "Foydalanuvchi video va rasm yuboradi, bot rasmni videoga muqova qilib qaytaradi.\nAdmin panel: /admin."
           : b.type === "join-request"
             ? "Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal/guruhini ulaydi va zayavkalarni avto yoki qo'lda qabul qiladi.\nBot egasi paneli: /admin."
             : "Bot tayyor. Boshqaruv uchun botning o'zida /admin buyrug'ini yuboring."),
@@ -2578,6 +2582,8 @@ async function main() {
                           ? "✅ Cron Job bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /start bosib birinchi cron ishni yarating. Limitlar va loglar: /admin → «⏰ Cron ishlar»."
                         : doc.type === "school-test"
                           ? "✅ Test bot yaratildi. 3 kunlik bepul sinov boshlandi. Botda /admin → «🔑 Gemini API» bo'limida Gemini kalitini qo'shing: bot har o'quvchiga yangi savol tuzadi. Kalitsiz 300 ta tayyor savol ishlatiladi, har biri faqat bir marta. Maktab nomi: «🎓 Test boshqaruvi» → «⚙️ Sozlamalar»."
+                        : doc.type === "video-cover"
+                          ? "✅ Video muqova bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas: botga video va rasm yuboring."
                         : doc.type === "join-request"
                           ? "✅ Zayavka bot yaratildi. 3 kunlik bepul sinov boshlandi. Botdan hamma foydalana oladi: har bir foydalanuvchi /start bosib o'z kanal yoki guruhini ulaydi va qabul rejimini tanlaydi."
                         : "✅ Tayyor bot yaratildi. 3 kunlik bepul sinov boshlandi. Sozlash shart emas.",

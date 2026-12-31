@@ -52,6 +52,11 @@ const BOT_TYPES = Object.freeze({
     description: "Boshlang'ich sinf o'quvchilari matematika, ingliz tili va ona tilidan test ishlaydi va sertifikat oladi.",
     module: "school-test",
   },
+  "video-cover": {
+    label: "Video muqova bot — preview rasm",
+    description: "Videoga foydalanuvchi yuborgan rasmni muqova (preview) qilib qo'yadi. Video qayta yuklanmaydi, natija tez tayyor bo'ladi.",
+    module: "video-cover",
+  },
 });
 
 const generatedDirectory = path.join(__dirname, "generated");

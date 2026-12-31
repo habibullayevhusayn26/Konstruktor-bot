@@ -58,6 +58,11 @@ tekshirish va ishga tushirish paytida ham loading ko'rsatiladi.
   Sertifikatga imzo o'rniga botning nomi va @username'i yozilgan pechat bosiladi. «📤 Ulashish» tugmasi sertifikat rasmini tanlangan chatga yuboradi; buning uchun
   @BotFather'da `/setinline` yoqilishi kerak, aks holda faqat havola ulashiladi. Sertifikat foni `images/sertifikat-fon.png` (2480×1754) faylidan olinadi,
   fayl bo'lmasa oddiy fon chiziladi. Fonni almashtirgach serverni qayta ishga tushiring.
+- Video muqova bot: foydalanuvchi video va rasm yuboradi (tartibi farqsiz), bot rasmni
+  videoga muqova (preview) qilib qaytaradi. Video yuklab olinmaydi, `sendVideo` ga
+  `file_id` va `cover` beriladi, shuning uchun hajm cheklovi yo'q va izoh saqlanadi.
+  Fayl qilib yuborilgan video va dumaloq video qayta yuklanadi (20 MB gacha). Bir nechta
+  videoga bitta rasm qo'yish yoki videoga rasm bilan javob berib muqovani almashtirish mumkin.
 
 Kanal-footer botni ishga tushirgach `/start` yuboring, tag matnini o'rnating,
 kanal tanlash tugmasini bosing va admin bo'lgan kanalingizni tanlang. Telegram
