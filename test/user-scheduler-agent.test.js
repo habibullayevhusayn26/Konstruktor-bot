@@ -38,7 +38,7 @@ function createStore(initial) {
 }
 
 /** Akkaunti ulangan User Bot: Gemini, Telegram client va baza soxta. */
-async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k", keyEncrypted: "k", active: true }], open = true } = {}) {
+async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k", keyEncrypted: "k", active: true }], open = true, dialogs = [] } = {}) {
   const env = { ...process.env };
   const originalFetch = global.fetch;
   process.env.TELEGRAM_API_ID = "1";
@@ -65,7 +65,7 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
       ? { id, title: `Guruh ${id}`, megagroup: true, className: "Channel" }
       : { id, firstName: "Ali", username: "ali_test", className: "User" },
     getPeerId: async (entity) => String(entity.id),
-    getDialogs: async () => [],
+    getDialogs: async () => dialogs,
     addEventHandler(handler, event) {
       if (event.incoming) ctx.incoming = handler;
       else ctx.outgoing = handler;
@@ -505,4 +505,56 @@ test("premium emojis stay premium in the variants list and are never cut in half
   await bot.click("userbot:variants");
   const shown = bot.replies.at(-1).text;
   assert.ok(shown.endsWith(`1. <tg-emoji emoji-id="111">👆</tg-emoji> a&lt;b ${"x".repeat(52)}…`), shown);
+});
+
+const people = [88, 99].map((id) => ({ isUser: true, title: `Odam ${id}`, entity: { id, className: "User", firstName: `Odam ${id}` } }));
+const personalSent = (bot) => bot.sent.map((item) => [item.peer.entity.id, item.text]);
+
+test("a message to all private chats is scheduled in words, listed and can be cancelled", async (t) => {
+  const answers = [
+    '{"action":"ask","text":"Soat nechada?"}',
+    '{"action":"times","dates":["2020-01-01 10:00"]}',
+    () => JSON.stringify({ action: "times", dates: [new Date(Date.now() + 29 * 60 * 60_000).toISOString().slice(0, 16).replace("T", " ")] }),
+    '{"action":"personal"}',
+  ];
+  const bot = await setup(t, {
+    record: premium, dialogs: people,
+    answer: (n) => (typeof answers[n - 1] === "function" ? answers[n - 1]() : answers[n - 1]),
+  });
+  const plans = () => Object.entries(bot.store.record.personalPlans || {});
+  await bot.click("userbot:personal-all");
+  await until(() => /Qabul qiluvchilar: 2 ta/.test(bot.replies.at(-1).text), "xabar so'raldi");
+  await bot.text("Bayram muborak!");
+  assert.ok(bot.buttons().some((button) => button.callback_data === "userbot:personal-later"));
+  await bot.click("userbot:personal-later");
+  await bot.text("ertaga");
+  assert.equal(bot.replies.at(-1).text, "Soat nechada?");
+  await bot.text("kecha 10 da");
+  assert.match(bot.replies.at(-1).text, /o'tib ketgan/);
+  assert.equal(plans().length, 0);
+  await bot.text("ertaga 10 da");
+  assert.match(bot.replies.at(-1).text, /Xabar rejalashtirildi[\s\S]*2 ta shaxsiy chat/);
+  assert.equal(plans().length, 1);
+  assert.deepEqual(plans()[0][1].peerIds, ["88", "99"]);
+  assert.equal(bot.sent.length, 0);
+  await bot.click("userbot:personal-plans");
+  assert.match(bot.replies.at(-1).text, /Bayram muborak!/);
+  await bot.click(`userbot:personal-plan-cancel:${plans()[0][0]}`);
+  assert.equal(plans().length, 0);
+  await bot.text("lichkadagi hammaga ertaga yubor");
+  assert.match(bot.replies.at(-1).text, /SHAXSIY XABAR/);
+});
+
+test("a due private message is sent once after a restart and a badly delayed one is skipped", async (t) => {
+  const plan = (text, agoMs) => ({ text, entities: [], peerIds: ["88", "99"], at: new Date(Date.now() - agoMs).toISOString() });
+  const bot = await setup(t, {
+    dialogs: people, open: false,
+    // AI muddati tugagan: akkauntni faqat reja qayta ulaydi.
+    record: { aiTrialUntil: new Date(Date.now() - day), personalPlans: { p1: plan("Aksiya", 1000), p2: plan("Eski", 2 * 60 * 60_000) } },
+  });
+  await bot.runtime.start();
+  await until(() => bot.replies.some((item) => /yuborish yakunlandi/.test(item.text)), "hisobot");
+  assert.deepEqual(personalSent(bot), [[88, "Aksiya"], [99, "Aksiya"]]);
+  assert.deepEqual(bot.store.record.personalPlans, {});
+  assert.ok(bot.replies.some((item) => /yuborilmadi: bot o'sha payt/.test(item.text)));
 });

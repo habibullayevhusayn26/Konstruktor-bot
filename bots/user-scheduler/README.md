@@ -11,7 +11,10 @@
   Chatlarni tanlash alohida Telegram Mini App oynasida ochiladi; ro'yxatni
   qidirish va bir nechta chatni belgilash mumkin. Yuborishdan oldin xabar va
   qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi; guruhlar, kanallar va
-  botlar chiqarib tashlanadi.
+  botlar chiqarib tashlanadi. Tasdiqlash oynasidagi **Keyinroq yuborish** orqali xabar
+  bir marta, aytilgan vaqtda yuboriladi («ertaga 10:00 da»). Rejalar shu bo'limdagi
+  **Rejalashtirilganlar** ro'yxatida turadi va vaqti kelguncha bekor qilinadi. Qabul
+  qiluvchilar rejalashtirilgan paytdagi ro'yxat bo'yicha olinadi.
 - **Biznes ma'lumotlari** — AI agent mijozlarga javobda tayanadigan narx, manzil,
   ish vaqti, aloqa va savol-javoblar
 - **Statistika** — bugungi, 7 kunlik va jami yuborishlar, AI javoblari, mijozlar

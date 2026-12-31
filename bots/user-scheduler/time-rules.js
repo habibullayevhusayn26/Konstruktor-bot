@@ -183,16 +183,28 @@ function buildSendTimesPrompt({ schedules, now = Date.now() }) {
     "Jadvalning yakuniy to'liq ro'yxatini ber: foydalanuvchi qo'shimcha vaqt so'rasa, eski vaqtlarni ham qo'sh.\n" +
     '- Yuborishni to\'xtatish: {"action":"stop","schedule":0}\n' +
     '- Soat yoki kun noaniq bo\'lsa taxmin qilma, so\'ra: {"action":"ask","text":"qisqa savol"}\n' +
+    '- Post guruh yoki kanalga emas, shaxsiy chatlarga (lichkaga, odamlarning o\'ziga) yuborilsin desa: {"action":"personal"}\n' +
     '- Gap post vaqti haqida bo\'lmasa: {"action":"none"}\n\n' +
     "Vaqt 24 soatlik HH:mm. «Kechki 6» — 18:00, «ertalab 9» — 09:00. Jadval nomi aytilmasa, tanlanganini ol. " +
     "«Har 2 soatda» kabi oraliq kun davomidagi aniq vaqtlarga yoyiladi; 1 soatdan qisqa oraliq uchun action none.";
+}
+
+/** Shaxsiy chatlarga bir marta yuboriladigan xabarning vaqti. */
+function buildOnceTimePrompt(now = Date.now()) {
+  return "Foydalanuvchi tayyor xabarini bir marta, keyinroq yubormoqchi va vaqtini oddiy gap bilan aytadi. Sen vaqtni JSON'ga aylantirasan.\n\n" +
+    `Hozir: ${new Date(now + OFFSET_MS).toISOString().slice(0, 16).replace("T", " ")}, hafta kuni ${tashkentNow(now).day} (1 — dushanba, 7 — yakshanba), Toshkent vaqti.\n\n` +
+    "Faqat bitta JSON obyekt qaytar:\n" +
+    '- Vaqt aniq bo\'lsa: {"action":"times","dates":["2027-01-31 15:00"]}. Faqat bitta sana.\n' +
+    '- Soat noaniq bo\'lsa yoki takroriy yuborish so\'ralsa (bu yerda faqat bir marta yuboriladi): {"action":"ask","text":"qisqa savol"}\n' +
+    '- Gap vaqt haqida bo\'lmasa: {"action":"none"}\n\n' +
+    "Kun aytilmasa, shu soatning eng yaqin kelishini ol. «2 soatdan keyin» kabi gapni hozirgi vaqtdan hisobla. «Kechki 6» — 18:00.";
 }
 
 function parseSendTimesAnswer(text) {
   const json = /\{[\s\S]*\}/.exec(String(text || ""))?.[0];
   try {
     const answer = JSON.parse(json);
-    return ["times", "stop", "ask", "none"].includes(answer?.action) ? answer : null;
+    return ["times", "stop", "ask", "personal", "none"].includes(answer?.action) ? answer : null;
   } catch {
     return null;
   }
@@ -200,6 +212,6 @@ function parseSendTimesAnswer(text) {
 
 module.exports = {
   AI_HOURS_MODES, ALL_DAYS, DAY_NAMES,
-  buildSendTimesPrompt, formatDays, formatMoment, formatSendTimes, getAiHours, hasSendTimes, isAiWorkingTime,
+  buildOnceTimePrompt, buildSendTimesPrompt, formatDays, formatMoment, formatSendTimes, getAiHours, hasSendTimes, isAiWorkingTime,
   minGapSeconds, nextSendAt, normalizeSendTimes, parseHoursRange, parseSendTimesAnswer,
 };

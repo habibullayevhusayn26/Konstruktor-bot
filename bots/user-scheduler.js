@@ -20,6 +20,7 @@ const {
   AI_HOURS_MODES,
   ALL_DAYS,
   DAY_NAMES,
+  buildOnceTimePrompt,
   buildSendTimesPrompt,
   formatDays,
   formatMoment,
@@ -68,6 +69,8 @@ const MAIN_SCHEDULE = "main";
 const MAX_SCHEDULES = 10;
 const SCHEDULE_NAME_MAX = 30;
 const MAX_VARIANTS = 10;
+const MAX_PERSONAL_PLANS = 10;
+const ONCE_TIME_EXAMPLES = "«ertaga 10:00 da», «31-dekabr kechki 8 da», «2 soatdan keyin»";
 const FREE_MIN_GAP_SECONDS = 600;
 const LATE_SEND_MS = 60 * 60_000; // aniq vaqtdan shuncha kechikkan post yuborilmaydi
 const TIME_TALK_TTL_MS = 10 * 60_000;
@@ -477,6 +480,11 @@ function registerUserSchedulerSession(bot, options) {
   const scheduleName = (id = activeScheduleId) =>
     savedScheduleOf(id).name || (id === MAIN_SCHEDULE ? "Asosiy jadval" : "Jadval");
   const hasEnabledSchedule = () => scheduleIds().some((id) => getSchedule(id).enabled);
+  /** Shaxsiy chatlarga keyinroq yuboriladigan xabarlar, vaqti bo'yicha. */
+  const personalPlans = () => Object.entries(doc.personalPlans || {})
+    .map(([id, plan]) => ({ ...plan, id }))
+    .sort((left, right) => new Date(left.at) - new Date(right.at));
+  const hasPlannedWork = () => hasEnabledSchedule() || personalPlans().length > 0;
   /** Tanlangan jadvalga tegishli tugma ma'lumoti. */
   const scheduleData = (action, id = activeScheduleId) =>
     id === MAIN_SCHEDULE ? `userbot:${action}` : `userbot:${action}:${id}`;
@@ -1179,6 +1187,9 @@ function registerUserSchedulerSession(bot, options) {
           inline_keyboard: [
             [{ text: "📨 Barcha shaxsiy chatlarga", callback_data: "userbot:personal-all", style: "primary" }],
             [{ text: "👥 Chatlarni tanlash", callback_data: "userbot:personal-select", style: "primary" }],
+            ...(personalPlans().length
+              ? [[{ text: `🕘 Rejalashtirilganlar (${personalPlans().length})`, callback_data: "userbot:personal-plans", style: "primary" }]]
+              : []),
             [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
           ],
         },
@@ -1330,13 +1341,19 @@ function registerUserSchedulerSession(bot, options) {
 
     const message = pendingPersonalSend;
     pendingPersonalSend = null;
+    selectedPersonalPeerIds.clear();
+    await sendPersonalMessage(message, () => ctx.reply("Shaxsiy xabarlarni yuborish boshlandi."));
+  }
+
+  /** prepare tugagach, xabarlar fonda yuboriladi; prepare xato bersa, hech narsa yuborilmaydi. */
+  async function sendPersonalMessage(message, prepare) {
     sendingPersonalMessage = true;
     let completePersonalSend;
     personalSendCompletion = new Promise((resolve) => {
       completePersonalSend = resolve;
     });
     try {
-      await ctx.reply("Shaxsiy xabarlarni yuborish boshlandi.");
+      await prepare();
     } catch (error) {
       sendingPersonalMessage = false;
       personalSendCompletion = null;
@@ -1401,11 +1418,115 @@ function registerUserSchedulerSession(bot, options) {
         await notifyOwner("Shaxsiy xabar yuborishda xatolik yuz berdi. Akkaunt holatini tekshiring.");
       } finally {
         sendingPersonalMessage = false;
-        selectedPersonalPeerIds.clear();
         completePersonalSend();
         personalSendCompletion = null;
       }
     })();
+  }
+
+  async function deletePersonalPlan(id) {
+    await Bots.updateOne({ _id: doc._id, ownerId }, { $unset: { [`personalPlans.${id}`]: "" } });
+    delete doc.personalPlans[id];
+  }
+
+  async function runDuePersonalPlan() {
+    if (stopping || sendingPersonalMessage || !userClient) return;
+    const plan = personalPlans().find(({ at }) => new Date(at).getTime() <= Date.now());
+    if (!plan) return;
+    const about = `${formatMoment(plan.at)} ga rejalashtirilgan shaxsiy xabar`;
+    if (Date.now() - new Date(plan.at).getTime() > LATE_SEND_MS) {
+      await deletePersonalPlan(plan.id);
+      await notifyOwner(`⏰ ${about} yuborilmadi: bot o'sha payt ishlamayotgan edi. Kerak bo'lsa, qayta yuboring.`);
+      return;
+    }
+    await sendPersonalMessage(
+      { peerIds: plan.peerIds, text: plan.text, missing: 0, entities: convertFormattingEntities(plan.entities) },
+      async () => {
+        // Avval o'chiriladi: server shu payt o'chib yonsa ham, odamlarga ikki marta ketmaydi.
+        await deletePersonalPlan(plan.id);
+        await notifyOwner(`🕘 ${about} yuborilmoqda: ${plan.peerIds.length} ta chat.`);
+      },
+    );
+  }
+
+  async function promptPersonalTime(ctx) {
+    if (!pendingPersonalSend) {
+      await ctx.reply("Kutilayotgan shaxsiy xabar topilmadi. Xabarni qayta yozing.");
+      return;
+    }
+    if (personalPlans().length >= MAX_PERSONAL_PLANS) {
+      throw new Error(`ko'pi bilan ${MAX_PERSONAL_PLANS} ta xabarni rejalashtirish mumkin.`);
+    }
+    inputModes.set(ownerId, { type: "personal-time", message: pendingPersonalSend, turns: [] });
+    pendingPersonalSend = null;
+    await ctx.reply(`🕘 Qachon yuborilsin? Oddiy qilib yozing: ${ONCE_TIME_EXAMPLES}.\n/cancel — bekor qilish.`);
+  }
+
+  async function handlePersonalTime(ctx, mode, value) {
+    const retry = `Vaqtni tushunmadim yoki u o'tib ketgan. Masalan: ${ONCE_TIME_EXAMPLES}.`;
+    if (value.length > TIME_TALK_MAX_CHARS) {
+      await ctx.reply(retry);
+      return;
+    }
+    const turns = [...mode.turns, { role: "user", parts: [{ text: value }] }];
+    const answer = await askTimeAi(ctx, turns, buildOnceTimePrompt());
+    // AI o'ylayotganda foydalanuvchi bekor qilgan bo'lishi mumkin.
+    if (!answer || inputModes.get(ownerId) !== mode) return;
+    mode.turns = [...turns, { role: "model", parts: [{ text: JSON.stringify(answer) }] }].slice(-6);
+    if (answer.action === "ask" && typeof answer.text === "string" && answer.text.trim()) {
+      await ctx.reply(answer.text.trim().slice(0, 500));
+      return;
+    }
+    const times = answer.action === "times" ? normalizeSendTimes({ dates: answer.dates }) : null;
+    if (times?.dates.length !== 1) {
+      await ctx.reply(retry);
+      return;
+    }
+    const id = `p${crypto.randomBytes(4).toString("hex")}`;
+    const { text, rawEntities, peerIds } = mode.message;
+    const plan = { text, entities: rawEntities, peerIds, at: times.dates[0] };
+    const result = await Bots.updateOne({ _id: doc._id, ownerId }, { $set: { [`personalPlans.${id}`]: plan } });
+    if (result?.matchedCount !== 1) throw new Error("Rejani saqlab bo'lmadi. Qayta urinib ko'ring.");
+    doc.personalPlans = { ...doc.personalPlans, [id]: plan };
+    inputModes.delete(ownerId);
+    selectedPersonalPeerIds.clear();
+    startScheduler();
+    await ctx.reply(
+      `✅ Xabar rejalashtirildi.\n\n🕘 ${formatMoment(plan.at)} (Toshkent vaqti)\n👥 Qabul qiluvchilar: ${peerIds.length} ta shaxsiy chat\n\n` +
+        "Bir marta yuboriladi.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "❌ Bekor qilish", callback_data: `userbot:personal-plan-cancel:${id}`, style: "danger" }],
+            [{ text: "⬅️ Asosiy menyu", callback_data: "userbot:home" }],
+          ],
+        },
+      },
+    );
+  }
+
+  async function showPersonalPlans(ctx) {
+    const plans = personalPlans();
+    await ctx.reply(
+      `🕘 <b>REJALASHTIRILGAN SHAXSIY XABARLAR</b>\n\n` +
+        (plans.length
+          ? plans.map(({ at, peerIds, text, entities }, index) =>
+              `${index + 1}. <b>${formatMoment(at)}</b> · ${peerIds.length} ta chat\n${shortHtml(text, entities, 60)}`).join("\n\n")
+          : "Hozircha rejalashtirilgan xabar yo'q."),
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            ...plans.map(({ id, at }, index) => [{
+              text: `❌ ${index + 1}. ${formatMoment(at)} — bekor qilish`,
+              callback_data: `userbot:personal-plan-cancel:${id}`,
+              style: "danger",
+            }]),
+            [{ text: "⬅️ Orqaga", callback_data: "userbot:personal" }],
+          ],
+        },
+      },
+    );
   }
 
   async function availableTargets(kind, client = userClient) {
@@ -2871,12 +2992,14 @@ function registerUserSchedulerSession(bot, options) {
 
   function scheduleNextRun() {
     stopScheduler();
-    if (stopping || !userClient || !hasEnabledSchedule()) return;
-    const dueAt = Math.min(...scheduleIds()
-      .map((id) => getSchedule(id))
-      .filter((schedule) => schedule.enabled && schedule.nextRunAt)
-      .map((schedule) => new Date(schedule.nextRunAt).getTime())
-      .filter(Number.isFinite));
+    if (stopping || !userClient || !hasPlannedWork()) return;
+    const dueAt = Math.min(...[
+      ...scheduleIds()
+        .map((id) => getSchedule(id))
+        .filter((schedule) => schedule.enabled && schedule.nextRunAt)
+        .map((schedule) => schedule.nextRunAt),
+      ...personalPlans().map((plan) => plan.at),
+    ].map((at) => new Date(at).getTime()).filter(Number.isFinite));
     const delay = sending || !Number.isFinite(dueAt)
       ? RUNNER_INTERVAL_MS
       : Math.max(1_000, Math.min(RUNNER_INTERVAL_MS, dueAt - Date.now()));
@@ -2888,6 +3011,9 @@ function registerUserSchedulerSession(bot, options) {
   }
 
   function runSchedulerCheck() {
+    runDuePersonalPlan().catch((error) => {
+      console.error(`User scheduler ${doc._id} rejalashtirilgan shaxsiy xabarni yubora olmadi:`, error.message);
+    });
     runDueSchedules()
       .catch((error) => {
         console.error(`User scheduler ${doc._id} ishga tushmadi:`, error.message);
@@ -2898,7 +3024,7 @@ function registerUserSchedulerSession(bot, options) {
   /** Jadvallardan biri o'zgarganda ham chaqiriladi: qolganlari ishlashda davom etadi. */
   function startScheduler() {
     stopScheduler();
-    if (stopping || !userClient || !hasEnabledSchedule()) return;
+    if (stopping || !userClient || !hasPlannedWork()) return;
     runSchedulerCheck();
   }
 
@@ -3364,6 +3490,10 @@ function registerUserSchedulerSession(bot, options) {
     for (const id of scheduleIds()) {
       await saveSchedule({ enabled: false, nextRunAt: null, chatIds: [] }, id);
     }
+    if (personalPlans().length) {
+      await Bots.updateOne({ _id: doc._id, ownerId }, { $set: { personalPlans: {} } });
+      doc.personalPlans = {};
+    }
     resetAiState();
     await waitForSend();
     await cancelMiniAppLogin();
@@ -3594,6 +3724,18 @@ function registerUserSchedulerSession(bot, options) {
         await promptPersonalMessage(ctx, [...selectedPersonalPeerIds]);
       } else if (action === "personal-send") {
         await confirmPersonalSend(ctx);
+      } else if (action === "personal-later") {
+        await promptPersonalTime(ctx);
+      } else if (action === "personal-plans") {
+        await showPersonalPlans(ctx);
+      } else if (action === "personal-plan-cancel") {
+        if (!Object.hasOwn(doc.personalPlans || {}, args[0] || "")) {
+          await ctx.reply("Bu xabar allaqachon yuborilgan yoki bekor qilingan.");
+          return;
+        }
+        await deletePersonalPlan(args[0]);
+        await ctx.reply("❌ Rejalashtirilgan xabar bekor qilindi.");
+        await showPersonalPlans(ctx);
       } else if (action === "personal-send-cancel") {
         pendingPersonalSend = null;
         selectedPersonalPeerIds.clear();
@@ -3879,6 +4021,41 @@ function registerUserSchedulerSession(bot, options) {
     );
   }
 
+  /** Vaqt haqidagi gapni AI'ga beradi. Javob bo'lmasa, sababini foydalanuvchiga o'zi aytib, null qaytaradi. */
+  async function askTimeAi(ctx, turns, systemText) {
+    if (timeTalk.busy) {
+      await ctx.reply("⏳ Oldingi xabaringizni o'qiyapman, biroz kuting.");
+      return;
+    }
+    const day = tashkentDay();
+    if (timeTalk.day !== day) Object.assign(timeTalk, { day, count: 0 });
+    if (timeTalk.count >= TIME_TALK_PER_DAY) {
+      await ctx.reply("Bugun juda ko'p so'rov yubordingiz. Ertaga davom eting.");
+      return;
+    }
+    timeTalk.busy = true;
+    timeTalk.count += 1;
+    try {
+      bot.api("sendChatAction", { chat_id: ownerId, action: "typing" }).catch(() => {});
+      const data = await generateMtprotoAiAnswer({
+        contents: turns,
+        systemInstruction: { parts: [{ text: systemText }] },
+        generationConfig: { temperature: 0, responseMimeType: "application/json" },
+      }).catch((error) => {
+        console.error(`User scheduler ${doc._id} vaqtni AI o'qiy olmadi:`, error.message);
+        return null;
+      });
+      if (!data) {
+        await ctx.reply("⚠️ AI hozir ishlamayapti. Birozdan keyin qayta yozing.");
+        return null;
+      }
+      return parseSendTimesAnswer((data.candidates?.[0]?.content?.parts || [])
+        .filter((part) => typeof part.text === "string" && !part.thought).map((part) => part.text).join("")) || { action: "none" };
+    } finally {
+      timeTalk.busy = false;
+    }
+  }
+
   /** Post vaqtini foydalanuvchi oddiy gap bilan aytadi, AI uni jadvalga aylantiradi. */
   async function handleTimeTalk(ctx, value) {
     // Bir so'zli matn kod yoki parol bo'lishi mumkin: u AI'ga yuborilmaydi.
@@ -3889,80 +4066,49 @@ function registerUserSchedulerSession(bot, options) {
       await ctx.reply(help);
       return;
     }
-    if (timeTalk.busy) {
-      await ctx.reply("⏳ Oldingi xabaringizni o'qiyapman, biroz kuting.");
-      return;
-    }
-    const day = tashkentDay();
-    if (timeTalk.day !== day) Object.assign(timeTalk, { day, count: 0 });
-    if (timeTalk.count >= TIME_TALK_PER_DAY) {
-      await ctx.reply("Bugun juda ko'p so'rov yubordingiz. Ertaga davom eting yoki intervalni /start orqali sozlang.");
-      return;
-    }
     if (Date.now() - timeTalk.at > TIME_TALK_TTL_MS) timeTalk.turns = [];
-    timeTalk.busy = true;
-    timeTalk.count += 1;
-    try {
-      bot.api("sendChatAction", { chat_id: ownerId, action: "typing" }).catch(() => {});
-      const ids = scheduleIds();
-      const turns = [...timeTalk.turns, { role: "user", parts: [{ text: value }] }];
-      const data = await generateMtprotoAiAnswer({
-        contents: turns,
-        systemInstruction: {
-          parts: [{
-            text: buildSendTimesPrompt({
-              schedules: ids.map((id) => {
-                const { enabled, sendTimes } = getSchedule(id);
-                return {
-                  name: scheduleName(id),
-                  active: id === activeScheduleId,
-                  enabled,
-                  times: hasSendTimes(sendTimes) ? { weekly: sendTimes.weekly || [], dates: sendTimes.dates || [] } : null,
-                };
-              }),
-            }),
-          }],
-        },
-        generationConfig: { temperature: 0, responseMimeType: "application/json" },
-      }).catch((error) => {
-        console.error(`User scheduler ${doc._id} post vaqtini AI o'qiy olmadi:`, error.message);
-        return null;
-      });
-      if (!data) {
-        await ctx.reply("⚠️ AI hozir ishlamayapti. Birozdan keyin qayta yozing yoki intervalni /start orqali sozlang.");
-        return;
-      }
-      const raw = (data.candidates?.[0]?.content?.parts || [])
-        .filter((part) => typeof part.text === "string" && !part.thought).map((part) => part.text).join("");
-      const answer = parseSendTimesAnswer(raw);
-      if (answer) {
-        timeTalk.turns = [...turns, { role: "model", parts: [{ text: JSON.stringify(answer) }] }].slice(-6);
-        timeTalk.at = Date.now();
-      }
-      if (answer?.action === "ask" && typeof answer.text === "string" && answer.text.trim()) {
-        await ctx.reply(answer.text.trim().slice(0, 500));
-        return;
-      }
-      if (answer?.action !== "times" && answer?.action !== "stop") {
-        await ctx.reply(help);
-        return;
-      }
-      const id = answer.schedule == null ? activeScheduleId : ids[Number(answer.schedule)];
-      if (!id || !scheduleExists(id)) {
-        await ctx.reply("Qaysi jadval ekanini tushunmadim. Jadval nomini ham yozing.");
-        return;
-      }
-      activeScheduleId = id;
-      if (answer.action === "stop") {
-        await saveSchedule({ enabled: false, nextRunAt: null }, id);
-        startScheduler();
-        await ctx.reply(`⏸ «${scheduleName(id)}» to'xtatildi.`);
-        return;
-      }
-      await applySendTimes(ctx, id, normalizeSendTimes(answer));
-    } finally {
-      timeTalk.busy = false;
+    const ids = scheduleIds();
+    const turns = [...timeTalk.turns, { role: "user", parts: [{ text: value }] }];
+    const answer = await askTimeAi(ctx, turns, buildSendTimesPrompt({
+      schedules: ids.map((id) => {
+        const { enabled, sendTimes } = getSchedule(id);
+        return {
+          name: scheduleName(id),
+          active: id === activeScheduleId,
+          enabled,
+          times: hasSendTimes(sendTimes) ? { weekly: sendTimes.weekly || [], dates: sendTimes.dates || [] } : null,
+        };
+      }),
+    }));
+    if (!answer) return;
+    timeTalk.turns = [...turns, { role: "model", parts: [{ text: JSON.stringify(answer) }] }].slice(-6);
+    timeTalk.at = Date.now();
+    if (answer.action === "ask" && typeof answer.text === "string" && answer.text.trim()) {
+      await ctx.reply(answer.text.trim().slice(0, 500));
+      return;
     }
+    if (answer.action === "personal") {
+      await ctx.reply("✉️ Shaxsiy chatlarga yuborish uchun: chatlarni tanlang, xabarni yozing va «🕘 Keyinroq yuborish» ni bosing.");
+      await showPersonalMenu(ctx);
+      return;
+    }
+    if (answer.action !== "times" && answer.action !== "stop") {
+      await ctx.reply(help);
+      return;
+    }
+    const id = answer.schedule == null ? activeScheduleId : ids[Number(answer.schedule)];
+    if (!id || !scheduleExists(id)) {
+      await ctx.reply("Qaysi jadval ekanini tushunmadim. Jadval nomini ham yozing.");
+      return;
+    }
+    activeScheduleId = id;
+    if (answer.action === "stop") {
+      await saveSchedule({ enabled: false, nextRunAt: null }, id);
+      startScheduler();
+      await ctx.reply(`⏸ «${scheduleName(id)}» to'xtatildi.`);
+      return;
+    }
+    await applySendTimes(ctx, id, normalizeSendTimes(answer));
   }
 
   async function applySendTimes(ctx, id, sendTimes) {
@@ -4127,6 +4273,7 @@ function registerUserSchedulerSession(bot, options) {
         text: personalText,
         missing: 0,
         entities: convertFormattingEntities(message.entities),
+        rawEntities: Array.isArray(message.entities) ? message.entities : [],
       };
       const preview = personalText.length > 300
         ? `${personalText.slice(0, 300)}…`
@@ -4143,6 +4290,7 @@ function registerUserSchedulerSession(bot, options) {
           reply_markup: {
             inline_keyboard: [
               [{ text: "✅ Tasdiqlash va yuborish", callback_data: "userbot:personal-send", style: "success" }],
+              ...(AiKeys ? [[{ text: "🕘 Keyinroq yuborish", callback_data: "userbot:personal-later", style: "primary" }]] : []),
               [{ text: "❌ Bekor qilish", callback_data: "userbot:personal-send-cancel", style: "danger" }],
             ],
           },
@@ -4244,6 +4392,9 @@ function registerUserSchedulerSession(bot, options) {
         const result = await tolovPayments.create(ownerId, { purpose: "balance", amount });
         inputModes.delete(ownerId);
         await replyAutoPayment(ctx, result);
+        return;
+      } else if (mode.type === "personal-time") {
+        await handlePersonalTime(ctx, mode, value);
         return;
       } else if (mode.type === "ai-hours") {
         await saveAiHours(parseHoursRange(value));
@@ -4620,6 +4771,7 @@ function registerUserScheduler(bot, options) {
       aiLeadNotify: record.aiLeadNotify !== false,
       aiEndNotifiedFor: record.aiEndNotifiedFor || "",
       extraSchedules: record.extraSchedules || {},
+      personalPlans: record.personalPlans || {},
       userStats: record.userStats || null,
     };
     // Premium holati har safar muddatdan hisoblanadi: runtime uzoq ishlasa
@@ -5145,7 +5297,8 @@ function registerUserScheduler(bot, options) {
       userSessionEncrypted: { $exists: true },
     }).toArray();
     const hasSchedule = (record) =>
-      [record.userSchedule, ...Object.values(record.extraSchedules || {})].some((schedule) => schedule?.enabled);
+      [record.userSchedule, ...Object.values(record.extraSchedules || {})].some((schedule) => schedule?.enabled) ||
+      Object.keys(record.personalPlans || {}).length > 0;
     // Jadvali yo'q, lekin AI agenti ishlayotgan akkauntlar ham qayta ulanadi:
     // aks holda server yangilangach, egasi botga yozmaguncha AI jim qolardi.
     const hasAiAgent = (record) => Boolean(AiKeys && AiUsers) && record.aiEnabled !== false && (
