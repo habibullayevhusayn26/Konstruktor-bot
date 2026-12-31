@@ -7,14 +7,17 @@
 - **Auto xabar** — chatlarni tanlash, xabarni rejalashtirish, interval, jadval,
   ko'rib chiqish va yuborishni boshlash yoki to'xtatish
 - **Shaxsiydan xabar** — akkauntdagi mavjud shaxsiy chatlardan bir nechtasini
-  tanlash yoki barcha shaxsiy chatlarni tanlab, bittadan matnli xabar yuborish.
+  tanlash yoki barcha shaxsiy chatlarni tanlab, bittadan xabar yuborish: matn, izohli media, albom yoki yangi formatdagi xabar.
   Chatlarni tanlash alohida Telegram Mini App oynasida ochiladi; ro'yxatni
   qidirish va bir nechta chatni belgilash mumkin. Yuborishdan oldin xabar va
   qabul qiluvchilar soni ko'rib chiqilib tasdiqlanadi; guruhlar, kanallar va
   botlar chiqarib tashlanadi. Tasdiqlash oynasidagi **Keyinroq yuborish** orqali xabar
   bir marta, aytilgan vaqtda yuboriladi («ertaga 10:00 da»). Rejalar shu bo'limdagi
   **Rejalashtirilganlar** ro'yxatida turadi va vaqti kelguncha bekor qilinadi. Qabul
-  qiluvchilar rejalashtirilgan paytdagi ro'yxat bo'yicha olinadi.
+  qiluvchilar rejalashtirilgan paytdagi ro'yxat bo'yicha olinadi. Xabar Telegram'ning native
+  copy/forward amali bilan o'zgarmasdan ketadi; buning uchun u ulangan akkauntning o'zidan
+  botga yuborilishi va yuborilguncha chatdan o'chirilmasligi kerak (oddiy matn bundan mustasno).
+  **Istisnolar** ro'yxatidagi chatlarga «Barcha shaxsiy chatlarga» yuborishda xabar bormaydi.
 - **Biznes ma'lumotlari** — AI agent mijozlarga javobda tayanadigan narx, manzil,
   ish vaqti, aloqa va savol-javoblar
 - **Statistika** — bugungi, 7 kunlik va jami yuborishlar, AI javoblari, mijozlar

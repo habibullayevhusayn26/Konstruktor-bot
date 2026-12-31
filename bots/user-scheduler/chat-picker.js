@@ -6,6 +6,10 @@
   const $ = (id) => document.getElementById(id);
   const list = $("chatList");
   const selected = new Set();
+  // Istisno rejimi: belgilangan chatlarga «Barchasiga» yuborishda xabar bormaydi.
+  const excluding = new URLSearchParams(window.location.search).get("mode") === "exclude";
+  const saveLabel = excluding ? "Istisnolarni saqlash" : "Tanlovni saqlash";
+  let loaded = false;
   let targets = [];
 
   function setStatus(message, type = "") {
@@ -19,6 +23,12 @@
     $("summary").textContent = "";
     return;
   }
+
+  if (excluding) {
+    document.title = "Istisnolarni tanlash";
+    $("title").textContent = "Kimga yuborilmasin?";
+  }
+  $("saveBtn").textContent = saveLabel;
 
   telegram.ready();
   telegram.expand();
@@ -54,15 +64,18 @@
     return targets.filter((target) => target.title.toLocaleLowerCase().includes(query));
   }
 
+  /** Istisnolarni butunlay bo'shatib saqlash ham mumkin. */
+  function canSave() {
+    return loaded && (excluding || selected.size > 0);
+  }
+
   function updateSummary() {
     const visible = visibleTargets().length;
     $("summary").textContent =
-      `${targets.length} ta shaxsiy chat · ${selected.size} ta tanlandi` +
+      `${targets.length} ta shaxsiy chat · ${selected.size} ta ${excluding ? "istisno" : "tanlandi"}` +
       (visible !== targets.length ? ` · ${visible} ta topildi` : "");
-    $("saveBtn").disabled = selected.size === 0;
-    $("saveBtn").textContent = selected.size
-      ? `Tanlovni saqlash (${selected.size})`
-      : "Tanlovni saqlash";
+    $("saveBtn").disabled = !canSave();
+    $("saveBtn").textContent = selected.size ? `${saveLabel} (${selected.size})` : saveLabel;
   }
 
   function render() {
@@ -115,19 +128,21 @@
   $("saveBtn").addEventListener("click", async () => {
     const button = $("saveBtn");
     button.disabled = true;
-    setStatus("Tanlov saqlanmoqda…");
+    setStatus("Saqlanmoqda…");
     try {
-      const result = await request("select-private-chats", {
+      const result = await request(excluding ? "exclude-private-chats" : "select-private-chats", {
         peerIds: [...selected],
       });
-      setStatus(`${result.selectedCount} ta chat tanlandi. Bot chatiga qayting.`, "success");
+      setStatus(excluding
+        ? `${result.excludedCount} ta chat istisno qilindi. Bot chatiga qayting.`
+        : `${result.selectedCount} ta chat tanlandi. Bot chatiga qayting.`, "success");
       try {
         telegram.HapticFeedback?.notificationOccurred("success");
       } catch {}
       window.setTimeout(() => telegram.close(), 450);
     } catch (error) {
       setStatus(error.message, "error");
-      button.disabled = selected.size === 0;
+      button.disabled = !canSave();
       try {
         telegram.HapticFeedback?.notificationOccurred("error");
       } catch {}
@@ -140,8 +155,9 @@
     try {
       const result = await request("private-chats");
       targets = Array.isArray(result.targets) ? result.targets : [];
-      (Array.isArray(result.selectedPeerIds) ? result.selectedPeerIds : [])
-        .forEach((peerId) => selected.add(peerId));
+      const initial = excluding ? result.excludedPeerIds : result.selectedPeerIds;
+      (Array.isArray(initial) ? initial : []).forEach((peerId) => selected.add(peerId));
+      loaded = true;
       setStatus("");
       render();
     } catch (error) {

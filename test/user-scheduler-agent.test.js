@@ -11,7 +11,17 @@ const {
   isAiWorkingTime, minGapSeconds, nextSendAt, normalizeSendTimes, parseHoursRange,
 } = require("../bots/user-scheduler/time-rules");
 
+const crypto = require("node:crypto");
+
 const USER = 77;
+
+function initDataFor(userId) {
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: userId }) });
+  const check = [...params].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, value]) => `${key}=${value}`).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update("test-token").digest();
+  params.set("hash", crypto.createHmac("sha256", secret).update(check).digest("hex"));
+  return params.toString();
+}
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(condition, label = "shart") {
   const deadline = Date.now() + 5_000;
@@ -44,7 +54,7 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
   process.env.TELEGRAM_API_ID = "1";
   process.env.TELEGRAM_API_HASH = "hash";
   const store = createStore(record);
-  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], invoked: [], outgoing: null, incoming: null, nextId: 1000 };
+  const ctx = { store, requests: [], sent: [], replies: [], ownerMessages: [], invoked: [], source: [], apiCalls: [], outgoing: null, incoming: null, nextId: 1000 };
   global.fetch = async (_url, { body }) => {
     ctx.requests.push(JSON.parse(body));
     const result = await answer(ctx.requests.length);
@@ -69,6 +79,19 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
     addEventHandler(handler, event) {
       if (event.incoming) ctx.incoming = handler;
       else ctx.outgoing = handler;
+    },
+    async getMessages(_peer, { ids }) { return ids ? ctx.source.filter((item) => ids.includes(item.id)) : [...ctx.source].reverse(); },
+    async copyMessages(dialog, { messages }) {
+      return messages.map((id) => {
+        ctx.sent.push({ peer: dialog, copied: id });
+        return { id: ctx.nextId++ };
+      });
+    },
+    async forwardMessages(dialog, { messages }) {
+      return messages.map((id) => {
+        ctx.sent.push({ peer: dialog, forwarded: id });
+        return { id: ctx.nextId++ };
+      });
     },
     async invoke(request) { ctx.invoked.push(request.className); },
     async sendMessage(peer, params) {
@@ -103,11 +126,12 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
     encryptSecret: (value) => value,
     decryptSecret: (value) => value,
     createTelegramClient: () => client,
+    publicApiBaseUrl: "https://bots.example",
     createSessionBot: (token, options) => {
       const session = new BotConstructor(token, options);
       session.sendMessage = async (chatId, text, sendOptions) => { ctx.replies.push({ chatId, text, options: sendOptions }); };
       session.answerCallbackQuery = async () => true;
-      session.api = async () => ({});
+      session.api = async (method, payload) => { ctx.apiCalls.push({ method, payload }); return {}; };
       return session;
     },
   });
@@ -122,6 +146,9 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
   ctx.runtime = runtime;
   ctx.text = (text) => bot.processUpdate({
     message: { message_id: ctx.nextId++, chat: { id: USER, type: "private" }, from: { id: USER }, text },
+  });
+  ctx.send = (message) => bot.processUpdate({
+    message: { message_id: ctx.nextId++, chat: { id: USER, type: "private" }, from: { id: USER }, ...message },
   });
   ctx.click = (data) => bot.processUpdate({
     callback_query: { id: "c", from: { id: USER }, message: { chat: { id: USER, type: "private" }, message_id: 1 }, data },
@@ -557,4 +584,79 @@ test("a due private message is sent once after a restart and a badly delayed one
   assert.deepEqual(personalSent(bot), [[88, "Aksiya"], [99, "Aksiya"]]);
   assert.deepEqual(bot.store.record.personalPlans, {});
   assert.ok(bot.replies.some((item) => /yuborilmadi: bot o'sha payt/.test(item.text)));
+});
+
+const askedForMessage = (bot, count) =>
+  until(() => new RegExp(`Qabul qiluvchilar: ${count} ta`).test(bot.replies.at(-1).text), "xabar so'raldi");
+const deliveries = (bot) => bot.sent.map(({ peer, copied, forwarded, text }) => [peer.entity.id, copied ?? forwarded ?? text]);
+
+test("private messages keep media, captions, albums and rich formatting by copying the original", async (t) => {
+  const bot = await setup(t, { record: premium, dialogs: people });
+  const date = 1_800_000_000;
+  const media = { className: "MessageMediaDocument" };
+  bot.source = [
+    { id: 4, out: true, date, message: "Boshqa izoh", media },
+    { id: 5, out: true, date, message: "Aksiya 🔥", media },
+    { id: 6, out: false, date, message: "Aksiya 🔥", media }, // botning o'z javobi
+    { id: 7, out: true, date: date + 5, message: "Albom", media, groupedId: 1n },
+    { id: 8, out: true, date: date + 5, message: "", media, groupedId: 1n },
+    { id: 9, out: true, date: date + 9, message: "", richMessage: {} },
+  ];
+  const sendAll = async (messages) => {
+    bot.sent.length = 0;
+    await bot.click("userbot:personal-all");
+    await askedForMessage(bot, 2);
+    for (const message of messages) await bot.send(message);
+    await until(() => /XABAR KO'RINISHI/.test(bot.replies.at(-1).text), "ko'rinish");
+    await bot.click("userbot:personal-send");
+    await until(() => /yuborish yakunlandi/.test(bot.replies.at(-1).text), "hisobot");
+  };
+  await sendAll([{ date, video: {}, caption: "Aksiya 🔥" }]);
+  assert.deepEqual(deliveries(bot), [[88, 5], [99, 5]]);
+  assert.equal(bot.apiCalls.filter((call) => call.method === "copyMessage").length, 1);
+
+  await sendAll([
+    { date: date + 5, photo: [{}], caption: "Albom", media_group_id: "1" },
+    { date: date + 5, photo: [{}], media_group_id: "1" },
+  ]);
+  assert.deepEqual(deliveries(bot), [[88, 7], [88, 8], [99, 7], [99, 8]]);
+
+  await sendAll([{ date: date + 9, rich_message: {}, forward_origin: { type: "channel" } }]);
+  assert.deepEqual(bot.sent.map((item) => item.forwarded), [9, 9]);
+});
+
+test("a private media message that cannot be matched for certain is never sent", async (t) => {
+  const bot = await setup(t, { record: premium, dialogs: people });
+  const media = { className: "MessageMediaPhoto" };
+  bot.source = [1, 2].map((id) => ({ id, out: true, date: 100, message: "", media }));
+  await bot.click("userbot:personal-all");
+  await askedForMessage(bot, 2);
+  await bot.send({ date: 100, photo: [{}] });
+  assert.match(bot.replies.at(-1).text, /aniq topib bo'lmadi/);
+  await bot.click("userbot:personal-send");
+  assert.equal(bot.sent.length, 0);
+});
+
+test("excluded chats are skipped when sending to everyone, also in scheduled messages", async (t) => {
+  const bot = await setup(t, {
+    record: { ...premium, personalPlans: {
+      p1: { text: "Reja", entities: [], peerIds: ["88", "99"], all: true, at: new Date(Date.now() + 400).toISOString() },
+    } },
+    dialogs: people,
+  });
+  const initData = initDataFor(USER);
+  await bot.click("userbot:personal-all");
+  await askedForMessage(bot, 2);
+  assert.ok(bot.buttons().some((button) => button.web_app?.url.endsWith("/user-scheduler/chats/1?mode=exclude")));
+  assert.deepEqual(await bot.runtime.handleApiRequest("exclude-private-chats", { initData, peerIds: ["88", "12345"] }), { excludedCount: 1 });
+  await askedForMessage(bot, 1);
+  assert.deepEqual((await bot.runtime.handleApiRequest("private-chats", { initData })).excludedPeerIds, ["88"]);
+  await until(() => bot.replies.some((item) => /yuborish yakunlandi/.test(item.text)), "reja");
+  assert.deepEqual(deliveries(bot), [[99, "Reja"]]);
+  await bot.text("Salom");
+  await bot.click("userbot:personal-send");
+  await until(() => bot.sent.length === 2, "yuborildi");
+  assert.deepEqual(deliveries(bot)[1], [99, "Salom"]);
+  await bot.runtime.handleApiRequest("exclude-private-chats", { initData, peerIds: [] });
+  assert.deepEqual(bot.store.record.personalExcluded, []);
 });

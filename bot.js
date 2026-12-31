@@ -452,7 +452,7 @@ async function readUserSchedulerApiBody(request) {
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 16 * 1024) {
+    if (size > 64 * 1024) {
       const error = new Error("So'rov hajmi juda katta.");
       error.statusCode = 413;
       throw error;
@@ -606,7 +606,7 @@ async function startHealthServer(mother) {
     }
 
     const userLoginMatch = routePath.match(
-      /^\/user-scheduler\/api\/(\d+)\/(status|start|code|password|email|email-code|cancel|private-chats|select-private-chats)$/,
+      /^\/user-scheduler\/api\/(\d+)\/(status|start|code|password|email|email-code|cancel|private-chats|select-private-chats|exclude-private-chats)$/,
     );
     if (userLoginMatch) {
       if (request.method !== "POST") {
