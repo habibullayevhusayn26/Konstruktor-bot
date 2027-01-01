@@ -34,9 +34,16 @@ const {
   parseHoursRange,
   parseSendTimesAnswer,
 } = require("./user-scheduler/time-rules");
+const {
+  MAX_INTERVAL_SECONDS,
+  MIN_INTERVAL_SECONDS,
+  TARIFF_NAMES,
+  chatsText,
+  durationText,
+  getTariffLimits,
+  parseInterval,
+} = require("./user-scheduler/tariff-limits");
 
-const MIN_INTERVAL_SECONDS = 10;
-const MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60;
 const DIALOG_LIMIT = 500;
 const PRIVATE_CHAT_PAGE_SIZE = 10;
 const RUNNER_INTERVAL_MS = 15_000;
@@ -66,15 +73,11 @@ const AI_PAUSE_OPTIONS = [0, 15, 30, 60, 180]; // daqiqa
 const AI_PAUSE_DEFAULT = 30;
 const LEAD_REPEAT_MS = 30 * 60 * 1000;
 const MAIN_SCHEDULE = "main";
-const MAX_SCHEDULES = 10;
 const SCHEDULE_NAME_MAX = 30;
-const MAX_VARIANTS = 10;
-const MAX_PERSONAL_PLANS = 10;
 const MAX_PERSONAL_EXCLUDED = 5_000;
 const SOURCE_LOOKUP_DELAYS_MS = [300, 700, 1_500];
 const MEDIA_FIELDS = ["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"];
 const ONCE_TIME_EXAMPLES = "«ertaga 10:00 da», «31-dekabr kechki 8 da», «2 soatdan keyin»";
-const FREE_MIN_GAP_SECONDS = 600;
 const LATE_SEND_MS = 60 * 60_000; // aniq vaqtdan shuncha kechikkan post yuborilmaydi
 const TIME_TALK_TTL_MS = 10 * 60_000;
 const TIME_TALK_MAX_CHARS = 500;
@@ -247,22 +250,6 @@ const EMPTY_SCHEDULE = Object.freeze({
   nextRunAt: null,
   lastSentAt: null,
 });
-
-function parseInterval(value) {
-  const match = String(value).trim().match(/^(\d{1,3}):([0-5]\d)(?::([0-5]\d))?$/);
-  if (!match) throw new Error("Intervalni soat:daqiqa:soniya formatida yuboring, masalan 00:00:10.");
-  const seconds =
-    Number(match[1]) * 60 * 60 +
-    Number(match[2]) * 60 +
-    Number(match[3] || 0);
-  if (seconds < MIN_INTERVAL_SECONDS) {
-    throw new Error("Eng qisqa interval 10 soniya (00:00:10).");
-  }
-  if (seconds > MAX_INTERVAL_SECONDS) {
-    throw new Error("Interval 30 kundan oshmasin.");
-  }
-  return seconds;
-}
 
 function getDialogKind(dialog) {
   const entity = dialog?.entity;
@@ -477,6 +464,18 @@ function registerUserSchedulerSession(bot, options) {
   const isOwnerPrivateChat = (ctx) =>
     ctx.chat?.type === "private" && ctx.from?.id === ownerId;
 
+  /** Hozirgi tarif qoidalari. Egasi o'zgartirsa, ishlab turgan sessiyada ham darhol yangilanadi. */
+  const tariffLimits = () => getTariffLimits(options.getPremiumSettings());
+  const limits = () => tariffLimits()[doc.premium ? "premium" : "free"];
+  const tariffName = () => TARIFF_NAMES[doc.premium ? "premium" : "free"];
+  const describeTariff = (tariff) => {
+    const { chats, intervalSeconds } = tariffLimits()[tariff];
+    return `${chatsText(chats)}, ${durationText(intervalSeconds)} interval`;
+  };
+  const premiumButton = () => ({
+    inline_keyboard: [[{ text: "⭐ Premium tarif", callback_data: "premium:show", style: "success" }]],
+  });
+
   const scheduleIds = () => [MAIN_SCHEDULE, ...Object.keys(doc.extraSchedules || {})];
   const scheduleExists = (id) => id === MAIN_SCHEDULE || Boolean(doc.extraSchedules?.[id]);
   const savedScheduleOf = (id) => (id === MAIN_SCHEDULE ? doc.userSchedule : doc.extraSchedules?.[id]) || {};
@@ -553,23 +552,21 @@ function registerUserSchedulerSession(bot, options) {
 
   /** Vaqt sozlamasidagi xato matni; hammasi joyida bo'lsa bo'sh. */
   function timingProblem(schedule) {
-    const minimum = doc.premium ? MIN_INTERVAL_SECONDS : FREE_MIN_GAP_SECONDS;
+    const minimum = limits().intervalSeconds;
     if (hasSendTimes(schedule.sendTimes)) {
       if (!nextSendAt(schedule.sendTimes)) return "Belgilangan sana o'tib ketgan. Yangi vaqtni shu chatga yozing.";
       return minGapSeconds(schedule.sendTimes) < minimum
-        ? "Bepul tarifda yuborishlar orasi kamida 10 daqiqa bo'lsin."
+        ? `${tariffName()} tarifda yuborishlar orasi kamida ${durationText(minimum)} bo'lsin.`
         : "";
     }
     const seconds = Number(schedule.intervalSeconds);
     if (Number.isInteger(seconds) && seconds >= minimum && seconds <= MAX_INTERVAL_SECONDS) return "";
-    return doc.premium
-      ? "Interval noto'g'ri. Eng qisqa interval — 10 soniya."
-      : "Bepul tarifda eng qisqa interval — 10 daqiqa.";
+    return `${tariffName()} tarifda eng qisqa interval — ${durationText(minimum)}.`;
   }
 
   async function createSchedule() {
     const id = `s${crypto.randomBytes(4).toString("hex")}`;
-    const schedule = { ...EMPTY_SCHEDULE, intervalSeconds: 600, name: `Jadval ${scheduleIds().length + 1}` };
+    const schedule = { ...EMPTY_SCHEDULE, intervalSeconds: Math.max(600, limits().intervalSeconds), name: `Jadval ${scheduleIds().length + 1}` };
     await Bots.updateOne({ _id: doc._id, ownerId }, { $set: { [`extraSchedules.${id}`]: schedule } });
     doc.extraSchedules = { ...doc.extraSchedules, [id]: schedule };
     activeScheduleId = id;
@@ -757,7 +754,7 @@ function registerUserSchedulerSession(bot, options) {
     await ctx.reply(
       `🗂 <b>JADVALLAR</b>\n\nHar bir jadvalning o'z xabari, chatlari va intervali bor. ` +
         `Ochish uchun jadvalni bosing.\n\n✏️ Hozir tanlangan: <b>${escapeHtml(scheduleName())}</b>` +
-        (doc.premium ? "" : "\n\n⭐ Bepul tarifda 1 ta jadval ishlaydi, Premium'da 10 tagacha."),
+        (doc.premium ? "" : `\n\n⭐ Bepul tarifda ${tariffLimits().free.schedules} ta jadval ishlaydi, Premium'da ${tariffLimits().premium.schedules} tagacha.`),
       {
         parse_mode: "HTML",
         reply_markup: {
@@ -790,7 +787,7 @@ function registerUserSchedulerSession(bot, options) {
               callback_data: scheduleData(`variant-remove:${messageRef?.messageIds?.[0] || 0}`),
               style: "danger",
             }]) : []),
-            ...(messages.length < MAX_VARIANTS
+            ...(messages.length < limits().variants
               ? [[{ text: "➕ Variant qo'shish", callback_data: scheduleData("variant-add"), style: "success" }]]
               : []),
             [{ text: "⬅️ Auto xabar", callback_data: scheduleData("auto") }],
@@ -1618,8 +1615,8 @@ function registerUserSchedulerSession(bot, options) {
       await ctx.reply("Kutilayotgan shaxsiy xabar topilmadi. Xabarni qayta yozing.");
       return;
     }
-    if (personalPlans().length >= MAX_PERSONAL_PLANS) {
-      throw new Error(`ko'pi bilan ${MAX_PERSONAL_PLANS} ta xabarni rejalashtirish mumkin.`);
+    if (personalPlans().length >= limits().plans) {
+      throw new Error(`${tariffName()} tarifda ko'pi bilan ${limits().plans} ta xabarni rejalashtirish mumkin.`);
     }
     inputModes.set(ownerId, { type: "personal-time", message: pendingPersonalSend, turns: [] });
     pendingPersonalSend = null;
@@ -1968,7 +1965,7 @@ function registerUserSchedulerSession(bot, options) {
   }
 
   function buildAutoFooter() {
-    return doc.premium ? "" : makeAutoFooter(footerUsername);
+    return doc.premium || !limits().ad ? "" : makeAutoFooter(footerUsername);
   }
 
   async function refreshFooterUsername() {
@@ -2252,7 +2249,12 @@ function registerUserSchedulerSession(bot, options) {
     const quiet = isAiWorkingTime(doc.aiHours) ? "" : ", hozir jim (ish vaqti sozlamasi)";
     if (doc.premium) return `yoqilgan${quiet}`;
     const endsAt = aiAccessEndsAt();
-    if (!endsAt) return "yoqilgan (24 soatlik sinov birinchi xabardan boshlanadi)";
+    if (!endsAt) {
+      const { trialHours } = tariffLimits().free;
+      return trialHours
+        ? `yoqilgan (${trialHours} soatlik sinov birinchi xabardan boshlanadi)`
+        : "to‘xtagan (Premium kerak)";
+    }
     const minutes = Math.ceil((endsAt.getTime() - Date.now()) / 60_000);
     if (minutes <= 0) return "to‘xtagan, muddat tugagan (Premium kerak)";
     return `yoqilgan (sinov: ${minutes >= 60 ? `${Math.floor(minutes / 60)} soat` : `${minutes} daqiqa`} qoldi)${quiet}`;
@@ -2329,7 +2331,9 @@ function registerUserSchedulerSession(bot, options) {
         ? new Date(doc.aiTrialUntil)
         : null;
     if (!trialUntil) {
-      trialUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const { trialHours } = tariffLimits().free;
+      if (!trialHours) return null;
+      trialUntil = new Date(Date.now() + trialHours * HOUR_MS);
       doc.aiTrialUntil = trialUntil;
       doc.aiTrialStartedAt = new Date();
       void Bots.updateOne(
@@ -2952,8 +2956,10 @@ function registerUserSchedulerSession(bot, options) {
 
     const selected = new Set(getSchedule().chatIds);
     const wasSelected = selected.has(target.peerId);
-    if (!wasSelected && !doc.premium && selected.size >= 20) {
-      await ctx.reply("Bepul tarifda 20 ta chat limiti bor. Cheksiz chatlar uchun Premium sotib oling.", {
+    const maxChats = limits().chats;
+    if (!wasSelected && maxChats && selected.size >= maxChats) {
+      const hint = doc.premium ? "" : " Ko'proq imkoniyat uchun Premium sotib oling.";
+      await ctx.reply(`${tariffName()} tarifda ${maxChats} ta chat limiti bor.${hint}`, {
         reply_markup: chatPickerKeyboard(),
       });
       return;
@@ -3088,9 +3094,9 @@ function registerUserSchedulerSession(bot, options) {
     const notify = (text) =>
       notifyOwner(scheduleIds().length > 1 ? `🗂 ${scheduleName(id)}\n${text}` : text);
     try {
-      if (id !== MAIN_SCHEDULE && !doc.premium) {
+      if (scheduleIds().indexOf(id) >= limits().schedules) {
         await save({ enabled: false, nextRunAt: null });
-        await notify("Premium muddati tugagani uchun qo'shimcha jadval to'xtatildi.");
+        await notify(`${tariffName()} tarifda ${limits().schedules} ta jadval ishlaydi, shuning uchun qo'shimcha jadval to'xtatildi.`);
         return;
       }
       const exact = hasSendTimes(schedule.sendTimes);
@@ -3841,13 +3847,14 @@ function registerUserSchedulerSession(bot, options) {
       } else if (action === "schedules") {
         await showSchedules(ctx);
       } else if (action === "sched-new") {
-        if (!doc.premium) {
-          await ctx.reply("⭐ Bepul tarifda 1 ta jadval bor. Bir nechta jadval uchun Premium oling.", {
-            reply_markup: { inline_keyboard: [[{ text: "⭐ Premium tarif", callback_data: "premium:show", style: "success" }]] },
+        const maxSchedules = limits().schedules;
+        if (scheduleIds().length >= maxSchedules) {
+          if (doc.premium) throw new Error(`Ko'pi bilan ${maxSchedules} ta jadval yaratish mumkin.`);
+          await ctx.reply(`⭐ Bepul tarifda ${maxSchedules} ta jadval bor. Ko'proq jadval uchun Premium oling.`, {
+            reply_markup: premiumButton(),
           });
           return;
         }
-        if (scheduleIds().length >= MAX_SCHEDULES) throw new Error(`Ko'pi bilan ${MAX_SCHEDULES} ta jadval yaratish mumkin.`);
         await createSchedule();
         await showAutoPanel(ctx);
       } else if (action === "sched-rename") {
@@ -3983,8 +3990,8 @@ function registerUserSchedulerSession(bot, options) {
       } else if (action === "premium") {
         await ctx.reply(
           doc.premium
-            ? "⭐ Premium tarif faol.\nCheksiz chatlar, 10 soniya interval va reklamasiz xabarlar."
-            : "⭐ Premium tarif\nBepul: 20 chat va 10 daqiqa interval.\nPremium: cheksiz chat, 10 soniya interval va reklamasiz xabarlar.",
+            ? `⭐ Premium tarif faol.\n${describeTariff("premium")} va reklamasiz xabarlar.`
+            : `⭐ Premium tarif\nBepul: ${describeTariff("free")}.\nPremium: ${describeTariff("premium")} va reklamasiz xabarlar.`,
           { reply_markup: panelKeyboard() },
         );
       } else if (action === "balance") {
@@ -4104,9 +4111,9 @@ function registerUserSchedulerSession(bot, options) {
         await ctx.reply(
           action === "message"
             ? "📨 Qaysi xabar takror yuborilsin?\n\nMatn, rasm, video, fayl yoki forward yuboring.\nBot xabarni asl ko'rinishida yuboradi."
-            : doc.premium
-              ? "⏱ Qanday intervalda yuborilsin?\n\nFormat: soat:daqiqa:soniya\nMasalan: 00:00:10\n\nPremium minimal interval: 10 soniya."
-              : "⏱ Qanday intervalda yuborilsin?\n\nFormat: soat:daqiqa:soniya\nMasalan: 00:10:00\n\nBepul tarif minimal interval: 10 daqiqa.",
+            : "⏱ Qanday intervalda yuborilsin?\n\nFormat: soat:daqiqa:soniya\n" +
+              `Masalan: ${formatInterval(limits().intervalSeconds)}\n\n` +
+              `${tariffName()} tarif minimal interval: ${durationText(limits().intervalSeconds)}.`,
           {
             reply_markup: {
               inline_keyboard: [[{
@@ -4202,7 +4209,7 @@ function registerUserSchedulerSession(bot, options) {
         const previewMessageId = preview?.message_id;
         if (!previewMessageId) continue;
 
-        if (!doc.premium) {
+        if (buildAutoFooter()) {
           const baseText = schedule.messageRef.description === "matn"
             ? schedule.messageRef.text || preview.text || ""
             : schedule.messageRef.text || preview.caption || "";
@@ -4252,7 +4259,7 @@ function registerUserSchedulerSession(bot, options) {
 
   async function replyVariantSaved(ctx, scheduleId, count) {
     await ctx.reply(
-      count < MAX_VARIANTS
+      count < limits().variants
         ? `✅ ${count}-variant saqlandi. Yana yuboring yoki «Tayyor» ni bosing.`
         : `✅ ${count}-variant saqlandi. Bu eng ko'pi, «Tayyor» ni bosing.`,
       { reply_markup: { inline_keyboard: [[{ text: "✅ Tayyor", callback_data: scheduleData("variants", scheduleId), style: "success" }]] } },
@@ -4407,7 +4414,7 @@ function registerUserSchedulerSession(bot, options) {
       const schedule = getSchedule(scheduleId);
       const saved = scheduleMessages(schedule).length;
       if (mode?.variant && saved) {
-        if (saved >= MAX_VARIANTS) throw new Error(`ko'pi bilan ${MAX_VARIANTS} ta variant qo'shish mumkin.`);
+        if (saved >= limits().variants) throw new Error(`ko'pi bilan ${limits().variants} ta variant qo'shish mumkin.`);
         await saveSchedule({ variants: [...(schedule.variants || []), messageRef] }, scheduleId);
         if (notify) await replyVariantSaved(ctx, scheduleId, saved + 1);
         return;
@@ -4582,9 +4589,8 @@ function registerUserSchedulerSession(bot, options) {
     try {
       if (mode.type === "interval") {
         const intervalSeconds = parseInterval(value);
-        if (!doc.premium && intervalSeconds < 600) {
-          throw new Error("Bepul tarifda eng qisqa interval 10 daqiqa. Premium bilan 10 soniya.");
-        }
+        const problem = timingProblem({ intervalSeconds });
+        if (problem) throw new Error(problem);
         await saveSchedule({ intervalSeconds, sendTimes: null, enabled: false, nextRunAt: null }, mode.scheduleId);
         startScheduler();
       } else if (mode.type === "schedule-name") {
@@ -4926,7 +4932,9 @@ function registerUserScheduler(bot, options) {
         ? new Date(record.aiTrialUntil)
         : null;
     if (!trialUntil) {
-      trialUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const { trialHours } = getTariffLimits(doc.premiumSettings).free;
+      if (!trialHours) return { allowed: false, reason: "premium", record };
+      trialUntil = new Date(Date.now() + trialHours * HOUR_MS);
       await UserSchedulerUsers.updateOne(
         { botId: doc._id, userId },
         {
@@ -5024,6 +5032,7 @@ function registerUserScheduler(bot, options) {
       Bots: sessionCollection,
       tolovPayments,
       reportAiFailure,
+      getPremiumSettings: () => doc.premiumSettings,
     });
     const entry = { bot: userBot, controls, doc: sessionDoc };
     try {
@@ -5100,18 +5109,19 @@ function registerUserScheduler(bot, options) {
   async function showPremium(ctx) {
     const status = await getPremiumStatus(ctx.from.id);
     const premiumSettings = getPremiumSettings();
+    const { free, premium } = getTariffLimits(doc.premiumSettings);
     const activeStatus = status.active
       ? `✅ Faol: ${status.premiumUntil.toLocaleDateString("uz-UZ")} gacha`
       : "🔴 Faol emas";
     await ctx.reply(
       `⭐ <b>PREMIUM TARIF</b>\n\n` +
         `<blockquote><b>Bepul</b>\n` +
-        `20 ta chat • 1 ta jadval • 1 ta akkaunt\n` +
-        `Interval: kamida 10 daqiqa\n` +
-        `Xabar oxirida reklama bor</blockquote>\n\n` +
+        `${chatsText(free.chats)} • ${free.schedules} ta jadval • 1 ta akkaunt\n` +
+        `Interval: kamida ${durationText(free.intervalSeconds)}\n` +
+        `${free.ad ? "Xabar oxirida reklama bor" : "Reklamasiz"}</blockquote>\n\n` +
         `<blockquote><b>Premium</b>\n` +
-        `Cheksiz chat • 10 tagacha jadval • 1 ta akkaunt\n` +
-        `Interval: kamida 10 soniya\n` +
+        `${chatsText(premium.chats)} • ${premium.schedules} tagacha jadval • 1 ta akkaunt\n` +
+        `Interval: kamida ${durationText(premium.intervalSeconds)}\n` +
         `Rasm, video, fayl, emoji • reklamasiz</blockquote>\n\n` +
         `${activeStatus}  |  Balans: ${status.balance.toLocaleString("uz-UZ")} so'm`,
       {
@@ -5146,6 +5156,7 @@ function registerUserScheduler(bot, options) {
     const plan = PREMIUM_PLANS[months];
     if (!plan) return;
     const premiumSettings = getPremiumSettings();
+    const { premium } = getTariffLimits(doc.premiumSettings);
     const payload = `userbot_premium_${doc._id}_${ctx.from.id}_${months}_${crypto.randomBytes(8).toString("hex")}`;
     await UserSchedulerUsers.updateOne(
       { botId: doc._id, userId: ctx.from.id },
@@ -5155,7 +5166,7 @@ function registerUserScheduler(bot, options) {
     await bot.api("sendInvoice", {
       chat_id: ctx.chat.id,
       title: `User Bot — ${plan.label} Premium`,
-      description: "Cheksiz chatlar, 10 soniya interval, premium emoji va reklamasiz xabarlar.",
+      description: `${chatsText(premium.chats)}, ${durationText(premium.intervalSeconds)} interval, premium emoji va reklamasiz xabarlar.`,
       payload,
       provider_token: "",
       currency: "XTR",

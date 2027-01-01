@@ -45,6 +45,16 @@
 Har birining o'z xabari, chatlari va intervali bor. Bepul tarifda 1 ta jadval ishlaydi;
 Premium tugasa, qo'shimcha jadvallar to'xtatiladi, lekin o'chirilmaydi.
 
+## Tarif limitlari
+
+Bot egasi **/admin → ⭐ Premium → 📏 Tarif limitlari** bo'limida Bepul va Premium
+qoidalarini alohida o'zgartiradi: chatlar soni, jadvallar soni, eng qisqa interval, matn
+variantlari va rejalashtirilgan shaxsiy xabarlar soni. Bepul tarif uchun AI sinov muddati
+va xabar oxiridagi reklama ham shu yerda. Interval 10 soniyadan qisqa bo'lmaydi.
+O'zgarish darhol kuchga kiradi va tarif matnlarida ham ko'rinadi. Limitdan ortiq jadvallar
+navbatdagi yuborishda to'xtaydi, lekin o'chirilmaydi. Chatlar limiti yangi chat qo'shishda
+tekshiriladi, tanlab bo'lingan chatlar qoladi. Quyidagi va yuqoridagi sonlar — standart qiymatlar.
+
 ## Aniq vaqtda yuborish
 
 Foydalanuvchi vaqtni bot chatiga oddiy gap bilan yozadi, tugma kerak emas: «har kuni

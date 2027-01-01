@@ -1,6 +1,9 @@
 const { createBroadcastExtras, readMessage } = require("./broadcast-extras");
 const { CRON_LOGO } = require("./premium-emojis");
 const { createRichPanel, escapeHtml, toRich } = require("./rich-panel");
+const {
+  getTariffLimits, limitPrompt, limitsPanelMarkup, limitsPanelText, parseLimitValue,
+} = require("./user-scheduler/tariff-limits");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -359,6 +362,22 @@ function registerAdminPanel(bot, {
   let broadcastInProgress = false;
   let selectedUserId = null;
   const isOwner = (ctx) => ctx.from?.id === doc.ownerId;
+
+  /** User Bot tarif qoidalarini saqlaydi; ishlab turgan sessiyalar ularni shu doc'dan o'qiydi. */
+  async function saveTariffLimits(limits) {
+    const premiumSettings = { ...(doc.premiumSettings || {}), limits };
+    await Bots.updateOne(
+      { _id: doc._id, ownerId: doc.ownerId },
+      { $set: { premiumSettings } },
+    );
+    doc.premiumSettings = premiumSettings;
+    bot.config.premiumSettings = premiumSettings;
+  }
+
+  const limitsPanel = () => {
+    const limits = getTariffLimits(doc.premiumSettings);
+    return [limitsPanelText(limits), limitsPanelMarkup(limits)];
+  };
   // AI Chat panelida barcha xabarlar Rich Message formatida ketadi.
   const richPanel = doc.type === "ai-chat" ? createRichPanel(bot, `@${doc.username}`) : null;
   const panelCtx = (ctx) => (richPanel && isOwner(ctx) ? richPanel.wrap(ctx) : ctx);
@@ -887,6 +906,24 @@ function registerAdminPanel(bot, {
     }
 
     const action = pendingAction;
+    if (action.startsWith("tariff-limit:")) {
+      const [, tariff, field] = action.split(":");
+      let value;
+      try {
+        value = parseLimitValue(field, ctx.text);
+      } catch (error) {
+        await ctx.reply(`${error.message}\n/cancel — bekor qilish.`);
+        return;
+      }
+      const limits = getTariffLimits(doc.premiumSettings);
+      limits[tariff][field] = value;
+      await saveTariffLimits(limits);
+      pendingAction = null;
+      const [text, markup] = limitsPanel();
+      await ctx.reply(`✅ Saqlandi.\n\n${text}`, markup);
+      return;
+    }
+
     if (action === "premium-stars") {
       const match = ctx.text.trim().match(/^(\d{1,7})\s*\/\s*(\d{1,7})\s*\/\s*(\d{1,7})$/);
       if (!match) {
@@ -978,7 +1015,7 @@ function registerAdminPanel(bot, {
     }
   });
 
-  bot.onCallbackData(/^admin:(home|channels|welcome:reset|stats|welcome|broadcast|channel|premium|premium:stars|premium:tolov|premium:tolov:shop-id|premium:tolov:shop-key|premium:tolov-search|user:search|user:balance:\d+|user:premium:(1|3|12|off):\d+|channel:off|channel:remove:\d+)$/, async (ctx) => {
+  bot.onCallbackData(/^admin:(home|channels|welcome:reset|stats|welcome|broadcast|channel|premium|premium:stars|premium:tolov|premium:tolov:shop-id|premium:tolov:shop-key|premium:tolov-search|limits|limits:ad|limits:reset|limits:set:free:(?:chats|schedules|intervalSeconds|variants|plans|trialHours)|limits:set:premium:(?:chats|schedules|intervalSeconds|variants|plans)|user:search|user:balance:\d+|user:premium:(1|3|12|off):\d+|channel:off|channel:remove:\d+)$/, async (ctx) => {
     await ctx.answer();
     if (!isOwner(ctx)) return;
     ctx = panelCtx(ctx);
@@ -997,6 +1034,29 @@ function registerAdminPanel(bot, {
         bot.config.requiredChannels = channels;
       }
       await ctx.edit(channelsText(doc), channelsMarkup(doc));
+      return;
+    }
+
+    if (ctx.text.startsWith("admin:limits")) {
+      if (doc.type !== "user-scheduler") {
+        await ctx.reply("Tarif limitlari faqat User Bot uchun mavjud.");
+        return;
+      }
+      const [, , action, tariff, field] = ctx.text.split(":");
+      const limits = getTariffLimits(doc.premiumSettings);
+      if (action === "set") {
+        pendingAction = `tariff-limit:${tariff}:${field}`;
+        await ctx.reply(limitPrompt(tariff, field, limits[tariff][field]));
+        return;
+      }
+      pendingAction = null;
+      if (action === "ad") {
+        limits.free.ad = !limits.free.ad;
+        await saveTariffLimits(limits);
+      } else if (action === "reset") {
+        await saveTariffLimits({});
+      }
+      await ctx.edit(...limitsPanel());
       return;
     }
 
@@ -1164,6 +1224,7 @@ function registerAdminPanel(bot, {
           {
             reply_markup: {
               inline_keyboard: [
+                [{ text: "📏 Tarif limitlari", callback_data: "admin:limits" }],
                 [{ text: "⭐ Stars narxlarini sozlash", callback_data: "admin:premium:stars" }],
                 [{ text: "💳 TolovAPI/balans narxlarini sozlash", callback_data: "admin:premium:tolov" }],
                 [{ text: "🆔 TolovAPI Shop ID", callback_data: "admin:premium:tolov:shop-id" }],
