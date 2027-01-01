@@ -23,8 +23,8 @@ function initDataFor(userId) {
   return params.toString();
 }
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(condition, label = "shart") {
-  const deadline = Date.now() + 5_000;
+async function until(condition, label = "shart", timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
   while (!condition()) {
     if (Date.now() > deadline) throw new Error(`Kutilgan holat bo'lmadi: ${label}`);
     await wait(5);
@@ -101,6 +101,10 @@ async function setup(t, { record = {}, answer = () => "Javob", keys = [{ _id: "k
       ctx.invoked.push(request.className);
     },
     async sendMessage(peer, params) {
+      if (ctx.blockedPeers?.includes(String(peer?.entity?.id))) {
+        ctx.attempts = (ctx.attempts || 0) + 1;
+        throw new Error("USER_BANNED_IN_CHANNEL");
+      }
       if (ctx.failPeer && String(peer?.entity?.id) === ctx.failPeer) throw new Error("CHAT_WRITE_FORBIDDEN");
       const message = { id: ctx.nextId++ };
       ctx.sent.push({ peer, text: params.message, id: message.id });
@@ -485,6 +489,27 @@ test("send times without a chosen chat are saved but not started; free plan keep
   await bot.text("18:05 da ham");
   assert.match(bot.replies.at(-1).text, /kamida 10 daqiqa/);
   assert.equal(bot.store.record.userSchedule.sendTimes.weekly.length, 1);
+});
+
+test("a restricted account stops its schedule, a single blocking group does not", async (t) => {
+  const userSchedule = mainSchedule({ chatIds: ["-1001", "-1002", "-1003", "-1004"] });
+  const bot = await setup(t, { record: { ...premium, userSchedule } });
+  const runNow = async (blockedPeers) => {
+    Object.assign(bot, { blockedPeers, attempts: 0 });
+    await bot.click("userbot:activate");
+  };
+  await runNow(["-1001"]);
+  await until(() => bot.store.record.userSchedule.lastResult?.sent === 3, "bitta guruh bloklagan", 15_000);
+  await until(() => bot.replies.concat(bot.ownerMessages).some(({ text }) => /yozish taqiqlangan/.test(text)), "xabar");
+  assert.equal(bot.store.record.userSchedule.enabled, true);
+
+  await bot.click("userbot:stop");
+  await runNow(["-1001", "-1002", "-1003", "-1004"]);
+  await until(() => bot.store.record.userSchedule.lastResult.sent === 0, "akkaunt cheklangan", 15_000);
+  await until(() => bot.replies.concat(bot.ownerMessages).some(({ text }) => /@SpamBot/.test(text)), "tushuntirish");
+  assert.equal(bot.store.record.userSchedule.enabled, false);
+  assert.equal(bot.store.record.userSchedule.nextRunAt, null);
+  assert.equal(bot.attempts, 3, "to'rtinchi chatga urinilmaydi");
 });
 
 test("a one-time post is sent once, a badly delayed one is skipped", async (t) => {

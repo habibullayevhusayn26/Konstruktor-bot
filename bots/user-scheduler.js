@@ -78,6 +78,9 @@ const MAX_PERSONAL_EXCLUDED = 5_000;
 const SOURCE_LOOKUP_DELAYS_MS = [300, 700, 1_500];
 const MEDIA_FIELDS = ["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"];
 const ONCE_TIME_EXAMPLES = "«ertaga 10:00 da», «31-dekabr kechki 8 da», «2 soatdan keyin»";
+// Telegram akkauntga yozishni taqiqlagan: ko'pincha spam cheklovi, ba'zan guruh admini bloklagan.
+const ACCOUNT_BLOCK_ERROR = /USER_BANNED_IN_CHANNEL|PEER_FLOOD/;
+const ACCOUNT_BLOCK_GIVE_UP = 3; // birorta xabar ketmay shuncha rad javobi kelsa, qolgan chatlar sinalmaydi
 const LATE_SEND_MS = 60 * 60_000; // aniq vaqtdan shuncha kechikkan post yuborilmaydi
 const TIME_TALK_TTL_MS = 10 * 60_000;
 const TIME_TALK_MAX_CHARS = 500;
@@ -3159,9 +3162,11 @@ function registerUserSchedulerSession(bot, options) {
 
       let sent = 0;
       let failed = 0;
+      let blocked = 0;
       const failures = [];
       for (let index = 0; index < targets.length; index++) {
         if (!getSchedule(id).enabled) break;
+        if (!sent && blocked >= ACCOUNT_BLOCK_GIVE_UP) break;
         if (index > 0) {
           await new Promise((resolve) => setTimeout(resolve, TARGET_SEND_DELAY_MS));
           if (!getSchedule(id).enabled) break;
@@ -3181,19 +3186,40 @@ function registerUserSchedulerSession(bot, options) {
           failed++;
           const detail = error?.errorMessage || error?.description || error?.message || error?.name || "Noma'lum xato";
           stats.addFailure({ id: target.peerId, title: target.title }, detail);
-          if (failures.length < 3) failures.push(formatTargetFailure(target, error));
+          const isBlocked = ACCOUNT_BLOCK_ERROR.test(detail);
+          if (isBlocked) blocked++;
+          if (failures.length < 3) {
+            failures.push(isBlocked
+              ? `• ${target.title}: akkauntga yozish taqiqlangan`
+              : formatTargetFailure(target, error));
+          }
           console.error(
             `User scheduler ${doc._id} ${target.peerId} chatiga yubora olmadi: ${detail}`,
           );
         }
       }
       if (!scheduleExists(id)) return; // yuborish paytida o'chirilgan
+      // Bitta guruh bloklagani qolganlarini to'xtatmaydi; ko'pchiligi rad etsa, cheklov akkauntda.
+      const accountBlocked = blocked > 0 && blocked >= sent;
       await save({
         lastSentAt: new Date(),
         lastResult: { sent, failed },
         // Yuborish paytida yangi vaqt belgilangan bo'lsa, jadval ishlashda davom etadi.
         ...(following || getSchedule(id).nextRunAt ? {} : { enabled: false }),
+        ...(accountBlocked ? { enabled: false, nextRunAt: null } : {}),
       });
+      if (accountBlocked) {
+        await notify(
+          "⛔ Jadval to'xtatildi: Telegram akkauntingizga guruh va kanallarda yozishni taqiqlagan.\n\n" +
+            `${failures.join("\n")}\n\n` +
+            "Ehtimol, akkaunt spam uchun vaqtincha cheklangan yoki guruh adminlari uni bloklagan.\n\n" +
+            "1. Ulangan akkauntdan @SpamBot ga /start yuboring: cheklov bor-yo'qligini va muddatini aytadi.\n" +
+            "2. Cheklov bo'lsa, tugashini kuting va intervalni uzaytiring.\n" +
+            "3. Cheklov bo'lmasa, shu chatlarni jadvaldan olib tashlang.\n\n" +
+            "Keyin jadvalni qayta ishga tushiring.",
+        );
+        return;
+      }
       if (!following && !getSchedule(id).enabled && sent) await notify("✅ Belgilangan vaqtdagi oxirgi post yuborildi. Jadval tugadi.");
       if (failed > 0) {
         await notify(

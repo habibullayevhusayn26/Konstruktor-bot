@@ -64,6 +64,13 @@ chat tanlanmagan bo'lsa, nima yetishmayotganini aytadi). Vaqt Toshkent bo'yicha.
 belgilangan vaqtda ishlamay, 1 soatdan ko'p kechiksa, o'sha post yuborilmaydi va egasiga
 xabar boradi. **Interval** tugmasi orqali interval kiritilsa, aniq vaqtlar bekor bo'ladi.
 
+## Akkaunt cheklangan bo'lsa
+
+Telegram `USER_BANNED_IN_CHANNEL` yoki `PEER_FLOOD` qaytarsa va bunday chatlar xabar
+yetib borganlaridan kam bo'lmasa, jadval o'zi to'xtaydi va egasiga @SpamBot orqali
+tekshirish tushuntiriladi. Birorta ham xabar ketmay 3 ta shunday javob kelsa, qolgan
+chatlarga urinilmaydi. Faqat ayrim guruhlar bloklagan bo'lsa, jadval davom etadi.
+
 ## Matn variantlari
 
 **Auto xabar → Matn variantlari** bo'limida bitta jadvalga 10 tagacha xabar qo'shiladi.
